@@ -1428,6 +1428,7 @@ Flow SessionRequest::read_to(int64_t to) {
             at = to;
             return Flow::proceed;
         }
+        rt_.session().end_prompt();
         if (const Flow flow = read_windows(to, fw); flow != Flow::proceed) return flow;
     }
     // A fresh picture may have used the first turn to encode. Its short prompt can ask again after that.
