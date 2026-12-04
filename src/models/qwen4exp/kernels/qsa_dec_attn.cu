@@ -742,9 +742,10 @@ template <int MODE> void opt_in(void (*kernel)(AttnArgs), size_t bytes) {
 
 }  // namespace
 
+bool qsa_dec_attn_shape_ok(const QsaShapes& s) { return s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv; }
+
 bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s) {
-    return s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv && kv_mode_of(pools) >= 0 &&
-           pools.page_table != nullptr;
+    return qsa_dec_attn_shape_ok(s) && kv_mode_of(pools) >= 0 && pools.page_table != nullptr;
 }
 
 void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,

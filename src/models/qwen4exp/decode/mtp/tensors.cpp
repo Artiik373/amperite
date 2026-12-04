@@ -33,14 +33,16 @@ bool MtpDrafter::parse_index(const FileRange& index, std::vector<Tensor>& out, E
     std::string line;
     while (std::getline(idx, line)) {
         if (line.empty()) continue;
-        if (line[0] == '#') {   // `#experts exl3|ms GU_TYPE D_TYPE BLOB_BYTES`
+        if (line[0] == '#') {   // `#experts exl3|ms|gguf GU_TYPE D_TYPE BLOB_BYTES` (gguf: ggml types, checked at load)
             std::istringstream hs(line);
             std::string tag, fmt;
             hs >> tag >> fmt;
             if (tag == "#experts") {
-                const bool read = (fmt == "exl3" || fmt == "ms") && (hs >> ex.gu_type >> ex.d_type >> ex.blob) && ex.blob != 0;
+                const bool read = (fmt == "exl3" || fmt == "ms" || fmt == "gguf") && (hs >> ex.gu_type >> ex.d_type >> ex.blob) &&
+                                  ex.blob != 0;
                 const bool typed = fmt == "exl3" ? basalt::kernels::cpu::exl3_type(ex.gu_type) && basalt::kernels::cpu::exl3_type(ex.d_type)
-                                                 : ms_tensor_type((uint32_t) ex.gu_type) && ex.d_type == ex.gu_type;
+                                 : fmt == "ms"   ? ms_tensor_type((uint32_t) ex.gu_type) && ex.d_type == ex.gu_type
+                                                 : ex.gu_type >= 0 && ex.gu_type < 64 && ex.d_type >= 0 && ex.d_type < 64;
                 if (!read || !typed) {
                     err = "mtp: malformed experts line: " + line;
                     return false;

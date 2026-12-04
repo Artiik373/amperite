@@ -15,6 +15,8 @@ namespace basalt::kernels {
 
 /// Supports FP16, INT8 and Q4_0 pools. Use qsa_decode_attn_batch for hybrid pools.
 bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s);
+/// The head shape alone: 12 query heads per KV head, head_dim 256 (the segment kernels have no other).
+bool qsa_dec_attn_shape_ok(const QsaShapes& s);
 
 /// qsa_decode_attn_batch's contract and scratch (qsa_decode_attn_scratch_floats(cap, s) floats per query).
 /// K and V pool bases must be 16-byte aligned for the asynchronous row copies.

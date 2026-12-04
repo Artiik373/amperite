@@ -126,6 +126,47 @@ int main(int argc, char** argv) {
         else { a.k_pool = p.kp; a.v_pool = p.vp; }
         return a;
     };
+    // the double-precision CPU attention over the Q4_0 pools, for nh query heads (group nh / H)
+    auto q4_ref = [&](int nh, int n_q, int cap, const std::vector<int>& w, const std::vector<int32_t>& hid,
+                      const std::vector<int32_t>& tb, const std::vector<float>& hq, const std::vector<float>& x,
+                      double& max_ref, double& max_error, double& rel_l2, double& ref_l2) {
+        for (int i = 0; i < n_q; ++i) {
+            const size_t query = (size_t) i * nh * D;
+                for (int head = 0; head < nh; ++head) {
+                    const size_t offset = query + (size_t) head * D;
+                    const int kvh = head / (nh / H);
+                    std::vector<double> scores;
+                    std::vector<size_t> selected;
+                    for (int j = 0; j < w[i]; ++j) {
+                        const int cell = hid[(size_t) i * cap + j], page = tb[cell / P];
+                        if (page < 0) continue;
+                        const size_t row = ((size_t) page * H + kvh) * P + cell % P;
+                        double dot = 0.0;
+                        for (int d = 0; d < D; ++d) dot += hq[offset + d] * dequant_q4(0, row, d);
+                        scores.push_back(dot / std::sqrt((double) D));
+                        selected.push_back(row);
+                    }
+                    std::vector<double> acc(D);
+                    double sum = 0.0;
+                    if (!scores.empty()) {
+                        const double max_score = *std::max_element(scores.begin(), scores.end());
+                        for (size_t j = 0; j < scores.size(); ++j) {
+                            const double weight = std::exp(scores[j] - max_score);
+                            sum += weight;
+                            for (int d = 0; d < D; ++d) acc[d] += weight * dequant_q4(1, selected[j], d);
+                        }
+                    }
+                    for (int d = 0; d < D; ++d) {
+                        const double ref = sum > 0.0 ? acc[d] / sum : 0.0;
+                        const double error = ref - x[offset + d];
+                        max_ref = std::max(max_ref, std::fabs(ref));
+                        max_error = std::max(max_error, std::fabs(error));
+                        ref_l2 += ref * ref;
+                        rel_l2 += error * error;
+                    }
+                }
+        }
+    };
     // one case: n_q queries of widths w[i] over cap; masked: some pages -1; ident: the identity selection
     auto run_case = [&](int mode, int cap, int n_q, const std::vector<int>& w, bool masked, bool ident, bool bench,
                         const char* label) {
@@ -192,41 +233,8 @@ int main(int argc, char** argv) {
                 const auto single = down(out_fm, (size_t) NH * D);
                 for (size_t j = 0; j < single.size(); ++j)
                     batch_diff += std::memcmp(&single[j], &x[query + j], sizeof(float)) != 0;
-
-                for (int head = 0; head < NH; ++head) {
-                    const size_t offset = query + (size_t) head * D;
-                    const int kvh = head / (NH / H);
-                    std::vector<double> scores;
-                    std::vector<size_t> selected;
-                    for (int j = 0; j < w[i]; ++j) {
-                        const int cell = hid[(size_t) i * cap + j], page = tb[cell / P];
-                        if (page < 0) continue;
-                        const size_t row = ((size_t) page * H + kvh) * P + cell % P;
-                        double dot = 0.0;
-                        for (int d = 0; d < D; ++d) dot += hq[offset + d] * dequant_q4(0, row, d);
-                        scores.push_back(dot / std::sqrt((double) D));
-                        selected.push_back(row);
-                    }
-                    std::vector<double> acc(D);
-                    double sum = 0.0;
-                    if (!scores.empty()) {
-                        const double max_score = *std::max_element(scores.begin(), scores.end());
-                        for (size_t j = 0; j < scores.size(); ++j) {
-                            const double weight = std::exp(scores[j] - max_score);
-                            sum += weight;
-                            for (int d = 0; d < D; ++d) acc[d] += weight * dequant_q4(1, selected[j], d);
-                        }
-                    }
-                    for (int d = 0; d < D; ++d) {
-                        const double ref = sum > 0.0 ? acc[d] / sum : 0.0;
-                        const double error = ref - x[offset + d];
-                        max_ref = std::max(max_ref, std::fabs(ref));
-                        max_error = std::max(max_error, std::fabs(error));
-                        ref_l2 += ref * ref;
-                        rel_l2 += error * error;
-                    }
-                }
             }
+            q4_ref(NH, n_q, cap, w, hid, tb, hq, x, max_ref, max_error, rel_l2, ref_l2);
             const bool ok = batch_diff == 0 && max_error <= 1e-5 * std::max(max_ref, 1e-6);
             if (!ok) ++g_fail;
             std::printf("   Q4_0 CPU: max abs %.3g | relative L2 %.3g | solo vs batched %zu differ | %s\n",
@@ -288,6 +296,35 @@ int main(int argc, char** argv) {
     run_case(5, cap, 3, {63, 64, 65}, false, true, true, "chunk edges");
     run_case(5, cap, 5, {cap, 1700, 900, 300, 2000}, true, false, true, "masked pages");
     run_case(5, cap, 8, {cap, cap, cap, cap, cap, cap, cap, cap}, false, false, true, "T=8 full");
+    {   // 8 query heads per KV head: the batch kernel (qsa_dec_attn covers 12 only) against the CPU reference
+        k::QsaShapes s8 = s;
+        s8.n_head = 8 * s.n_head_kv;
+        const int nh = (int) s8.n_head, n_q = 3, cap8 = (int) k::qsa_selection_width(k::kTopkMaxCells, s8);
+        const std::vector<int> w = {1, 65, cap8};
+        std::vector<int32_t> tb = table, hs((size_t) n_q * k::kStepCount), hid((size_t) n_q * cap8, 0);
+        for (int i = 0; i < pages; i += 7) tb[i] = -1;
+        up(p.table, tb);
+        for (int i = 0; i < n_q; ++i) {
+            k::qsa_step_fill(hs.data() + i * k::kStepCount, w[i] - 1, s8);
+            hs[i * k::kStepCount + k::kStepWidth] = w[i];
+            for (int c = 0; c < w[i]; ++c) hid[(size_t) i * cap8 + c] = c;
+        }
+        int32_t* ids = dalloc<int32_t>(hid.size());
+        up(ids, hid);
+        up(steps, hs);
+        float* scr = dalloc<float>(k::qsa_decode_attn_scratch_floats(cap8, s8) * n_q);
+        k::qsa_decode_attn_batch(q, pools_of(5), ids, steps, cap8, s8, scr, out_ref, n_q, st);
+        ck(cudaStreamSynchronize(st), "g8");
+        const size_t n = (size_t) n_q * nh * D;
+        double max_ref = 0.0, max_error = 0.0, rel_l2 = 0.0, ref_l2 = 0.0;
+        q4_ref(nh, n_q, cap8, w, hid, tb, down(q, n), down(out_ref, n), max_ref, max_error, rel_l2, ref_l2);
+        const bool ok = max_error <= 1e-5 * std::max(max_ref, 1e-6);
+        if (!ok) ++g_fail;
+        std::printf("group 8 (%d q heads), Q4_0 batch vs CPU: max abs %.3g | relative L2 %.3g | %s\n", nh, max_error,
+                    std::sqrt(rel_l2 / std::max(ref_l2, 1e-30)), ok ? "ok" : "FAIL");
+        cudaFree(ids);
+        cudaFree(scr);
+    }
 
     // ---- the draft layer's wide window (qsa_dec_attn takes tensor-core chunks of up to 256 cells there, not bitwise):
     // against the reference batch kernel and a double-precision CPU reference

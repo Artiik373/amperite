@@ -26,28 +26,45 @@
 
 namespace basalt::kernels {
 
-// ---- geometry, every value confirmed against the artifact ----
-inline constexpr int NG_N_EMBD = 2560;          // n_embd
-inline constexpr int PLE_HEAD_DIM = 160;        // qwen4exp.embedding_length_per_layer_input
+// ---- geometry.  The widths are the model file's, set once at load by `ple_set_dims`; the rest is the same in every
+// qwen4exp model and checked against the metadata at load.
+inline int NG_N_EMBD = 2560;                    // n_embd
+inline int PLE_HEAD_DIM = 160;                  // qwen4exp.embedding_length_per_layer_input
 inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
 inline constexpr int HEADS_PER_NGRAM = 8;       // qwen4exp.ple.heads_per_ngram
 inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16
 inline constexpr int PLE_CONV_KERNEL = 4;       // qwen4exp.ple.conv_kernel
 inline constexpr int32_t PLE_EOS_TOKEN_ID = 248044;
 inline constexpr int NG_HC = 4;                 // hyper_connection.count
-inline constexpr int NG_HC_DIM = NG_HC * NG_N_EMBD;                      // 10240
+inline int NG_HC_DIM = NG_HC * NG_N_EMBD;
 inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;       // 9
 inline constexpr int32_t TOKEN_NULL = -1;       // LLAMA_TOKEN_NULL
 inline constexpr float NG_RMS_EPS = 1e-6f;
 
-// The table: [160, 320001536] IQ4_NL.  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements =
-// 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
-inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
-inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90: an IQ4_NL row
-inline constexpr int PLE_ROW_BYTES_Q5_0 = (PLE_HEAD_DIM / 32) * 22;       // 110: a Q5_0 row
-inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;       // 170: a Q8_0 row
-inline constexpr int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;               // 320: a BF16 row, two bytes a value
-inline constexpr int PLE_ROW_BYTES_MAX = PLE_ROW_BYTES_BF16;
+// The table: [head_dim, rows] with ne0 = head_dim the FAST axis.  The head-slowest flatten makes 16 rows exactly
+// n_embd values.
+inline constexpr int PLE_HEAD_DIM_MAX = 160;
+inline constexpr int NG_N_EMBD_MAX = PLE_N_HEADS * PLE_HEAD_DIM_MAX;
+inline int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;            // an IQ4_NL row
+inline int PLE_ROW_BYTES_Q5_0 = (PLE_HEAD_DIM / 32) * 22;       // a Q5_0 row
+inline int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;       // a Q8_0 row
+inline int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;               // a BF16 row, two bytes a value
+inline constexpr int PLE_ROW_BYTES_MAX = PLE_HEAD_DIM_MAX * 2;
+inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;   // Flash-Next's table
+
+/// Sets the widths above from the model's n_embd (16 heads of n_embd/16).  False when n_embd is not 16 heads of a
+/// whole number of 32-value blocks, or is over the maximum.
+inline bool ple_set_dims(int n_embd) {
+    if (n_embd <= 0 || n_embd > NG_N_EMBD_MAX || n_embd % (PLE_N_HEADS * 32) != 0) return false;
+    NG_N_EMBD = n_embd;
+    PLE_HEAD_DIM = n_embd / PLE_N_HEADS;
+    NG_HC_DIM = NG_HC * n_embd;
+    PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;
+    PLE_ROW_BYTES_Q5_0 = (PLE_HEAD_DIM / 32) * 22;
+    PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;
+    PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;
+    return true;
+}
 
 /// The artifact's own hash constants, transcribed from the GGUF metadata:
 ///

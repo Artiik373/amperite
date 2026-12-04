@@ -117,6 +117,8 @@ void hc8_dequant_bf16(const Hc8View& v, int64_t row0, int64_t n, uint16_t* out, 
 void hc_fused_init();
 /// The current device runs the fused read (enough SMs for the role split); hc_fused_init ran there.
 bool hc_fused_supported();
+/// The fused read is built for one model shape; another takes the separate reads (fused_gr_read_multi and the router).
+bool hc_fused_shape_ok(int64_t n_embd, int64_t hc_lr, int64_t n_expert, int64_t k);
 /// Enqueue the read on `stream` (a PdlScope applies).  Aborts on invalid arguments.
 void hc_fused_read(const HcFusedArgs& a, void* stream);
 /// The bench only: per-CTA phase times (globaltimer ns) into dbg[nb][16]: start, after the dependency wait, down/up

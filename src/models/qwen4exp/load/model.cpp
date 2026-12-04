@@ -2,6 +2,8 @@
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "models/qwen4exp/meta.hpp"
+#include "models/qwen4exp/prefill/common.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -13,8 +15,8 @@ int model(Context& context) {
     auto& err = *context.err;
 
     basalt::core::LoadProgress::planning();
-    basalt::core::ModelGeometry g;   // canonical defaults; the model file overrides the MoE shape below
-    int64_t K = 10;
+    basalt::core::ModelGeometry g;   // the model file's shape, read below
+    int64_t K = g.n_expert_used;
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
     // (rope_scaling.hpp); the only hard constraint is "set before that", and dying on a bad rope key beats
@@ -22,12 +24,18 @@ int model(Context& context) {
     {
         basalt::model::RopeKeys keys;   // the model file's rope keys, when it carries any
         {
-            // the model file is the authority on its own MoE shape (a pruned variant has fewer experts);
-            // everything else in the geometry is unchanged
+            // the model file is the authority on its own shape (a pruned variant has fewer experts)
             try {
                 basalt::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
-                if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.expert_count")) g.n_expert = (int64_t) v->u;
-                if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.expert_used_count")) K = (int64_t) v->u;
+                g = geometry_from_meta(model_gguf);
+                K = g.n_expert_used;
+                basalt::prefill::detail::set_dims(g);
+                if (!basalt::kernels::ple_set_dims((int) g.n_embd) || g.ple_dim != g.n_embd / basalt::kernels::PLE_N_HEADS)
+                    throw std::runtime_error("n_embd " + std::to_string(g.n_embd) + " with PLE head width " +
+                                             std::to_string(g.ple_dim) + " is not 16 PLE heads");
+                if (!basalt::kernels::gdn_prompt_supported((int) g.ssm_state_size, (int) g.ssm_k_heads, (int) g.ssm_v_heads, (int) g.ssm_d_conv))
+                    throw std::runtime_error("the GDN shape (" + std::to_string(g.ssm_k_heads) + " key heads, " +
+                                             std::to_string(g.ssm_v_heads) + " value heads) has no prompt kernels");
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {
                 basalt::log::error("basalt generate", "reading the model's expert shape from %s: %s",
@@ -63,9 +71,8 @@ int model(Context& context) {
                                  "--serve also takes 0) and --prefill CHUNK", o.model.c_str());
             return 2;
         }
-        const basalt::core::ModelGeometry g0;
         const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.native_shards, g0.n_embd, 248320, reads, err)) {
+        if (!native_embed.load(o.native_shards, g.n_embd, 248320, reads, err)) {
             return fatal_start_error(err);
         }
         basalt::core::set_native_embed(&native_embed);

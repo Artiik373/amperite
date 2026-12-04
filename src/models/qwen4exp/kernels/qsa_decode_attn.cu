@@ -16,7 +16,6 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int HD = 256;          // head_dim
-constexpr int G = 12;            // query heads per KV head (24 / 2)
 constexpr int CHUNK = 64;        // cells per block
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
@@ -81,7 +80,8 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
     } else load8_q4(p, value, row, d0, out);
 }
 
-template <int KV_MODE>
+// G: query heads per KV head
+template <int KV_MODE, int G>
 __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                              const int32_t* __restrict__ ids,
                                                              const int32_t* __restrict__ step, int n_kv_heads,
@@ -95,7 +95,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
-    __shared__ __align__(16) float sq[G][HD];     // 12 KB: this KV head's query heads
+    __shared__ __align__(16) float sq[G][HD];     // this KV head's query heads
     __shared__ float sp[G][CHUNK];                // scores, then probabilities
     __shared__ long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
     const int n_ids = __ldg(step + kStepWidth);
@@ -152,7 +152,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         if (lane == 0) { part_m[slot * G + h] = m; part_l[slot * G + h] = l; }
     }
     __syncthreads();
-    // values: thread t owns dimension t for all 12 heads.
+    // values: thread t owns dimension t for all G heads.
     float acc[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
@@ -185,7 +185,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
 __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict__ part_acc,
                                                         const float* __restrict__ part_m,
                                                         const float* __restrict__ part_l, int n_chunks,
-                                                        float* __restrict__ attn, long long scratch_stride = 0) {
+                                                        float* __restrict__ attn, int G, long long scratch_stride = 0) {
     part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.y * (size_t) scratch_stride;
@@ -207,14 +207,40 @@ __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict_
     attn[(size_t) h * HD + d] = L > 0.0f ? acc / L : 0.0f;
 }
 
-#define ATTN_CHUNK(M) attn_chunk_kernel<M>
+template <int G>
+void launch_chunks(int kv_mode, dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& p, const int32_t* ids,
+                   const int32_t* step, int nkv, int ps, float scale, float* pa, float* pm, float* pl, int n_chunks,
+                   int cap, long long stride) {
+    if (kv_mode == 3)
+        attn_chunk_kernel<3, G><<<grid, THREADS, 0, st>>>(q, p, ids, step, nkv, ps, scale, pa, pm, pl, n_chunks, cap, stride);
+    else if (kv_mode == 2)
+        attn_chunk_kernel<2, G><<<grid, THREADS, 0, st>>>(q, p, ids, step, nkv, ps, scale, pa, pm, pl, n_chunks, cap, stride);
+    else if (kv_mode == 1)
+        attn_chunk_kernel<1, G><<<grid, THREADS, 0, st>>>(q, p, ids, step, nkv, ps, scale, pa, pm, pl, n_chunks, cap, stride);
+    else
+        attn_chunk_kernel<0, G><<<grid, THREADS, 0, st>>>(q, p, ids, step, nkv, ps, scale, pa, pm, pl, n_chunks, cap, stride);
+}
+
+// query heads per KV head: the kernels are built for 8 and 12; 0 for any other shape
+int group_of(const QsaShapes& s) {
+    if (s.n_head_kv <= 0 || s.n_head % s.n_head_kv) return 0;
+    const int64_t g = s.n_head / s.n_head_kv;
+    return g == 8 || g == 12 ? (int) g : 0;
+}
+
+void launch_chunks_g(int g, int kv_mode, dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& p,
+                     const int32_t* ids, const int32_t* step, int nkv, int ps, float scale, float* pa, float* pm,
+                     float* pl, int n_chunks, int cap, long long stride) {
+    if (g == 8) launch_chunks<8>(kv_mode, grid, st, q, p, ids, step, nkv, ps, scale, pa, pm, pl, n_chunks, cap, stride);
+    else launch_chunks<12>(kv_mode, grid, st, q, p, ids, step, nkv, ps, scale, pa, pm, pl, n_chunks, cap, stride);
+}
 
 }  // namespace
 
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return;
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
+    if (s.head_dim != HD || !group_of(s) || cap <= 0 || !scratch || !ids || !steps ||
         !pools.page_table || n_q > 65535) {
         basalt::log::error("basalt", "qsa_decode_attn_batch: unsupported geometry or missing buffers");
         std::exit(1);
@@ -230,20 +256,10 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
-    if (kv_mode == 3)
-        ATTN_CHUNK(3)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
-                                                        scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
-    else if (kv_mode == 2)
-        ATTN_CHUNK(2)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
-                                                        scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
-    else if (kv_mode == 1)
-        ATTN_CHUNK(1)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
-                                                        scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
-    else
-        ATTN_CHUNK(0)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
-                                                        scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    launch_chunks_g(group_of(s), kv_mode, grid, st, q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     attn_merge_kernel<<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks,
-                                                                                  attn, stride);
+                                                                                  attn, group_of(s), stride);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_decode_attn_batch: %s", cudaGetErrorString(e));
@@ -258,7 +274,7 @@ uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {
 
 void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* step,
                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, void* stream) {
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !step ||
+    if (s.head_dim != HD || !group_of(s) || cap <= 0 || !scratch || !ids || !step ||
         !pools.page_table) {
         basalt::log::error("basalt", "qsa_decode_attn: unsupported geometry or missing buffers");
         std::exit(1);
@@ -278,19 +294,9 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv);
     cudaStream_t st = (cudaStream_t) stream;
-    if (kv_mode == 3)
-        ATTN_CHUNK(3)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
-                                                        scale, part_acc, part_m, part_l, n_chunks, 0, 0);
-    else if (kv_mode == 2)
-        ATTN_CHUNK(2)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
-                                                        scale, part_acc, part_m, part_l, n_chunks, 0, 0);
-    else if (kv_mode == 1)
-        ATTN_CHUNK(1)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
-                                                        scale, part_acc, part_m, part_l, n_chunks, 0, 0);
-    else
-        ATTN_CHUNK(0)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
-                                                        scale, part_acc, part_m, part_l, n_chunks, 0, 0);
-    attn_merge_kernel<<<(unsigned) s.n_head, HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn);
+    launch_chunks_g(group_of(s), kv_mode, grid, st, q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, 0, 0);
+    attn_merge_kernel<<<(unsigned) s.n_head, HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn, group_of(s));
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_decode_attn: %s", cudaGetErrorString(e));

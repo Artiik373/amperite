@@ -295,7 +295,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, where, std::move(own)});
             }
         }
-        if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
+        if (pending.empty()) return true;   // every projection is in the dense pool (an unquantized file)
         if (into == nullptr) {
             Loader loader;
             std::string upload_err;

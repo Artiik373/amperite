@@ -69,10 +69,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                       host_w, staged ? &m.stage : nullptr);
     }
-    split_q(m.Qf, m.q, T, m.cs);
-    rms_rows(m.q, (const float*) wqn->data, T * 24, 256, 256, EPS, m.cs);
-    rope(m.q, T, 24, 256, 6144, p0, basalt::kernels::rope_scaling(), m.cs);
-    if (st.kv_rot) basalt::kernels::fwht256_inplace_cuda(m.q, T * 24, m.cs);
+    split_q(m.Qf, m.q, T, NH, m.cs);
+    rms_rows(m.q, (const float*) wqn->data, T * NH, 256, 256, EPS, m.cs);
+    rope(m.q, T, NH, 256, NH * 256, p0, basalt::kernels::rope_scaling(), m.cs);
+    if (st.kv_rot) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
     rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
     rope(m.q_idx, T, 4, 128, 512, p0, basalt::kernels::rope_scaling(), m.cs);
     // the indexer appends, token by token; then scores + selection for many queries at once:
@@ -161,12 +161,12 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                             m.attn, T, m.cs))
         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
             const int64_t nb = std::min(m.attn_batch, T - t0);
-            basalt::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
+            basalt::kernels::qsa_decode_attn_batch(m.q + t0 * NH * 256, pools, m.sel_ids + t0 * m.cap,
                                                    m.steps_dev + t0 * basalt::kernels::kStepCount, m.cap,
-                                                   s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
+                                                   s, m.attn_scratch, m.attn + t0 * NH * 256, nb, m.cs);
         }
-    if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * 24, m.cs);
-    gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
+    if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
+    gate_attn(m.attn, m.Qf, m.attn_h, T, NH, m.cs);
     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
     ++qsa_index;
     return true;

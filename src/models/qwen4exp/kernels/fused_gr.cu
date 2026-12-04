@@ -3,6 +3,8 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "smem_opt_in.cuh"
 
 #include <cuda_runtime.h>
@@ -688,7 +690,12 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             std::exit(1);
         }
     }
-    if (hc8_gr_read_multi(a, n_tok, N, HC, stream)) return;
+    if (hc8_gr_read_multi(a, n_tok, NG_N_EMBD, HC, stream)) return;
+    if (NG_N_EMBD != N) {
+        basalt::log::error("basalt", "fused_gr_read_multi: the bf16 read is built for n_embd %d; this model's read needs its "
+                                     "8-bit copies", N);
+        std::exit(1);
+    }
     m.xn = xn_scratch;
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
@@ -702,8 +709,22 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 }
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {
-    return n_embd == N && hc == HC && hc_lr == LR;
+    // another width reads through the 8-bit copies (hc8_gr.cu), which take the shape at run time
+    return hc == HC && ((n_embd == N && hc_lr == LR) || (hc8_enabled() && n_embd == NG_N_EMBD && hc_lr <= 512));
 }
+
+namespace {
+// the bf16 read of one token: n_embd N only
+void read_bf16(const FusedGrArgs& a, cudaStream_t st) {
+    gr_down_kernel<<<DOWN_BLOCKS + 1, THREADS, 0, st>>>(a);
+    gr_up_kernel<<<UP_BLOCKS, THREADS, 0, st>>>(a);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "fused_gr_read: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+}  // namespace
 
 void fused_gr_read(const FusedGrArgs& a, void* stream) {
     if (!a.R || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs || !a.mixed ||
@@ -712,15 +733,13 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         basalt::log::error("basalt", "fused_gr_read: invalid arguments");
         std::exit(1);
     }
-    if (hc8_gr_read_multi(&a, 1, N, HC, stream)) return;
-    cudaStream_t st = (cudaStream_t) stream;
-    gr_down_kernel<<<DOWN_BLOCKS + 1, THREADS, 0, st>>>(a);
-    gr_up_kernel<<<UP_BLOCKS, THREADS, 0, st>>>(a);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "fused_gr_read: %s", cudaGetErrorString(e));
+    if (hc8_gr_read_multi(&a, 1, NG_N_EMBD, HC, stream)) return;
+    if (NG_N_EMBD != N) {
+        basalt::log::error("basalt", "fused_gr_read: the bf16 read is built for n_embd %d; this model's read needs its "
+                                     "8-bit copies", N);
         std::exit(1);
     }
+    read_bf16(a, (cudaStream_t) stream);
 }
 
 
@@ -837,7 +856,7 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4]) {
                 m.T = T;
                 launch_multi(m, v + 1, st, nullptr, 0);
             }
-            if (T == 1) fused_gr_read(a[3][0], st);
+            if (T == 1) read_bf16(a[3][0], st);
             if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
                 why[0] = "a kernel of the check failed";
                 ok = false;

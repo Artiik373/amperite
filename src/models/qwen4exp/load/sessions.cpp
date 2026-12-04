@@ -377,9 +377,10 @@ int sessions(Context& context) {
         if (o.spec < 2) o.mtp.clear();
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
         if (o.batch > 0) mtp.set_stores(o.batch, slot_cap);   // a draft K/V per batch slot
-        // the draft layer is the canonical model's MTP head (512 experts) even when the target is pruned,
-        // so it always sees the canonical geometry; `static` because MtpDrafter keeps a reference
-        static const basalt::core::ModelGeometry draft_geometry{};
+        // a Flash-Next target (pruned or not) drafts with the canonical model's MTP head (512 experts); any other
+        // model's drafter is its own next-n block, of its own shape; `static` because MtpDrafter keeps a reference
+        static const basalt::core::ModelGeometry draft_geometry =
+            g.n_embd == basalt::core::ModelGeometry{}.n_embd ? basalt::core::ModelGeometry{} : g;
         // with a layer split across GPUs the drafter stays on CUDA0 (the fastest card) and reads the last stage's
         // residual rows through a relay
         if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, pipe_want ? basalt::core::kMtpChainMax : o.spec, *context.reads, err, o.mtp_window)) { basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str()); return 1; }

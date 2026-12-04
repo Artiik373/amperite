@@ -1364,6 +1364,9 @@ size_t hc8_bytes() {
 }
 
 bool hc_fused_supported() { return dev_info().ok; }
+bool hc_fused_shape_ok(int64_t n_embd, int64_t hc_lr, int64_t n_expert, int64_t k) {
+    return n_embd == N && hc_lr == LR && n_expert == NE && k == KT;
+}
 void hc_fused_init() { (void) dev_info(); }
 
 void hc_fused_set_debug(unsigned long long* dbg) { g_dbg = dbg; }

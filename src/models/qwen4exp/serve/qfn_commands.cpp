@@ -265,7 +265,13 @@ int QfnRuntime::batch_check() {
 
 int run(Context& context) {
     QfnRuntime runtime(context);
-    runtime.pre_ = {"qwen35", basalt::program::tokenizer::pretok_qwen35};
+    // a Qwen4 pack ("pre": "qwen4") splits as qwen35 and takes a word the vocab holds whole before the merges
+    std::vector<uint8_t> tj;
+    std::string terr;
+    const bool qwen4 = basalt::core::read_range(context.model_file.range("tokenizer/tokenizer.json"), tj, terr) &&
+                       std::string_view((const char*) tj.data(), tj.size()).find("\"pre\": \"qwen4\"") != std::string_view::npos;
+    runtime.pre_ = qwen4 ? basalt::model::ModelAdapter::PreTokenizer{"qwen4", basalt::program::tokenizer::pretok_qwen35, true}
+                         : basalt::model::ModelAdapter::PreTokenizer{"qwen35", basalt::program::tokenizer::pretok_qwen35};
     return context.o.diag_batch_check ? runtime.batch_check() : runtime.execute();
 }
 

@@ -14,7 +14,8 @@ class PeerExperts;
 struct ExpertDispatch {
     basalt::kernels::cpu::ExpertPool* pool = nullptr;
     ExpertSource* src = nullptr;
-    int64_t n_expert = basalt::kernels::cpu::NE;
+    int64_t n_expert = 0;
+    int64_t n_embd = 0;     ///< the activation width (the model's n_embd)
 
     /// Counters, for the driver to report rather than for control flow.
     int64_t layers = 0;

@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "models/qwen4exp/meta.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -107,6 +108,13 @@ int vision(Context& context) {
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
         ss.ple.consts = basalt::kernels::ple_artifact_consts();
+        try {
+            std::string cerr;
+            if (!ple_consts_from_meta(basalt::GgufFile(o.native_shards.front()), ss.ple.consts, cerr) && !cerr.empty())
+                return fatal_start_error(o.model + ": " + cerr);
+        } catch (const std::exception& e) {
+            return fatal_start_error(o.model + ": " + e.what());
+        }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;

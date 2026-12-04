@@ -4,8 +4,9 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
-#include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/kernels/gdn_prompt.hpp"
 #include <algorithm>
 #include <chrono>
 #include <string>
@@ -14,8 +15,15 @@ namespace basalt::prefill::detail {
 
 using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
-constexpr int64_t N = basalt::kernels::cpu::H, HC = 4, D = N * HC, LR = 320, K = basalt::kernels::cpu::K, NE = basalt::kernels::cpu::NE;
-constexpr int64_t C = 10240, ZV = 6144, HV = 48;
+constexpr int64_t HC = 4;
+// the model's shape, set once at load by set_dims (the defaults are Flash-Next's)
+inline int64_t N = 2560, D = N * HC, LR = 320, K = 10, NE = 512, FF = 640;
+inline int64_t C = 10240, ZV = 6144, HV = 48, NH = 24;   // NH: QSA query heads
+inline void set_dims(const core::ModelGeometry& g) {
+    N = g.n_embd, D = g.hc_dim(), LR = g.hc_lr, K = g.n_expert_used, NE = g.n_expert, FF = g.n_ff;
+    C = g.ssm_conv_channels, ZV = g.ssm_value_dim, HV = g.ssm_v_heads, NH = g.n_head;
+    basalt::kernels::gdn_prompt_set_v_heads((int) g.ssm_v_heads);
+}
 // staging holds the largest blob of the pack (a native pack's blobs differ per layer)
 inline int64_t MAXBLOB() { return (int64_t) basalt::kernels::cpu::expert_layout().max_blob; }
 // host->device expert staging ring of a chunk below stream_all_min(): two groups of MMQ_GROUP experts, so a slot is
