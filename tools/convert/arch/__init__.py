@@ -43,8 +43,16 @@ class Arch:
         """A quantized tensor the engine reads from the source bytes as they are."""
         return self.form_of(name) is None
 
+    def dense_q8(self, name: str, type_name: str, ne0: int) -> bool:
+        """A float projection written to the `gguf` section as Q8_0 (the engine serves it only quantized); `ne0` is its row width."""
+        return False
+
     def mtp_layers(self, kv: dict) -> list[int]:
         """Layers of the source that are the drafter's: written to mtp/* sections instead of the main ones."""
+        return []
+
+    def dropped_layers(self, kv: dict) -> list[int]:
+        """Layers of the source left out of the pack."""
         return []
 
     def hf_meta(self, hf_dir) -> dict:

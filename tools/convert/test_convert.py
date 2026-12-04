@@ -774,6 +774,7 @@ class Q6KRequantTest(unittest.TestCase):
             # Custom arch: ssm_a wants F16 (stored as kind "3", F32->F16 narrowing), attn_norm wants F32 (kind "2")
             class Kind3Arch:
                 not_in_dense = frozenset()
+                dense_q8 = staticmethod(lambda name, type_name, ne0: False)
                 @staticmethod
                 def form_of(name):
                     return "F16" if name == "blk.0.ssm_a" else "F32"
@@ -808,6 +809,123 @@ class Q6KRequantTest(unittest.TestCase):
             gc.collect()
             self.assertTrue(verify_pack.verify(pack, gguf_path, workers=1))
             gc.collect()
+
+
+class FusedSplitTest(unittest.TestCase):
+    """Qwen4's merged projections become the tensors the engine reads, each a run of the fused tensor's rows."""
+
+    def test_parts_are_row_slices(self):
+        rng = np.random.default_rng(3)
+        hc, inner = 4, 8
+        # numpy (rows, cols) = GGUF [cols, rows]
+        down_inject = rng.standard_normal((6 + hc, 16)).astype(np.float32)
+        qkv_gate = rng.standard_normal((24 + inner, 16)).astype(np.float32)
+        beta_alpha = rng.standard_normal((2 * 3, 16)).astype(np.float32)
+        with tempfile.TemporaryDirectory() as tmp:
+            gw = GGUFWriter()
+            gw.add("general.architecture", "qwen4exp")
+            gw.add("qwen4exp.hyper_connection.count", hc, "u32")
+            gw.add("qwen4exp.ssm.inner_size", inner, "u32")
+            for name, a in (("hc_attn_down_inject", down_inject), ("attn_qkv_gate", qkv_gate), ("ssm_beta_alpha", beta_alpha)):
+                gw.add_raw(f"blk.0.{name}.weight", [a.shape[1], a.shape[0]], "F32", a.tobytes())
+            src = S.SourceModel([gw.write(Path(tmp) / "f.gguf")])
+            names = set(src.where)
+            self.assertEqual(names, {"blk.0.hc_attn_down.weight", "blk.0.hc_attn_inject.weight", "blk.0.attn_qkv.weight",
+                                     "blk.0.attn_gate.weight", "blk.0.ssm_beta.weight", "blk.0.ssm_alpha.weight"})
+
+            def get(n):
+                g, t, p = src.where[n]
+                return np.array(src.bytes(n)).view(np.float32).reshape(int(t.shape[1]), int(t.shape[0]))
+            np.testing.assert_array_equal(get("blk.0.hc_attn_down.weight"), down_inject[:6])
+            np.testing.assert_array_equal(get("blk.0.hc_attn_inject.weight"), down_inject[6:])
+            np.testing.assert_array_equal(get("blk.0.attn_qkv.weight"), qkv_gate[:24])
+            np.testing.assert_array_equal(get("blk.0.attn_gate.weight"), qkv_gate[24:])
+            np.testing.assert_array_equal(get("blk.0.ssm_beta.weight"), beta_alpha[:3])
+            np.testing.assert_array_equal(get("blk.0.ssm_alpha.weight"), beta_alpha[3:])
+            src._maps.clear()
+            del src
+            import gc
+            gc.collect()
+
+    def test_qwen4_mtp_block_is_dropped_and_named(self):
+        arch = convert.A.for_architecture("qwen4exp")
+        self.assertEqual(arch.dropped_layers({"qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1}), [40])
+        self.assertEqual(arch.dropped_layers({"qwen4exp.block_count": 48}), [])
+        self.assertEqual(arch.default_name("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", {}), "Qwen4-35B-A3B UD-Q8_K_XL")
+        self.assertEqual(arch.license({"general.license": "apache-2.0"})["name"], "Apache-2.0")
+
+    def test_float_spine_projections_become_q8_0(self):
+        arch = convert.A.for_architecture("qwen4exp")
+        self.assertTrue(arch.dense_q8("blk.3.attn_qkv.weight", "BF16", 2048))
+        self.assertTrue(arch.dense_q8("blk.3.ffn_down_shexp.weight", "BF16", 512))
+        self.assertFalse(arch.dense_q8("blk.3.attn_qkv.weight", "Q8_0", 2048))
+        self.assertFalse(arch.dense_q8("blk.3.attn_qkv.weight", "BF16", 3))
+        self.assertFalse(arch.dense_q8("blk.3.ffn_gate_inp.weight", "BF16", 2048))
+        x = np.random.default_rng(0).standard_normal(64).astype(np.float32)
+        q = np.frombuffer(convert.S.q8_0(x), np.uint8).reshape(2, 34)
+        back = q[:, 2:].view(np.int8) * q[:, :2].copy().view(np.float16).astype(np.float32)
+        self.assertLess(np.abs(back.reshape(-1) - x).max(), np.abs(x).max() / 127)
+
+    def test_next_n_block_becomes_the_drafter(self):
+        """MtpGguf maps the GGUF's next-n block to the drafter's names: eh_proj split by columns, the indexer's q and
+        k rows joined, norms as they are, and one Q8_0 blob per expert in gate, up, down order."""
+        import dataclasses
+        rng = np.random.default_rng(1)
+        N, FF, HC, LR, NE = 64, 32, 2, 32, 4
+
+        @dataclasses.dataclass
+        class T:
+            type_name: str
+            shape: list
+
+        shapes = {"nextn.eh_proj.weight": [2 * N, N], "nextn.enorm.weight": [N], "nextn.hnorm.weight": [HC * N],
+                  "nextn.hc_head_norm.weight": [HC * N], "nextn.hc_head_down.weight": [HC * N, LR],
+                  "nextn.hc_head_up.weight": [LR, HC * N], "attn_q.weight": [N, 64], "attn_k.weight": [N, 32],
+                  "attn_v.weight": [N, 32], "attn_output.weight": [64, N], "attn_q_norm.weight": [32],
+                  "attn_k_norm.weight": [32], "indexer.q_proj.weight": [N, 64], "indexer.k_proj.weight": [N, 32],
+                  "indexer.q_norm.weight": [32], "indexer.k_norm.weight": [32], "ffn_gate_inp.weight": [N, NE],
+                  "ffn_gate_inp_shexp.weight": [N, 1], "ffn_gate_shexp.weight": [N, FF], "ffn_up_shexp.weight": [N, FF],
+                  "ffn_down_shexp.weight": [FF, N], "ffn_gate_exps.weight": [N, FF, NE],
+                  "ffn_up_exps.weight": [N, FF, NE], "ffn_down_exps.weight": [FF, N, NE],
+                  **{f"hc_{g}_{s}.weight": sh for g in ("attn", "ffn") for s, sh in
+                     (("norm", [HC * N]), ("down", [HC * N, LR]), ("up", [LR, HC * N]), ("inject", [HC * N, HC]))}}
+        data, where = {}, {}
+        for n, sh in shapes.items():
+            f32 = len(sh) == 1 or n.startswith("ffn_gate_inp")
+            v = rng.standard_normal(int(np.prod(sh))).astype(np.float32)
+            v = (v.view(np.uint32) & 0xFFFF0000).view(np.float32)    # values exact in BF16
+            data[f"blk.9.{n}"] = (v if f32 else (v.view(np.uint32) >> 16).astype("<u2")).view(np.uint8)
+            where[f"blk.9.{n}"] = (f"blk.9.{n}", T("F32" if f32 else "BF16", sh), None)
+        where["blk.8.attn_q.weight"] = where["blk.9.attn_q.weight"]
+
+        class Model:
+            pass
+        model = Model()
+        model.where, model.entry_bytes = where, lambda e: data[e[0]]
+        m = S.MtpGguf(model, 9)
+        saved = dict(where)
+        where.clear()     # convert.py drops the block from the main tensors before the drafter is written
+        dense = b"".join(m.dense_chunks())
+        lines = {p[0]: p[1:] for p in (l.split() for l in m.dense_index().decode().splitlines())}
+        blob = 3 * N * FF // 32 * 34
+        self.assertEqual(lines["#experts"], ["gguf", "8", "8", str(blob)])
+        self.assertEqual(lines["fc_hidden.weight"][:3], ["q8_0", str(N), str(N)])
+        self.assertEqual(lines["self_attn.indexer.index_qk_proj.weight"][:3], ["q8_0", "96", str(N)])
+        self.assertEqual(lines["attn_hyper_connection.block_inject_weight.weight"][:3], ["bf16", str(HC), str(HC * N)])
+        self.assertEqual(lines["mlp.shared_expert_gate.weight"][:3], ["bf16", "1", str(N)])
+        eh = data["blk.9.nextn.eh_proj.weight"].view("<u2").astype(np.uint32) << 16
+        _, _, _, off, size = lines["fc_hidden.weight"]
+        self.assertEqual(dense[int(off):int(off) + int(size)], S.q8_0(eh.view(np.float32).reshape(N, 2 * N)[:, N:].copy()))
+        _, _, _, off, size = lines["pre_fc_norm_embedding.weight"]
+        self.assertEqual(dense[int(off):int(off) + int(size)], data["blk.9.nextn.enorm.weight"].tobytes())
+        experts = list(m.expert_chunks())
+        self.assertEqual([len(e) for e in experts], [blob] * NE)
+        up = (data["blk.9.ffn_up_exps.weight"].view("<u2").astype(np.uint32) << 16).view(np.float32).reshape(NE, FF, N)
+        self.assertEqual(experts[2][FF * N // 32 * 34:2 * FF * N // 32 * 34], S.q8_0(up[2].copy()))
+        where.update(saved)
+        del where["blk.9.attn_q.weight"]
+        with self.assertRaises(S.ConvertError):
+            S.MtpGguf(model, 9)
 
 
 class Qwen4ExpDefaultNameTest(unittest.TestCase):

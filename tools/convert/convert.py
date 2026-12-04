@@ -386,7 +386,19 @@ def convert(a) -> None:
     try:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset())
+        dropped = arch.dropped_layers(model.files[0].metadata)
+        # the next-n block becomes the drafter (mtp/*) unless --mtp-source gives one
+        next_n = S.MtpGguf(model, dropped[0]) if len(dropped) == 1 and not a.mtp_source and base is None else None
+        for layer in dropped:
+            print(f"note: layer {layer} (the GGUF's MTP block) is left out of the main layers"
+                  f"{'; it is the drafter' if next_n else ''}", flush=True)
+            for n in [n for n in model.where if n.startswith(f"blk.{layer}.")]:
+                del model.where[n]
         kv, tensors = source_tensors(model, arch.own_sections)
+        if dropped:   # the pack's metadata counts the layers it holds
+            an = kv["general.architecture"]
+            kv[f"{an}.block_count"] = int(kv[f"{an}.block_count"]) - len(dropped)
+            kv[f"{an}.nextn_predict_layers"] = 0
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
             arch.check(kv, own)
@@ -405,7 +417,7 @@ def convert(a) -> None:
         else:
             dense = S.Dense(model, a.compat_bf16, arch)
             experts = S.Experts(model)
-        mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
+        mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else next_n
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
         if base is not None:
@@ -444,7 +456,11 @@ def convert(a) -> None:
             job.chunks("experts", experts.chunks(), experts.total)
             job.bytes("experts.layout", experts.layout_text())
             t = time.time()
-            offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
+            q8 = {n: t for n, _, _, _, t in tensors if arch.dense_q8(n, t.type_name, int(t.shape[0]))}
+            q8_size = lambda t: math.prod(int(d) for d in t.shape) // 32 * 34
+            q8_rows = lambda n, t: iter([S.q8_0(S._dequantize(model.bytes(n), t.type_name))])
+            offs = w.add_parts("gguf", [Stream(q8_size(t), q8_rows(n, t)) if n in q8 else (src, off, size)
+                                        for n, src, off, size, t in tensors], TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tensor_offsets = dict(zip((x[0] for x in tensors), offs))
             own_entries = {}
@@ -516,12 +532,15 @@ def convert(a) -> None:
                 "sources": sources,
                 "gguf_kv": kv,
                 "tensors": {**{n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
-                                   "bytes": nb, "offset": tensor_offsets[n]}
+                                   "bytes": nb, "offset": tensor_offsets[n]} | (
+                                   {"type": "Q8_0", "type_id": 8, "bytes": q8_size(t)} if n in q8 else {})
                                for n, _, _, nb, t in tensors}, **own_entries},
-                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records},
+                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records + [
+                    {"name": n, "src_type": t.type_name, "dst_type": "Q8_0",
+                     "method": "ggml reference rounding: blocks of 32, fp16 d = amax / 127"} for n, t in q8.items()]},
                 "license": arch.license(kv),
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),
-                                                  "expert_format": "q2_0", "draft_vocab": draft_vocab is not None,
+                                                  "expert_format": mtp.expert_format, "draft_vocab": draft_vocab is not None,
                                                   "dense": ({"tuning": "self_distilled", "sha256": mtp.tuned_sha256}
                                                             if mtp.tuned else {"tuning": None})},
                 "vision": base_meta.get("vision") if base is not None else None if not vision else {"mmproj": "vision/mmproj", "mmproj_bytes": mmproj.stat().st_size,

@@ -8,6 +8,7 @@ Sections are produced as byte-chunk iterators for ModelWriter.add_chunks. Needs 
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import math
@@ -38,6 +39,14 @@ ALIGN = 64                      # between the tensors of `dense`
 EXPERT_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down|gate_up)_exps\.(weight|scale|input_scale)$")
 KIND = {"BF16": "4", "F16": "5", "F32": "2"}
 QWEN = for_architecture("qwen4exp")
+# llama.cpp's merged projections (Qwen4) -> the tensors they hold, in row order
+FUSED = {
+    ".hc_attn_down_inject.weight": (".hc_attn_down.weight", ".hc_attn_inject.weight"),
+    ".hc_ffn_down_inject.weight": (".hc_ffn_down.weight", ".hc_ffn_inject.weight"),
+    ".attn_qkv_gate.weight": (".attn_qkv.weight", ".attn_gate.weight"),
+    ".ssm_beta_alpha.weight": (".ssm_beta.weight", ".ssm_alpha.weight"),
+}
+FUSED_RE = re.compile("(" + "|".join(re.escape(k) for k in FUSED) + ")$")
 
 
 def form_of(name: str, arch=QWEN):
@@ -104,9 +113,45 @@ class SourceModel:
                 if t.name in self.where:
                     raise ConvertError(f"{p.name}: duplicate tensor {t.name}")
                 self.where[t.name] = (g, t, p)
+        self._split_fused()
+
+    def _split_fused(self) -> None:
+        """llama.cpp's merged projections become the tensors they merge: each part is a run of whole rows of the
+        fused tensor, so its bytes are a slice of the source and nothing is converted."""
+        kv = self.files[0].metadata
+        arch = kv.get("general.architecture", "")
+        for name in [n for n in self.where if FUSED_RE.search(n)]:
+            g, t, p = self.where[name]
+            ne1 = int(t.shape[1]) if len(t.shape) == 2 else 0
+            kind = FUSED_RE.search(name).group(0)
+            if kind.startswith(".hc_"):     # down rows, then the hc inject rows
+                key = f"{arch}.hyper_connection.count"
+                rows = [ne1 - int(kv[key]), int(kv[key])] if key in kv else None
+            elif kind == ".attn_qkv_gate.weight":     # q|k|v rows, then the gate's value_dim rows
+                key = f"{arch}.ssm.inner_size"
+                rows = [ne1 - int(kv[key]), int(kv[key])] if key in kv else None
+            else:                           # beta rows, then alpha rows
+                rows = [ne1 // 2, ne1 // 2] if ne1 % 2 == 0 else None
+            if not ne1 or rows is None or min(rows) <= 0:
+                raise ConvertError(f"{name}: shape {list(t.shape)} cannot be split into its parts")
+            row_bytes = t.expected_bytes() // ne1
+            parts = FUSED[kind]
+            del self.where[name]
+            r0 = 0
+            for part, n in zip(parts, rows):
+                part_name = name[:-len(kind)] + part
+                if part_name in self.where:
+                    raise ConvertError(f"{p.name}: {part_name} is both its own tensor and part of {name}")
+                self.where[part_name] = (g, dataclasses.replace(t, name=part_name, shape=[int(t.shape[0]), n],
+                                                                offset=t.offset + r0 * row_bytes), p)
+                r0 += n
 
     def bytes(self, name: str) -> np.ndarray:
-        g, t, p = self.where[name]
+        return self.entry_bytes(self.where[name])
+
+    def entry_bytes(self, entry) -> np.ndarray:
+        """The bytes of a `where` entry (also one no longer in `where`)."""
+        g, t, p = entry
         if p not in self._maps:
             self._maps[p] = np.memmap(p, dtype=np.uint8, mode="r")
         a = g.data_start + t.offset
@@ -219,7 +264,7 @@ class Dense:
                 continue
             form = arch.form_of(name)
             # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16)
-            native = t.type_name not in FLOAT and arch.native(name, t.type_name)
+            native = (t.type_name not in FLOAT and arch.native(name, t.type_name)) or arch.dense_q8(name, t.type_name, int(t.shape[0]))
             # a row gives the first dimension and the rest flattened; meta.tensors has a served tensor's own shape
             if t.type_name not in FLOAT and not native and not compat_bf16:
                 problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
@@ -409,6 +454,7 @@ def mtp_blob(gu: np.ndarray, dn: np.ndarray) -> bytes:
 
 class Mtp:
     """The draft layer's sections, from a directory written by `mtp_fetch.py fetch`."""
+    expert_format = "q2_0"
 
     def __init__(self, src, tuned_dense=None):
         self.src = pathlib.Path(src)
@@ -496,6 +542,105 @@ class Mtp:
             g = q2_0(_bf16_to_f32(np.asarray(gu[e]))).reshape(2 * MTP_FF, MTP_H // 64, 18)
             d = q2_0(_bf16_to_f32(np.asarray(dn[e]))).reshape(MTP_H, MTP_FF // 64, 18)
             yield mtp_blob(g, d)
+
+
+class MtpGguf:
+    """The draft layer's sections from the GGUF's next-n block, in the layout `Mtp` writes. llama.cpp's converter
+    already adds the Gemma "+1" to every norm; the experts are Q8_0 (`#experts gguf 8 8 BLOB`)."""
+    expert_format = "q8_0"
+
+    # GGUF name (without `blk.N.`) -> engine name; `None` marks tensors handled apart
+    NAMES = {
+        "nextn.enorm.weight": "pre_fc_norm_embedding.weight", "nextn.hnorm.weight": "pre_fc_norm_hidden.weight",
+        "nextn.hc_head_norm.weight": "hyper_connection_mixer.hc_norm.weight",
+        "nextn.hc_head_down.weight": "hyper_connection_mixer.input_mix_weight_down.weight",
+        "nextn.hc_head_up.weight": "hyper_connection_mixer.input_mix_weight_up.weight",
+        **{f"hc_{g}_{s}.weight": f"{h}_hyper_connection.{d}.weight" for g, h in (("attn", "attn"), ("ffn", "mlp"))
+           for s, d in (("norm", "hc_norm"), ("down", "input_mix_weight_down"), ("up", "input_mix_weight_up"),
+                        ("inject", "block_inject_weight"))},
+        "attn_q.weight": "self_attn.q_proj.weight", "attn_k.weight": "self_attn.k_proj.weight",
+        "attn_v.weight": "self_attn.v_proj.weight", "attn_output.weight": "self_attn.o_proj.weight",
+        "attn_q_norm.weight": "self_attn.q_norm.weight", "attn_k_norm.weight": "self_attn.k_norm.weight",
+        "indexer.q_norm.weight": "self_attn.indexer.q_layernorm.weight",
+        "indexer.k_norm.weight": "self_attn.indexer.k_layernorm.weight",
+        "ffn_gate_inp.weight": "mlp.gate.weight", "ffn_gate_inp_shexp.weight": "mlp.shared_expert_gate.weight",
+        "ffn_gate_shexp.weight": "mlp.shared_expert.gate_proj.weight",
+        "ffn_up_shexp.weight": "mlp.shared_expert.up_proj.weight",
+        "ffn_down_shexp.weight": "mlp.shared_expert.down_proj.weight",
+        "nextn.eh_proj.weight": None, "indexer.q_proj.weight": None, "indexer.k_proj.weight": None,
+        "ffn_gate_exps.weight": None, "ffn_up_exps.weight": None, "ffn_down_exps.weight": None,
+    }
+
+    def __init__(self, model, layer: int):
+        p = f"blk.{layer}."
+        self.where = {n[len(p):]: model.where[n] for n in model.where if n.startswith(p)}
+        if set(self.where) != set(self.NAMES):
+            raise ConvertError(f"next-n block {layer}: unexpected tensors "
+                               f"{sorted(set(self.where) ^ set(self.NAMES))}")
+        self.model = model
+        self.tuned = self.tuned_sha256 = None
+        self.dense_lines: list[str] = []
+
+    def source_sha256(self) -> str:
+        h = hashlib.sha256()
+        for n in sorted(self.where):
+            h.update(n.encode())
+            h.update(self.model.entry_bytes(self.where[n]))
+        return h.hexdigest()
+
+    def _f32(self, n: str) -> np.ndarray:
+        _, t, _ = self.where[n]
+        a = _dequantize(self.model.entry_bytes(self.where[n]), t.type_name)
+        return a.reshape([int(d) for d in reversed(t.shape)]) if len(t.shape) > 1 else a
+
+    def _tensors(self):
+        """(engine name, float32 values) in the order `Mtp` writes them (sorted by name)."""
+        out = {e: self._f32(g) for g, e in self.NAMES.items() if e is not None}
+        eh = self._f32("nextn.eh_proj.weight")
+        n = eh.shape[1] // 2
+        out["fc_embedding.weight"], out["fc_hidden.weight"] = eh[:, :n], eh[:, n:]
+        out["self_attn.indexer.index_qk_proj.weight"] = np.concatenate(
+            [self._f32("indexer.q_proj.weight"), self._f32("indexer.k_proj.weight")])
+        out["mlp.shared_expert_gate.weight"] = out["mlp.shared_expert_gate.weight"].reshape(1, -1)
+        return sorted(out.items())
+
+    def dense_chunks(self):
+        off = 0
+        for name, arr in self._tensors():
+            if arr.ndim == 1:
+                raw, kind, rows, cols = arr.astype(np.float32).tobytes(), "f32", 1, arr.size
+            else:
+                rows, cols = arr.shape
+                if name in MTP_Q8:
+                    raw, kind = q8_0(np.ascontiguousarray(arr)), "q8_0"
+                else:
+                    u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+                    if np.count_nonzero(u32 & 0xFFFF):
+                        raise ConvertError(f"next-n tensor {name} is not exact in BF16")
+                    raw, kind = (u32 >> 16).astype("<u2").tobytes(), "bf16"
+            pad = (-off) % 256
+            if pad:
+                yield b"\0" * pad
+                off += pad
+            yield raw
+            self.dense_lines.append(f"{name} {kind} {rows} {cols} {off} {len(raw)}")
+            off += len(raw)
+
+    def dense_index(self) -> bytes:
+        n, ff = (int(x) for x in self.where["ffn_gate_exps.weight"][1].shape[:2])
+        return ("\n".join(self.dense_lines + [f"#experts gguf 8 8 {3 * n * ff // 32 * 34}"]) + "\n").encode("utf-8")
+
+    def expert_chunks(self):
+        """One blob per expert: the gate rows, the up rows, then the down rows, each Q8_0."""
+        parts = []
+        for p in ("gate", "up", "down"):
+            n = f"ffn_{p}_exps.weight"
+            t = self.where[n][1]
+            if t.type_name != "BF16":
+                raise ConvertError(f"next-n {n} is {t.type_name}, expected BF16")
+            parts.append(self.model.entry_bytes(self.where[n]).view("<u2").reshape([int(x) for x in reversed(t.shape)]))
+        for e in range(parts[0].shape[0]):
+            yield b"".join(q8_0(_bf16_to_f32(np.asarray(w[e]))) for w in parts)
 
 
 def draft_vocab_bytes(path, n_vocab: int | None = None) -> bytes:

@@ -55,7 +55,7 @@ JOYAI_PATTERNS = [
 PRE_PATTERNS = {"joyai-llm": JOYAI_PATTERNS, "hy_v4": JOYAI_PATTERNS, "hy4": JOYAI_PATTERNS}
 PRE_SOURCES = {"joyai-llm": "JOYAI_LLM", "hy_v4": "HY_V4", "hy4": "HY_V4"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
-IGNORE_MERGES = set()
+IGNORE_MERGES = {"qwen4"}
 
 
 class Tokenizer:
