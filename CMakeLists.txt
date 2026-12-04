@@ -1169,6 +1169,11 @@ add_executable(gdn_chunk_parity tests/models/qwen4exp/prefill/gdn_chunk_parity.c
 target_link_libraries(gdn_chunk_parity PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
 target_include_directories(gdn_chunk_parity PRIVATE ${CMAKE_SOURCE_DIR}/include)
 basalt_gpu_test(NAME gdn_chunk_parity COMMAND gdn_chunk_parity)
+# the prompt GDN kernels at 32 value heads equal the first 32 heads of a 48-head run, bit for bit (GPU, synthetic)
+add_executable(gdn_heads_parity tests/models/qwen4exp/prefill/gdn_heads_parity.cpp)
+target_link_libraries(gdn_heads_parity PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+target_include_directories(gdn_heads_parity PRIVATE ${CMAKE_SOURCE_DIR}/include)
+basalt_gpu_test(NAME gdn_heads_parity COMMAND gdn_heads_parity)
 # the hyper-connection reads and prompt-path products on matrices held only as 8-bit copies
 # against the bf16 ones (GPU, synthetic, no model; --bench adds timings)
 add_executable(hc8_parity tests/models/qwen4exp/kernels/hc8_parity.cpp)
