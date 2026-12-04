@@ -5,6 +5,7 @@
 // on the row's place. Every launch enqueues on `stream`.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace basalt::models::hy4 {
