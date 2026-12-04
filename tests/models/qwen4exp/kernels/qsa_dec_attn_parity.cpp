@@ -47,10 +47,9 @@ struct Pools {
 };
 }  // namespace
 
-int main(int argc, char** argv) {
-    const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
-    const k::QsaShapes s = k::qsa_real_shapes();
+void run_shape(int iters, const k::QsaShapes& s) {
     const int H = (int) s.n_head_kv, D = (int) s.head_dim, NH = (int) s.n_head, P = (int) s.page_size;
+    std::printf("=== qsa_dec_attn_parity NH=%d H=%d D=%d ===\n", NH, H, D);
     const int max_cells = 40000, pages = max_cells / P, MAXQ = 8;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -366,8 +365,9 @@ int main(int argc, char** argv) {
                 out[1] = down(out_new, (size_t) NH * D);
                 // CPU double reference
                 double max_ref = 0, e_old = 0, e_new = 0, e_vs_old = 0;
+                const int G = NH / H;
                 for (int h = 0; h < NH; ++h) {
-                    const int kvh = h / 12;
+                    const int kvh = h / G;
                     std::vector<double> sc;
                     std::vector<int> rowv;
                     for (int c = 0; c < w; ++c) {
@@ -509,7 +509,25 @@ int main(int argc, char** argv) {
                             mode, cold ? "cold" : "warm", tot / iters * 1000.0);
             }
         }
+        cudaFree(flush);
+        cudaFree(ids);
+        cudaFree(scr);
     }
+    cudaFree(p.kq); cudaFree(p.vq); cudaFree(p.ks); cudaFree(p.vs);
+    cudaFree(p.kp); cudaFree(p.vp); cudaFree(p.table);
+    cudaFree(q4_pool[0]); cudaFree(q4_pool[1]);
+    cudaFree(q); cudaFree(qfull); cudaFree(steps);
+    cudaFree(out_ref); cudaFree(out_new); cudaFree(gated_ref); cudaFree(gated_new);
+    cudaFree(out_fm); cudaFree(gated_fm); cudaFree(xq_ref); cudaFree(xq_fm);
+    cudaStreamDestroy(st);
+}
+
+int main(int argc, char** argv) {
+    const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
+    run_shape(iters, k::qsa_real_shapes());
+    k::QsaShapes s2048 = k::qsa_real_shapes();
+    s2048.n_head = 16;
+    run_shape(iters, s2048);
     std::printf("%s\n", g_fail ? "qsa_dec_attn_parity: FAIL" : "qsa_dec_attn_parity: OK (bitwise)");
     return g_fail ? 1 : 0;
 }

@@ -58,7 +58,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     std::fill_n(h_qseg_, basalt::kernels::kQsaSegMaxRows + 8, QsaSeg{});
     // the QSA chain's segment kernels need unrotated INT8 K/V in every slot, resident or streamed (--kv-resident)
     if (!qsa_dec_fused_supported(s) || !qsa_dec_attn_shape_ok(s)) {
-        err = "verify: batch windows need the native QSA kernels (12 query heads per KV head)";
+        err = "verify: batch windows need the native QSA kernels (8 or 12 query heads per KV head)";
         return false;
     }
     batch_stream_ = false;
