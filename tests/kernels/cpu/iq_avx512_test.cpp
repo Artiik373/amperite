@@ -34,7 +34,7 @@ namespace cpu = basalt::kernels::cpu;
 
 namespace {
 
-constexpr int H = cpu::H, FF = cpu::FF, MAXT = 8, MODES = 4;
+constexpr int H = 2560, FF = 640, MAXT = 8, MODES = 4;   // a Flash-Next expert's widths
 
 struct Frozen {
     int type;

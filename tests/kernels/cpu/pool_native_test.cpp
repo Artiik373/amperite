@@ -30,7 +30,7 @@ namespace cpu = basalt::kernels::cpu;
 
 namespace {
 
-constexpr int H = cpu::H, FF = cpu::FF, MAXT = cpu::MAXT;
+constexpr int H = 2560, FF = 640, MAXT = cpu::MAXT;   // a Flash-Next expert's widths
 constexpr int kBlobs = 48;   // distinct blobs per format; experts index into them
 
 // NVFP4: rows quantized from random values with a spread of block scales, and the blob's FP32 scale tail.

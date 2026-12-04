@@ -36,7 +36,7 @@ namespace cpu = basalt::kernels::cpu;
 
 namespace {
 
-constexpr int H = cpu::H, FF = cpu::FF, MAXT = cpu::MAXT;
+constexpr int H = 2560, FF = 640, MAXT = cpu::MAXT;   // a Flash-Next expert's widths
 
 // Random bytes with a valid small fp16 scale at the start of each block; mode 1 pins every code to its extreme.
 void fill(std::vector<uint8_t>& v, int type, uint64_t seed, int mode) {
