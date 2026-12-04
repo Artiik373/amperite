@@ -8,6 +8,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -274,7 +275,10 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
 }
 
 bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {
-    if (head == nullptr || !head->loaded() || head->planes() || !kernels::native_mmvq_supported(head->type())) {
+    const bool head_ok = head != nullptr && head->loaded() &&
+                         (head->planes() ? kernels::q80p_supported((int) n_embd_, c_.block - 1)
+                                         : kernels::native_mmvq_supported(head->type()));
+    if (!head_ok) {
         err = "dflash2: the target's head is not in a form the drafter reads";
         return false;
     }
@@ -433,7 +437,10 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     // rows 1 .. B - 1: the head's candidates, the selector's projection, one path through them
     wg::norm_pack(x_ + N, norm_, c_.eps, N, D1, act_, xn_, s);
     kernels::native_quantize_q8_1(xn_, hq_, (int) N, D1, s);
-    kernels::native_mmvq(head_->type(), head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, D1, s);
+    if (head_->planes())
+        kernels::q80p_mmvq(head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, D1, s);
+    else
+        kernels::native_mmvq(head_->type(), head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, D1, s);
     kernels::row_logprobs(logits_, D1, (int) n_vocab_, picks_, c_.top_k, lp_, lp_scr_, s);
     {
         const uint16_t* w[1] = {sel_h_};
