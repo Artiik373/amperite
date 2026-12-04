@@ -314,6 +314,60 @@ int main(int argc, char** argv) {
                     nsub, u0, gb_px / 1e3, gb_px / u0, u1, gb_ex / 1e3, gb_ex / u1, u2, gb_ex / u2, u1 / u0);
         cudaFree(flush);
     }
+    {   // 5. q80_mmvq_rows at n_in = 2048
+        constexpr int nin2 = 2048, bpr2 = 64;
+        constexpr size_t rb2 = (size_t) bpr2 * blk;
+        const int r2 = 2048, ns2 = 512;
+        std::vector<uint8_t> hw2((size_t) r2 * rb2);
+        for (size_t i = 0; i < hw2.size(); i += 4) {
+            const uint32_t v = rng();
+            std::memcpy(&hw2[i], &v, 4);
+        }
+        for (size_t b = 0; b < (size_t) r2 * bpr2; ++b) {
+            const __half d = __float2half(std::fabs(nd(rng)) * 2e-4f + 1e-5f);
+            std::memcpy(&hw2[b * blk], &d, 2);
+        }
+        std::vector<int32_t> m2(ns2);
+        for (int i = 0; i < ns2; ++i) m2[i] = (i % 29 == 0) ? -1 : ((i * 3) % r2);
+        std::vector<int32_t> gm2 = m2;
+        for (int32_t& v : gm2) if (v < 0) v = 0;
+        void *w2 = nullptr, *wg2 = nullptr, *xq2 = nullptr;
+        float *x2 = nullptr, *ya = nullptr, *yb = nullptr, *yc = nullptr;
+        int32_t *dm2 = nullptr, *dgm2 = nullptr;
+        ck(cudaMalloc(&w2, hw2.size()), "w2");
+        ck(cudaMalloc(&wg2, (size_t) ns2 * rb2), "wg2");
+        ck(cudaMalloc(&xq2, k::native_q8_1_bytes(nin2, 1)), "xq2");
+        ck(cudaMalloc(&x2, (size_t) nin2 * 4), "x2");
+        ck(cudaMalloc(&ya, (size_t) ns2 * 4), "ya");
+        ck(cudaMalloc(&yb, (size_t) ns2 * 4), "yb");
+        ck(cudaMalloc(&yc, (size_t) ns2 * 4), "yc");
+        ck(cudaMalloc(&dm2, m2.size() * 4), "dm2");
+        ck(cudaMalloc(&dgm2, gm2.size() * 4), "dgm2");
+        ck(cudaMemcpy(w2, hw2.data(), hw2.size(), cudaMemcpyHostToDevice), "w2 up");
+        ck(cudaMemcpy(dm2, m2.data(), m2.size() * 4, cudaMemcpyHostToDevice), "dm2 up");
+        ck(cudaMemcpy(dgm2, gm2.data(), gm2.size() * 4, cudaMemcpyHostToDevice), "dgm2 up");
+        k::gather_rows((const uint8_t*) w2, (int64_t) rb2, dgm2, ns2, (uint8_t*) wg2, s);
+        k::q80p_pack(w2, r2, s, nin2);
+        std::vector<float> hx2((size_t) nin2);
+        for (auto& v : hx2) v = nd(rng);
+        ck(cudaMemcpy(x2, hx2.data(), hx2.size() * 4, cudaMemcpyHostToDevice), "x2 up");
+        k::native_quantize_q8_1(x2, xq2, nin2, 1, s);
+        k::native_mmvq(8, wg2, xq2, ya, nin2, ns2, 1, s);
+        k::native_q8_0_mmvq_stream(wg2, xq2, yb, nin2, ns2, s);
+        k::q80_mmvq_rows(w2, dm2, xq2, yc, nin2, ns2, s);
+        ck(cudaStreamSynchronize(s), "sync2048");
+        std::vector<float> ha(ns2), hb(ns2), hc(ns2);
+        ck(cudaMemcpy(ha.data(), ya, ha.size() * 4, cudaMemcpyDeviceToHost), "ha");
+        ck(cudaMemcpy(hb.data(), yb, hb.size() * 4, cudaMemcpyDeviceToHost), "hb");
+        ck(cudaMemcpy(hc.data(), yc, hc.size() * 4, cudaMemcpyDeviceToHost), "hc");
+        int bad2 = 0;
+        for (int i = 0; i < ns2; ++i)
+            bad2 += std::memcmp(&ha[(size_t) i], &hc[(size_t) i], 4) != 0 || std::memcmp(&ha[(size_t) i], &hb[(size_t) i], 4) != 0;
+        std::printf("rows by map n_in 2048, %d of %d rows: %s (%d differ)\n", ns2, r2, bad2 ? "FAIL" : "bitwise", bad2);
+        if (bad2) fail = 1;
+        cudaFree(w2); cudaFree(wg2); cudaFree(xq2); cudaFree(x2); cudaFree(ya); cudaFree(yb); cudaFree(yc);
+        cudaFree(dm2); cudaFree(dgm2);
+    }
     std::printf("%s\n", fail ? "q80_proxy_parity: FAIL" : "q80_proxy_parity: OK");
     return fail;
 }
