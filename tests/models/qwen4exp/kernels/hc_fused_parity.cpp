@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
     for (int si = (req_n == 2048 ? 1 : 0); si < n_shapes; ++si) {
     const int N = shapes[si].N, HC = 4, D = N * HC, LR = shapes[si].LR, NE = shapes[si].NE, KT = shapes[si].KT,
               FF = shapes[si].FF, TM = 8;
-    K::ple_set_dims(N);
+    basalt::models::qwen4exp::active_shape_index_ref() = N == 2048 ? basalt::models::qwen4exp::kA3bShape : basalt::models::qwen4exp::kFlashShape;
     std::printf("hc_fused_parity: shape N=%d LR=%d NE=%d K=%d FF=%d\n", N, LR, NE, KT, FF);
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -208,8 +208,7 @@ int main(int argc, char** argv) {
             K::fused_gr_read_multi(a, T, x.xn, s);
             if (router) {
                 K::bf16_gemv_fp32_mmvf_multi(x.mix, N, dwr, x.logits, NE, N, NE, T, s);
-                if (NE == 512) K::native_router_top10_multi(x.logits, x.ids, x.w, T, s);
-                else K::native_router_top8_multi(x.logits, x.ids, x.w, T, s);
+                K::native_router_multi(x.logits, x.ids, x.w, T, 512, 10, s);
             }
         } else {
             K::HcFusedArgs a;

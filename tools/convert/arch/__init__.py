@@ -24,6 +24,11 @@ class Arch:
     not_in_dense: frozenset = frozenset()
     # tensor name -> section that holds it alone (2 MiB aligned); such tensors are left out of `gguf`
     own_sections: dict[str, str] = {}
+
+    def own_section_bytes(self, name, tensor):
+        """Bytes of a tensor that gets a section of its own (default: the GGUF block geometry)."""
+        return tensor.expected_bytes()
+
     # drafter, hc8 and vision sections
     side_sections = True
     # only the vision projector section (vision/mmproj), written when --mmproj is given
@@ -46,6 +51,10 @@ class Arch:
     def dense_q8(self, name: str, type_name: str, ne0: int) -> bool:
         """A float projection written to the `gguf` section as Q8_0 (the engine serves it only quantized); `ne0` is its row width."""
         return False
+
+    def split_source(self, model, kv: dict) -> None:
+        """Rewrites the source model's tensor table before anything reads it (a weight a converter stored merged is two tensors
+        of the pack)."""
 
     def mtp_layers(self, kv: dict) -> list[int]:
         """Layers of the source that are the drafter's: written to mtp/* sections instead of the main ones."""
@@ -83,5 +92,5 @@ def register(arch: Arch, *names: str) -> None:
 
 def for_architecture(name) -> Arch:
     """The rules for `general.architecture`; an architecture without its own entry is converted as Flash-Next."""
-    from . import qwen4exp, hy4flash  # noqa: F401  (register themselves)
+    from . import qwen4exp, hy4flash, glm5next  # noqa: F401  (register themselves)
     return REGISTRY.get(name) or REGISTRY["qwen4exp"]

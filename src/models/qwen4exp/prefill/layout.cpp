@@ -82,7 +82,7 @@ basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, co
 // grow (every expert is streamed once per chunk, so a bigger chunk streams fewer bytes per token).  The sizes are
 // counted with the same `take` sequence `init` uses; a mismatch makes `init` fail with "do not fit", never overlap.
 // the conv input, which the recurrence reuses as its scratch
-uint64_t gdn_qkv_bytes(size_t T) { return std::max<uint64_t>((uint64_t) T * C * 4, gdn_work_bytes((int64_t) T)); }
+uint64_t gdn_qkv_bytes(size_t T) { return std::max<uint64_t>((uint64_t) T * C * 4, gdn_work_bytes((int64_t) T, (int) HV)); }
 uint64_t gdn_set_bytes(size_t T) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<uint8_t>(gdn_qkv_bytes(T), ok); a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
@@ -99,9 +99,8 @@ uint64_t hc_set_bytes(size_t T) {
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const basalt::kernels::QsaShapes& s) {
     Alloc a; a.count_only = true; bool ok = true;
-    const int64_t QV = std::max(ZV, NH * 256);   // a query or attention row
-    a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * NH * 512, ok); a.take<float>(T * QV, ok);
-    a.take<float>(T * 128, ok); a.take<float>(T * 512, ok); a.take<float>(T * QV, ok); a.take<uint16_t>(T * QV, ok);
+    a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * 2 * ZV, ok); a.take<float>(T * ZV, ok);
+    a.take<float>(T * IDXD, ok); a.take<float>(T * IDXQ, ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
     a.take<float>((size_t) attn_batch * basalt::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
@@ -170,8 +169,8 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
     if (mp.fallback) a.take<uint16_t>(T * K * N, ok);
     a.take<float>(mb.gu, ok);
     if (mp.fallback) a.take<uint16_t>(T * K * FF, ok);
-    a.take<float>(T * K * N, ok); a.take<float>(T * FF, ok);
-    a.take<float>(T * FF, ok); a.take<uint16_t>(T * FF, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
+    a.take<float>(T * K * N, ok); a.take<float>(T * SFF, ok);
+    a.take<float>(T * SFF, ok); a.take<uint16_t>(T * SFF, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
     if (mp.any) {
         a.take<uint8_t>(mb.xq, ok);
         a.take<float>(mb.h, ok);
@@ -196,6 +195,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
+    s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     m.cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     {
@@ -203,8 +203,8 @@ bool Prefill::carve(size_t T, void* alloc) {
         const bool fz = fused_layout(T, m.src != nullptr);
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz);
         const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
-                                                                           m.attn_batch, s), moe_set_bytes(T, m.g->n_expert, fz),
-                                          hc_set_bytes(T)});
+                                                                           m.attn_batch, s),
+                                          moe_set_bytes(T, m.g->n_expert, fz), hc_set_bytes(T)});
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         m.region = base;
         m.region_bytes = region;
@@ -224,10 +224,9 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * ZV, ok);
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
-        const int64_t QV = std::max(ZV, NH * 256);
-        m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * NH * 512, ok);
-        m.q = b.take<float>(T * QV, ok); m.idx_raw = b.take<float>(T * 128, ok); m.q_idx = b.take<float>(T * 512, ok);
-        m.attn = b.take<float>(T * QV, ok); m.attn_h = b.take<uint16_t>(T * QV, ok);
+        m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 2 * ZV, ok);
+        m.q = b.take<float>(T * ZV, ok); m.idx_raw = b.take<float>(T * IDXD, ok); m.q_idx = b.take<float>(T * IDXQ, ok);
+        m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
         m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
         m.attn_scratch = b.take<float>((size_t) m.attn_batch * basalt::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
@@ -240,7 +239,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.GU = c.take<float>(mb.gu, ok);
         m.Hh = mp.fallback ? c.take<uint16_t>(T * K * FF, ok) : nullptr;
         m.Dm = c.take<float>(T * K * N, ok);
-        m.sgate = c.take<float>(T * FF, ok); m.sup = c.take<float>(T * FF, ok); m.sh_h = c.take<uint16_t>(T * FF, ok);
+        m.sgate = c.take<float>(T * SFF, ok); m.sup = c.take<float>(T * SFF, ok); m.sh_h = c.take<uint16_t>(T * SFF, ok);
         m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
         if (mp.any) {
             m.Xq = c.take<uint8_t>(mb.xq, ok);
@@ -266,7 +265,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.used_of[i] = i;
     }
     m.ple_emb = o.take<float>(T * N, ok);
-    m.ple_norm = o.take<float>((size_t) basalt::kernels::NG_HC_DIM, ok);
+    m.ple_norm = o.take<float>((size_t) basalt::kernels::ple_hc_dim(), ok);
     take_stage(o, ss, s, m.stage, ok);
     m.T = (int64_t) T;
     return ok;
@@ -311,6 +310,7 @@ namespace { constexpr uint64_t kSizingSlack = 8u << 20; }   // alignment slack o
 
 uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk) {
     // the same allocation sequence as `init`, counted
+    sync_dims(g);
     const size_t T = (size_t) chunk;
     bool ok = true;
     Alloc o;
@@ -325,6 +325,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
+    s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
@@ -340,7 +341,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     }
     for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
     f(T * N);
-    f((size_t) basalt::kernels::NG_HC_DIM);
+    f((size_t) basalt::kernels::ple_hc_dim());
     basalt::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
     return o.used + kSizingSlack;
@@ -348,6 +349,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
 
 bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
                           uint64_t* used, uint64_t* capacity) {
+    sync_dims(g);
     Prefill p;
     Impl& m = *p.impl_;
     m.g = &g;

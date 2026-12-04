@@ -15,7 +15,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
-#include "basalt/kernels/cpu/exl3.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/ms_kernels.hpp"

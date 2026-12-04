@@ -1,4 +1,4 @@
-// Real-artifact Q4_0, Q5_0 or Q8_0 PLE rows against ggml's reference dequantizer.
+// Real-artifact Q4_0, Q5_0, Q5_1 or Q8_0 PLE rows against ggml's reference dequantizer.
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/ggml/ggml.h"
@@ -16,9 +16,9 @@ int main(int argc, char** argv) {
     }
     basalt::GgufFile gguf(argv[1]);
     const auto* tensor = gguf.find("per_layer_token_embd.weight");
-    if (!tensor || (tensor->type != 2 && tensor->type != 6 && tensor->type != 8) || tensor->shape.size() != 2 ||
+    if (!tensor || (tensor->type != 2 && tensor->type != 6 && tensor->type != 7 && tensor->type != 8) || tensor->shape.size() != 2 ||
         tensor->shape[0] != 160) {
-        std::fprintf(stderr, "expected Q4_0, Q5_0 or Q8_0 PLE [160, N]\n");
+        std::fprintf(stderr, "expected Q4_0, Q5_0, Q5_1 or Q8_0 PLE [160, N]\n");
         return 2;
     }
     const ggml_type type = (ggml_type) tensor->type;

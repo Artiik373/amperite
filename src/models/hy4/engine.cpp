@@ -771,9 +771,9 @@ struct Engine::Impl {
         xq = dalloc<uint8_t>(k::native_q8_1_bytes(std::max(max_in, kDenseFf), 1) * M, owned);
         xq2 = dalloc<uint8_t>(k::native_q8_1_bytes(std::max(max_in, kDenseFf), 1) * M, owned);
         xlq = dalloc<uint8_t>(k::native_q8_1_bytes(kLatent, 1) * kMaxP, owned);
-        // a decode window's scratch, or a wide window's (EXL3: the SwiGLU rows only)
-        const size_t wide = k::exl3_expert_supported(xl.gu_type, xl.n_embd, xl.n_ff)
-                                ? k::exl3_wide_scratch_bytes(kMaxEnt, kExpertFf)
+        // a decode window's scratch, or a wide window's
+        const size_t wide = k::exl3_expert_supported(xl.gu_type, xl.d_type, xl.n_embd, xl.n_ff)
+                                ? k::exl3_expert_scratch_bytes(kMaxEnt, xl.n_embd, xl.n_ff)
                                 : k::native_expert_scratch_bytes(kMaxEnt, kExpertFf);
         exp_scratch = dalloc<uint8_t>(std::max(k::native_expert_scratch_bytes(kMaxT * kExpertsUsed, kExpertFf), wide), owned);
         route_ids = dalloc<int32_t>(kMaxEnt, owned);

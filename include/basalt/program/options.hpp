@@ -25,6 +25,11 @@ struct CommonOptions {
     std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED
     int64_t max_new = 16;
     int64_t max_context = kDefaultContext;
+    /// `--stall-seconds N`: how long a served request's heartbeat (tokens, prompt chunks, verify windows) may stand
+    /// still before the engine is ended so the server starts it again, instead of a spin kernel holding the GPU
+    /// forever.  A prompt layer that reads its experts from the pack can take longer than a decode step, so a pack
+    /// that spills raises it (#1076).  0 = never.
+    int stall_seconds = 60;
     bool greedy = true;
     uint64_t seed = 0;
     int top_k = 20;
@@ -53,6 +58,9 @@ struct CommonOptions {
     /// --kv-resident N: K/V streaming, N cells of each attention layer in VRAM and the rest in page-locked RAM (0: all in
     /// VRAM), for the models that take it
     int64_t kv_resident = 0;
+    /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
+    /// for the models with an n-gram table
+    std::string ple_io = "direct";
     int diag_rows = 0;
     /// --loopcd MODE:W: LoopCD for a looped model (0 off, 1 hidden, 2 logits, 3 adaptive logits) and its strength W
     int loopcd = 0;
@@ -80,10 +88,19 @@ struct CommonOptions {
     /// --grammar on|off: a request's "grammar" key is enforced on the sampled tokens (the vocabulary is read from the
     /// pack at start).  Off: the key is ignored and the decode loop pays one pointer test per window.
     bool grammar = false;
+    /// --more-samplers on|off: --serve takes a request's tfs, typ, top_a, xtc, dyna and sm keys.  Off (the default)
+    /// a request that sets one of them to more than off is refused, naming the flag.
+    bool more_samplers = false;
+    bool kv_pool = true;               ///< --kv-pool on|off: a model with a KV pool backs every slot's cells from it (off: each slot's own, fixed)
     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id> [<id> ...]` lines, then `BDONE <slot> ...`).
+    /// A model whose slots come from its KV pool (ModelAdapter::pool_slots) sets it itself: --max-running caps it.
     int batch = 0;
+    bool batch_given = false;  ///< --batch on the command line
+    /// --max-running N: the most requests a model whose slots come from its KV pool runs at once (vLLM's max_num_seqs;
+    /// 0: the model's own most, ModelAdapter::pool_slots)
+    int max_running = 0;
     bool resident_budget_given = false;  // --resident-budget-gib on the command line
     bool pool_affinity_given = false;    // --pool-affinity on the command line
     bool pool_workers_given = false;     // --pool-workers on the command line
@@ -123,7 +140,7 @@ struct CommonOptions {
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes
     bool diag_serial_prompt = false;       ///< --diag-serial-prompt: an adapter model reads its prompt one decode step at a time
     std::string diag_logits;               ///< --diag-logits FILE: an adapter model writes the logits of each decoded row
-    bool diag_batch_check = false;         ///< --diag-batch-check: the batch conformance check over --batch N sessions (model/batch_check.hpp)
+    bool diag_batch_check = false;         ///< --diag-batch-check: the batch conformance check over --batch (or --max-running) N sessions (model/batch_check.hpp)
     bool diag_gpu_check = false;           ///< --diag-gpu-check: the several-GPUs conformance check over --tokens-file (model/gpu_check.hpp)
     bool diag_gpu_same = false;            ///< --diag-gpu-same: gpu-mode split with both stages on one GPU (split_same), the split's bitwise reference
     std::string diag_gpu_trace;            ///< --diag-gpu-trace FILE: the check writes its logits and picks there
@@ -147,6 +164,9 @@ struct CommonOptions {
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
     /// RAM); the KV cache itself is positional and stays where it is.
     int prompt_cache = 6;
+    /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
+    /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.
+    int64_t checkpoint_pool_mib = 4096;
     int64_t conversation_cache_mib = 0; // opt-in host RAM for independent conversations
     int conversation_cache_slots = 4;
     int64_t conversation_cache_min_free_mib = 2560;

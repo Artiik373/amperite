@@ -348,9 +348,10 @@ public:
         return f;
     }
 
+    int max_slots() const override { return 1; }   // one slot: no slot flags
     program::GpuModes gpu_modes() const override { return {1, 0, 0}; }
-    const char* model_name() const override { return "GigaChat4-37B-A4B"; }
-    const char* community_quant() const override { return "NVFP4"; }
+    const char* model_name(const core::Json&) const override { return "GigaChat4-37B-A4B"; }
+    const char* community_quant(const core::Json&) const override { return "NVFP4"; }
     model::TokenNames token_names() const override { return {{"<|message_sep|>\n\n", "</s>"}, "<|role_sep|>\n", "", "", ""}; }
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {

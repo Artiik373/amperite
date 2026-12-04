@@ -155,31 +155,57 @@ void unit_tests() {
         const int nb = d.propose(8, out_b);
         check(na == nb && std::memcmp(out_a, out_b, 8 * sizeof(int32_t)) == 0, "propose_after matches append + propose");
     }
+    {   // sync() extends incrementally on matching prefix and resets cleanly on divergence or shrink
+        SuffixDrafter inc(3, 64, 4096);
+        std::vector<int32_t> turn1;
+        for (int i = 0; i < 64; ++i) turn1.push_back(100 + i);
+        inc.sync(turn1.data(), turn1.size());
+        check(inc.size() == turn1.size(), "sync from empty indexes initial turn");
+
+        std::vector<int32_t> turn2 = turn1;
+        for (int i = 10; i < 18; ++i) turn2.push_back(100 + i);
+        inc.sync(turn2.data(), turn2.size());
+
+        SuffixDrafter fresh(3, 64, 4096);
+        fresh.append(turn2.data(), turn2.size());
+        int32_t oa[8] = {}, ob[8] = {};
+        const int na = inc.propose(8, oa);
+        const int nb = fresh.propose(8, ob);
+        check(na == nb && na == 8 && inc.last_match() == fresh.last_match() &&
+              std::memcmp(oa, ob, 8 * sizeof(int32_t)) == 0, "sync incremental extension matches fresh drafter");
+
+        // exact same sequence is a no-op that still proposes identically
+        inc.sync(turn2.data(), turn2.size());
+        check(inc.last_match() == 0, "sync clears last_match");
+        const int nc = inc.propose(8, oa);
+        check(nc == nb && std::memcmp(oa, ob, 8 * sizeof(int32_t)) == 0, "sync on identical history preserves proposals");
+
+        // divergent sequence resets and does not propose from earlier history
+        std::vector<int32_t> other = {100, 101, 102, 999, 100, 101, 102};
+        inc.sync(other.data(), other.size());
+        const int nd = inc.propose(4, oa);
+        check(inc.size() == other.size() && nd == 4 && oa[0] == 999, "sync on divergent history resets stale entries");
+
+        // shorter prefix resets cleanly
+        std::vector<int32_t> shorter = {100, 101, 102};
+        inc.sync(shorter.data(), shorter.size());
+        check(inc.size() == 3 && inc.propose(4, oa) == 0, "sync on shorter history resets");
+        inc.sync(nullptr, 0);
+        check(inc.size() == 0, "sync to empty clears history");
+    }
+    {   // min_match < 3 clamps both min_match_ and max_match_ to at least 3
+        SuffixDrafter d(1, 2, 1024);
+        const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 10, 11, 12};
+        d.append(doc.data(), doc.size());
+        int32_t out[4] = {};
+        check(d.propose(4, out) == 4 && out[0] == 13 && out[1] == 14 && d.last_match() == 3,
+              "ctor clamps max_match_ to clamped min_match_");
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace
 
-int main(int argc, char** argv) {
-    if (argc > 1 && std::strcmp(argv[1], "--simulate") == 0) {
-        int K = 8, first = 2;
-        if (argc > 3 && std::strcmp(argv[2], "--k") == 0) { K = std::atoi(argv[3]); first = 4; }
-        std::printf("%-28s %8s | %-44s | %-44s\n", "prompt", "tokens", "continue: tok/step  proposals  acc/proposal",
-                    "copy: tok/step  proposals  acc/proposal");
-        for (int f = first; f < argc; ++f) {
-            const std::vector<int32_t> ids = read_ids(argv[f]);
-            if (ids.size() < 64) continue;
-            const size_t half = ids.size() / 2;
-            const Sim c = simulate({ids.begin(), ids.begin() + half}, {ids.begin() + half, ids.end()}, K);
-            const size_t a = ids.size() / 3, b = 2 * ids.size() / 3;
-            const Sim p = simulate(ids, {ids.begin() + a, ids.begin() + b}, K);
-            const char* name = std::strrchr(argv[f], '/') ? std::strrchr(argv[f], '/') + 1 : argv[f];
-            std::printf("%-28s %8zu | %8.2f %10.1f%% %10.2f              | %8.2f %10.1f%% %10.2f\n", name, ids.size(),
-                        (double) c.tokens / c.steps, 100.0 * c.proposals / c.steps,
-                        c.proposals ? (double) c.accepted / c.proposals : 0.0, (double) p.tokens / p.steps,
-                        100.0 * p.proposals / p.steps, p.proposals ? (double) p.accepted / p.proposals : 0.0);
-        }
-        return 0;
-    }
+int run_suffix_drafter_test() {
     unit_tests();
     return g_fail ? 1 : 0;
 }

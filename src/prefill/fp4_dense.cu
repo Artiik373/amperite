@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -174,6 +175,7 @@ template <int N, class F> __device__ __forceinline__ void with_live(int live, F&
 // BF: the plain product's dst is BF16, rounded once (Add widens it, adds in fp32 and rounds once).
 template <bool SWIGLU, bool ADD, bool BF = false>
 __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     constexpr int branches = SWIGLU ? 2 : 1;
     constexpr int loaded_rows = kBR / branches;
     extern __shared__ __align__(128) unsigned char shared_bytes[];
@@ -206,7 +208,6 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
         }
         mbar_init(&sh.tile_in, 1);
         mbar_init(&sh.tile_out, kConsumerWarps);
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
 
@@ -253,6 +254,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
             }
             asm volatile("cp.async.commit_group;" ::: "memory");
             asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncwarp();
         }
         const int fetch_at = max(first, ktiles - kFetchStages);
 #pragma unroll 1
@@ -464,6 +466,9 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                 }
             }
     }
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 
 // One warp per token row (and per padding row of the last scale tile).  Token scale g = amax / (6 * 448); per 16 values
@@ -475,6 +480,7 @@ template <bool NORM, bool AMAX = false, class In = float, class Xn = float>
 __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
                                 float* __restrict__ gs, int cols, int64_t ld, int64_t rows, const float* __restrict__ nw = nullptr,
                                 float eps = 0.0f, Xn* __restrict__ xn = nullptr, const float* __restrict__ rowmax = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     const int lane = threadIdx.x & 31;
     const int64_t r = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int nb = cols / 16, ktiles = cols / 256;
@@ -550,7 +556,8 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
     }
     const float g = amax * (1.0f / (6.0f * 448.0f));
     if (lane == 0) gs[r] = g;
-    const float inv_g = amax > 0.0f ? 1.0f / g : 0.0f;
+    const float raw_inv_g = g > 0.0f ? 1.0f / g : 0.0f;
+    const float inv_g = isfinite(raw_inv_g) ? raw_inv_g : 0.0f;
     for (int b = lane; b < nb; b += 32) {
         float v[16];
         float m = 0.0f;
@@ -562,7 +569,9 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
         }
         const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
         const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
-        const float inv = sd > 0.0f ? 1.0f / (sd * g) : 0.0f;
+        const float sd_g = sd * g;
+        const float raw_inv = sd_g > 0.0f ? 1.0f / sd_g : 0.0f;
+        const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
         uint32_t w[2] = {0, 0};
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -574,6 +583,9 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
         *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
         srow[(tile_base + b / 16) * kScaleTileBytes + (b & 15)] = (uint8_t) sb;
     }
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 
 // ----------------------------------------------------------------------------------------------------- host

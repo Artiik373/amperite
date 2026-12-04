@@ -25,7 +25,7 @@ std::string profile_key(const basalt::core::Json& meta) {
 }
 
 std::vector<std::string> shipped_profiles(const std::string& key) {
-    if (key != "qwen4exp-48x512" && key != "qwen4exp-40x256") return {};
+    if (key != "qwen4exp-48x512") return {};
     return {key + ".prof"};
 }
 
@@ -34,10 +34,10 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     // Speculation needs the pack's drafter; prompt chunks are sized from what the expert cache can lend; the experts
     // the GPU does not hold go to page-locked RAM when they fit (a plain file mapping when not); the adaptive tier
     // of a server on one card runs a round every window.  An explicit flag always wins.
-    if (!o.spec_given && !o.mtp.empty()) o.spec = 8;
+    if (!o.spec_given && (!o.mtp.empty() || !o.dflash2.empty())) o.spec = 8;
     if (!o.prefill_given) {
         o.prefill_auto = o.prefill_auto_fit = true;
-        o.prefill_auto_max = 32768;
+        o.prefill_auto_max = 65536;
         o.prefill_chunk = o.prefill_auto_max;
     }
     if (!o.mmap_experts && !o.resident_cpu_experts && o.shared_expert_arena.empty() && !o.expert_profile.empty()) {
@@ -82,8 +82,8 @@ std::optional<int> prepare_input_options(Options& o) {
     }
     if (o.kv.empty()) o.kv = "fp16";
     if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        basalt::log::error("basalt generate", "--kv must be fp16, int8, q4_0 or k8v4");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5") {
+        basalt::log::error("basalt generate", "--kv must be fp16, int8, q4_0, nvfp4, k8v4 or k8v5");
         return 2;
     }
     return std::nullopt;
@@ -105,10 +105,6 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
         o.top_p <= 0 || o.top_p > 1 || o.top_k < 0 || o.expert_cache < -1 ||
         o.pool_workers < 0) {
         basalt::log::error("basalt generate", "invalid sampling or resource parameter");
-        return 2;
-    }
-    if (o.exl3_variant < 0 || o.exl3_variant > 3) {
-        basalt::log::error("basalt generate", "--exl3-variant must be 0, 1, 2 or 3");
         return 2;
     }
     if (!(o.prefill_cpu_share >= 0.0 && o.prefill_cpu_share <= 1.0)) {
@@ -146,8 +142,8 @@ std::optional<int> validate_kv_streaming(const Options& o) {
         basalt::log::error("basalt generate", "--kv-resident must be >= 0");
         return 2;
     }
-    if (o.kv == "k8v4" && o.kv_resident > 0) {
-        basalt::log::error("basalt generate", "--kv k8v4 does not support --kv-resident streaming (yet)");
+    if ((o.kv == "k8v4" || o.kv == "k8v5") && o.kv_resident > 0) {
+        basalt::log::error("basalt generate", "--kv %s does not support --kv-resident streaming (yet)", o.kv.c_str());
         return 2;
     }
     return std::nullopt;
@@ -161,13 +157,14 @@ bool normalize_speculation_options(Options& o) {
         o.spec = 1;   // one-token windows; the verifier is still sized for 2 or more tokens
         o.suffix_draft = 0;
         o.mtp.clear();
+        o.dflash2.clear();
     }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer (at most the verifier width); the draft policy (basalt/spec/draft_policy.hpp) takes one only where it pays.
     // --suffix-draft 0 turns it off.
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
+        o.spec = std::min(o.spec + 2, 8);   // kVerifySegMaxT
     }
     return no_spec;
 }

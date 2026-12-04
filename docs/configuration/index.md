@@ -5,7 +5,7 @@ Every setting: server options, engine flags, and the sampling fields. Effects on
 
 - [How settings are given](#how-settings-are-given) · [Automatic settings](#automatic-settings) · [Server](#server) · [Model and GPUs](#model-and-gpus)
 - [Context and KV](#context-and-kv-cache) · [Expert cache](#expert-cache-and-memory) · [Prompt](#prompt-processing) · [Drafting](#drafting)
-- [Slots](#parallel-slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Control vectors](#control-vectors)
+- [Slots](#slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Control vectors](#control-vectors)
 - Pages: [models and the router](models.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [examples](examples.md), [diagnostics](diagnostics.md)
 
 ## How settings are given
@@ -95,7 +95,7 @@ Command line `--name`; the Where column says which config block takes it.
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `max-context` | engine | tokens | 8192 | Longest context. Shared by `parallel` slots. The KV cache grows with it. |
-| `kv` | engine | Flash-Next: `fp16`, `int8`, `q4_0`, `k8v4`; Inkling 2 Mini: `fp16`, `fp8`, `int8` | `fp16` | KV storage. Flash-Next: `int8` halves VRAM, `q4_0` is 4-bit after rotation, `k8v4` keeps K int8 and V 4-bit (816 bytes per cell against `int8`'s 1,056), not with `kv-resident`. Any other value is refused. |
+| `kv` | engine | Flash-Next: `fp16`, `int8`, `q4_0`, `k8v4`; Inkling 2 Mini: `fp16`, `fp8`, `int8`, `nvfp4` | `fp16` | KV storage. Flash-Next: `int8` halves VRAM, `q4_0` is 4-bit after rotation, `k8v4` keeps K int8 and V 4-bit (816 bytes per cell against `int8`'s 1,056), not with `kv-resident`. Any other value is refused. |
 | `kv-resident` | engine | cells (min 20,480) or `0` | 0 | Flash-Next only. Keep N cells of KV in VRAM and the rest in pinned RAM. With `parallel` and `kv` `int8`, every slot streams its own K/V this way. |
 | `rope-scaling` | engine | `none`, `linear`, `yarn` | model's, else `none` | Flash-Next only. Extend past the trained length. Fixed for the run. |
 | `rope-scale` | engine | number | model's, else 1 | Flash-Next only. Factor for `linear` and `yarn`. |
@@ -130,9 +130,7 @@ Command line `--name`; the Where column says which config block takes it.
 | --- | --- | --- | --- | --- |
 | `prefill` | engine | `auto`, `auto:N` (N = 8192, 16384 or 32768), or tokens | `auto` | Flash-Next only. Prompt chunk size. |
 | `prefill-cpu-share` | engine | 0 to 1 | 0.6 | Flash-Next only. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run. |
-| `exl3-variant` | engine | 0 to 3 | 0 | Flash-Next EXL3 packs only. Where the sign vectors sit relative to the Hadamard transforms: bit 0 applies the input signs after the transform, bit 1 applies the output signs before it. |
 | `short-read` | engine | tokens | 64 (`0` = off) | Flash-Next only. A fresh part of at most N tokens is read through decode windows. |
-| `read-beside` | engine | switch | off | With `batch`: a prompt read short enough to take the GPU alone (under 16384 tokens) runs beside the decoding slots instead of holding them back, so their tokens keep coming while a new prompt is read. A read with no slot decoding takes the alone path, so one stream behaves exactly as before. Beside the slots the read lends only RAM-backed cache slots (no other cap when RAM copies exist) and is still slower than a read alone because it shares the GPU with the windows; a conversation checkpoint inside such a read still pauses the windows. |
 | `read-decode-share` | engine | number 0..1 | 0.5 | With `batch`: of a prompt chunk read interleaved with the slots' windows, the share of the chunk's time the windows get before the next chunk. `0` runs such a read whole (the windows then wait for it). |
 | `read-live-chunk` | engine | integer tokens, multiple of 256 | 1024 | With `batch`: the chunk a prompt read takes while slots decode, so a long prompt holds the windows back for one short chunk at a time. Capped by the run's own chunk. |
 
@@ -142,7 +140,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `spec` | engine | integer | 8 (MTP), else 0 | Verify windows of at most N tokens. `0` or `1` turns it off. |
+| `spec` | engine | integer | 8 (MTP), 6 (Hy4 DFly2), 8 (Inkling 2 Mini / ERNIE-5.5 DSpark), else 0 | Verify windows of at most N tokens. `0` or `1` turns it off. |
 | `suffix-draft` | engine | tokens | 3 (`0` = MTP only) | Flash-Next only. Prompt lookup: fill a window from an earlier repeat of at least N tokens. |
 | `mtp-max-t` | engine | integer | 0 (= `spec`) | Flash-Next only. Caps the MTP's own windows. |
 | `mtp-window` | engine | cells | 32768 (`0` = all) | Flash-Next only. The drafter attends to the last N cells. |
@@ -150,18 +148,26 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `route-tail-skip` | engine (`[R]`) | `true` or 1 to 9 | off | Flash-Next only. **Changes output.** Skips experts no GPU holds when they rank R or lower in every window entry. Needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |
 | `route-prior` | engine (`[LAMBDA]`) | `true` or 0 to 16 | off | Flash-Next only. **Changes output.** Adds LAMBDA to held experts' router logits. Needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |
 
-## Parallel slots
+## Slots
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `parallel` | entry | 1..8 | 1 | Serve N requests at once. Sets the engine's `batch`. Flash-Next needs `kv` `int8` for N above 1 (another format stops the start, naming it). With `kv-resident`, each slot keeps only those cells in VRAM. |
-| `slot-full-context` | entry | switch | off | Give every slot the whole `max-context`, at N times the KV. |
+| `max-running` | entry | 1..64 | the model's most | For a model whose slots come from its KV pool (Qwen3.6-35B-A3B, Qwen3.8-27B, Inkling 2 Mini, DeepSeek-V4.1-Flash): the most requests that run at once, vLLM's `max_num_seqs` (running.md). Slots are made beside one conversation of the whole `max-context`, on one card or several. A model with fixed slots refuses it. |
+| `parallel` | entry | 1..64 | 1 | For a model that runs a fixed number of slots (Flash-Next, Hy4-flash; GLM and ERNIE run one slot and take no slot flag): serve N requests at once, each slot up to the whole `max-context`. Sets the engine's `batch`; a model that batches fewer slots stops the start, naming its limit (Hy4-flash and Flash-Next 8). Flash-Next needs `kv` `int8` for N above 1. With `kv-resident`, each slot keeps only those cells in VRAM. A model whose slots come from its KV pool refuses it. |
+| `kv-pool` | entry | switch | on | A model with a KV pool backs every slot's cells from one pool as its conversation grows; off (`--no-kv-pool`): each of `max-running` slots holds its own KV for the whole `max-context`, fixed at start (the engine's `--kv-pool off`). Off takes `max-running` 2 or more (one slot's pool already grows with its conversation); DeepSeek refuses it. |
+
+## Stalled requests
+
+| Setting | Where | Type, values | Default | What it does |
+| --- | --- | --- | --- | --- |
+| `stall-seconds` | engine | seconds | 60 (`0` = never) | End the engine when a served request's heartbeat (a token, a prompt chunk, a verify window) stops for this long, so the server starts it again instead of a stuck kernel holding the GPU. Raise it on a pack whose prompt layers read experts from the SSD: such a layer can take longer than a decode step, and at the default it is ended mid-read (#1076). |
 
 ## Conversation cache
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `prompt-cache` | engine | integer | 6 | Conversation checkpoints kept, about 118 MB of RAM each on Flash-Next (page-locked, held from start with one more per slot). `0` reads every prompt from the start. |
+| `prompt-cache` | engine | integer | 6 | Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start. |
+| `checkpoint-pool-mib` | engine | MiB | 4096 | Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM available at start. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool. |
 | `prompt-cache-every` | engine | tokens | 16384 (`0` = off) | Flash-Next only. Also checkpoint every N freshly read tokens (RAM only). |
 | `prompt-cache-root` | engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `turn-token` | engine | token id | 248045 | The token that opens a chat turn; checkpoints go at the last one. |
@@ -177,11 +183,11 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `vision` | entry | `off`, `dynamic`, `cpu`, GPU number | `off` | Image input. A GPU number runs a sidecar on that card (about 2.2 GiB of its expert cache). `cpu` is slow. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision) |
+| `vision` | entry | `off`, `dynamic`, `cpu`, GPU number | `off` | Image input. A GPU number runs a sidecar on that card (a slice of its expert cache). `cpu` is slow. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision) |
 | `image-url-host` | server | `HOST` or `HOST:PORT`, repeatable | none | Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md) |
 | `image-dir` | server | directory, repeatable | none | Allow image files under this directory from other machines. [image sources](image-sources.md) |
 | `image-remote-only` | server | switch | off | Treat this machine's requests as remote too. [image sources](image-sources.md) |
-| `video-max-tokens` | entry | 64 to 65536 | 8192 | The most image tokens one video takes over all its frames. Video needs `vision` and FFmpeg 6, 7, 8 or 9 on the machine. [running](../running.md#video) |
+| `video-max-tokens` | entry | 64 to 262144 | the model's own video budget, else 8192 | The most image tokens one video takes over all its frames. Video needs `vision` and FFmpeg 6, 7, 8 or 9 on the machine. [running](../running.md#video) |
 
 Diagnostic flags: [diagnostics](diagnostics.md).
 

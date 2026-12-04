@@ -7,7 +7,6 @@
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
-#include "basalt/kernels/cpu/exl3.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -29,7 +28,6 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--dump-residual") o.dump_residual = args.next("--dump-residual");
     else if (a == "--dump-mixed") o.dump_mixed = args.next("--dump-mixed");
     else if (a == "--dump-routing") o.dump_routing = args.next("--dump-routing");
-    else if (a == "--ple-gguf") o.ple_gguf = args.next("--ple-gguf");
     else if (a == "--ple-io") o.ple_io = args.next("--ple-io");
     else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(args.next("--ple-row-cache"));
     else if (a == "--ple-inflight") o.ple_inflight = std::atoi(args.next("--ple-inflight"));
@@ -47,10 +45,13 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         const std::string v = args.next("--prefill");
         o.prefill_given = true;
         o.prefill_auto = v == "auto" || v.rfind("auto:", 0) == 0;
-        // auto:N (N = 16384 or 32768) lets auto take chunks above 8192
+        // auto:N (N = 16384, 32768, or 65536) lets auto take chunks above 8192
         const long long want_max = v.rfind("auto:", 0) == 0 ? std::atoll(v.c_str() + 5) : 8192;
         o.prefill_auto_fit = v == "auto";
-        o.prefill_auto_max = o.prefill_auto_fit || want_max >= 32768 ? 32768 : want_max >= 16384 ? 16384 : 8192;
+        o.prefill_auto_max = o.prefill_auto_fit || want_max >= 65536 ? 65536
+                             : want_max >= 32768                     ? 32768
+                             : want_max >= 16384                     ? 16384
+                                                                     : 8192;
         o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
     }
     else if (a == "--vram-elastic") o.vram_elastic = true;
@@ -60,16 +61,10 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
     else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
     else if (a == "--spec-corrupt") o.spec_corrupt = std::atoi(args.next("--spec-corrupt"));
-    else if (a == "--conversation-cache-disk-min-tokens") o.conversation_cache_disk_min_tokens = std::max(0LL, std::atoll(args.next("--conversation-cache-disk-min-tokens")));
-    else if (a == "--dflash2") o.dflash2 = args.next("--dflash2");
     else if (a == "--mtp-window") o.mtp_window = std::atoll(args.next("--mtp-window"));
     else if (a == "--adapt-every") { o.adapt_every = std::atoi(args.next("--adapt-every")); o.adapt_every_given = true; }
     else if (a == "--adapt-decay") { o.adapt_decay = (float) std::atof(args.next("--adapt-decay")); o.adapt_decay_set = true; }
     else if (a == "--prefill-cpu-share") o.prefill_cpu_share = std::atof(args.next("--prefill-cpu-share"));
-    else if (a == "--exl3-variant") {
-        o.exl3_variant = std::atoi(args.next("--exl3-variant"));
-        basalt::kernels::cpu::exl3_set_variant(o.exl3_variant);
-    }
     else if (a == "--relaxed-drafting") {   // the value is optional: a number in (0, 1] when one follows
         o.relaxed_drafting = kRelaxedDraftingDefault;
         if (args.peek() != nullptr) {
@@ -83,21 +78,11 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         }
     }
     else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(args.next("--short-read")));
-    else if (a == "--read-beside") o.read_beside = true;
-    else if (a == "--read-decode-share") {
-        const double f = std::atof(args.next("--read-decode-share"));
-        if (f < 0.0 || f > 1.0) { basalt::log::error("basalt", "--read-decode-share needs 0 to 1"); { code = 2; return true; } }
-        o.read_decode_share = f;
-    }
-    else if (a == "--read-live-chunk") {
-        const long long n = std::atoll(args.next("--read-live-chunk"));
-        if (n < 256 || n % 256 != 0) {
-            basalt::log::error("basalt", "--read-live-chunk needs a multiple of 256, at least 256");
-            { code = 2; return true; }
-        }
-        o.read_live_chunk = n;
-    }
     else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
+    else if (a == "--drafter") {
+        o.drafter = args.next("--drafter");
+        if (o.drafter != "mtp" && o.drafter != "dflash2") { basalt::log::error("basalt", "--drafter: mtp or dflash2"); { code = 2; return true; } }
+    }
     else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(args.next("--mtp-max-t")));
     else if (a == "--control-vector") o.cvec_files.push_back({args.next("--control-vector"), 1.0f});
     else if (a == "--control-vector-scaled") {
@@ -173,6 +158,9 @@ std::optional<int> finish_flags(Options& o) {
         return 2;
     }
     if (o.diag_batch_check) o.serve = true;   // the batch slots exist in the serving engine, which runs the check
+    // every request is served in a slot; a K/V whose attention has no batch kernels (rotated 4-bit and K8Vx formats) runs
+    // each slot's window on the verifier's solo path, the slots taking turns
+    if (o.serve) o.batch = std::max(o.batch, 1);
     if (o.resident_budget_given) {   // the resident mode with a RAM budget
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = true;
         o.resident_headroom = 0;

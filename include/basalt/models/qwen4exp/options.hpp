@@ -7,10 +7,8 @@
 namespace basalt::models::qwen4exp {
 
 struct Options : CommonOptions {
-    /// The GGUF that carries the n-gram (PLE) table: empty reads it from the model file, which otherwise serves it.
+    /// The GGUF that carries the n-gram (PLE) table: empty reads it from the model file.
     std::string ple_gguf;
-    /// How the n-gram table is read.  Direct (default) = unbuffered SSD reads, table never in RAM.
-    std::string ple_io = "direct";
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
@@ -87,7 +85,8 @@ struct Options : CommonOptions {
     /// Names the model's draft layer when it has one (the file); empty means no drafter.
     std::string mtp;
     int64_t conversation_cache_disk_min_tokens = 8192;
-    std::string dflash2;  ///< standalone Q8_0 DFlash2 pack; replaces MTP
+    std::string dflash2;          ///< the pack whose `dflash2` section is the drafter (set instead of `mtp`)
+    std::string drafter;          ///< --drafter: mtp or dflash2 (empty: the block drafter when the pack has one)
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// The share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the pinned arena while the
     /// CPU computes the rest (host-planned verify windows).  Set from the startup link probe.
@@ -102,7 +101,6 @@ struct Options : CommonOptions {
     float adapt_decay = 0.7f;   ///< the usage counts are multiplied by this after each adaptation (--adapt-decay)
     bool adapt_decay_set = false;
     double prefill_cpu_share = 0.6;   ///< the share of the streamed prompt experts the CPU computes (--prefill-cpu-share)
-    int exl3_variant = 0;             ///< where an EXL3 pack's sign vectors sit relative to its Hadamard transforms (--exl3-variant)
     /// --diag-fixed-experts: every expert row runs the same way whatever the cards hold: a prompt's on the GPU (the
     /// missed experts read over PCIe, no CPU share), a window's on the CPU pool (the windows see no expert in VRAM), so
     /// placements that differ (a split and its reference on one card) compute the same rows
@@ -118,15 +116,6 @@ struct Options : CommonOptions {
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
     /// the batched path)
     int64_t short_read = 64;
-    /// --read-beside: a prompt read too short to pay for the side thread runs beside the slots' decode windows
-    /// anyway, whenever a slot is decoding, instead of holding them back.  A read with no slot decoding takes the
-    /// same path as without the flag, so one stream behaves as it always did.
-    bool read_beside = false;
-    /// --read-decode-share F: of a prompt chunk read interleaved with the slots' windows, the share of the chunk's
-    /// time the windows get before the next chunk (0.5; 0 turns the interleaving off and the read runs whole).
-    double read_decode_share = 0.5;
-    /// --read-live-chunk N: the chunk a prompt read takes while slots decode (1024; the run's own chunk caps it).
-    int64_t read_live_chunk = 1024;
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     int mtp_max_t = 0;
     /// A control vector on the residual stream (basalt/kernels/cvec.hpp), with llama.cpp's flags: the

@@ -4,6 +4,7 @@
 //
 //   inkling2_tokenizer_test <ignore_merges.tsv> <Inkling-2-Mini pack>      exit 77 when the pack is not there
 #include "basalt/program/pretok_o200k.hpp"
+#include "models/inkling2/adapter.hpp"
 
 #include <cstdio>
 #include <cstdlib>

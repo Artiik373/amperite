@@ -1,10 +1,8 @@
 // src/models/qwen4exp/prefill/gemm.cu - see include/basalt/models/qwen4exp/prefill/gemm.hpp.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
-#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/ms_kernels.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
-#include "basalt/kernels/cpu/exl3.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 
 #include <cublasLt.h>
@@ -25,6 +23,7 @@
 #include <mutex>
 #include <tuple>
 #include "basalt/core/diag.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 
 
@@ -48,8 +47,7 @@ void note(cublasStatus_t s, const char* what) {
 cublasHandle_t g_prepared[16] = {};
 
 // Under --diag-main-card-bits, the main card's algorithm for a product, as its cublasLt heuristic picks it within the workspace: the one
-// cublasGemmEx runs there (checked bit for bit against it on an RTX 5090, and on an RTX 5060 Ti running the 5090's
-// algorithm).  Shared by every stage's Gemm, made once per product shape.
+// cublasGemmEx runs there (bit-identical to it).  Shared by every stage's Gemm, made once per product shape.
 struct MainAlgo {
     cublasLtMatmulDesc_t op = nullptr;
     cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
@@ -109,6 +107,7 @@ bool Gemm::prepare_handle(std::string& err) {
 }
 
 Gemm::~Gemm() {
+    const core::OnDevice od(device_);
     if (handle_) cublasDestroy((cublasHandle_t) handle_);
     if (lt_) cublasLtDestroy((cublasLtHandle_t) lt_);
     if (!external_) {
@@ -122,6 +121,7 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     cublasHandle_t h = nullptr;
     int dev = 0;
     cudaGetDevice(&dev);
+    device_ = dev;
     if (dev >= 0 && dev < 16 && g_prepared[dev] != nullptr) {
         h = g_prepared[dev];
         g_prepared[dev] = nullptr;
@@ -153,6 +153,8 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
 
 bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
     // every failure names the call and the real status, so "no VRAM" can be told from a broken install
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess) device_ = dev;
     cublasHandle_t h = nullptr;
     if (const cublasStatus_t s = cublasCreate(&h); s != CUBLAS_STATUS_SUCCESS) {
         err = "prefill gemm: cublasCreate: cuBLAS status " + std::to_string((int) s);
@@ -249,20 +251,6 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta) {
-    // An EXL3 matrix is dequantized in whole 128-row blocks (the output transform mixes 128 rows)
-    const bool exl3 = basalt::kernels::cpu::exl3_type(ggml_type);
-    if (exl3) {
-        int64_t rows = scratch_elems_ / K / 128 * 128;
-        if (rows <= 0) { basalt::log::error("basalt", "prefill gemm: scratch too small for K=%lld", (long long) K); std::exit(1); }
-        if (rows > N) rows = N;
-        if (ldy <= 0) ldy = N;
-        for (int64_t r0 = 0; r0 < N; r0 += rows) {
-            const int64_t n = (N - r0 < rows) ? N - r0 : rows;
-            basalt::kernels::exl3_dequant_dense_f16(ggml_type, W_blocks, K, N, r0, n, scratch_, stream_);
-            f16(X, scratch_, Y + r0, T, n, K, ldy, beta);
-        }
-        return;
-    }
     if (basalt::ms_tensor_type((uint32_t) ggml_type)) {   // the signs follow all N rows: the dequantizer needs N
         int64_t rows = scratch_elems_ / K;
         if (rows <= 0) { basalt::log::error("basalt", "prefill gemm: scratch too small for K=%lld", (long long) K); std::exit(1); }

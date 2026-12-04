@@ -92,10 +92,13 @@ struct DecMoe {
     uint32_t* stage_len = nullptr;   // every expert's blob bytes
     cudaStream_t st_s = nullptr;
     cudaEvent_t st_fork = nullptr, st_join = nullptr;
+    int64_t stage_blob = 0;      ///< bytes of one blob and the staging slots: the staged share's table is planned again from the measured link
+    int stage_slots = 0;
     int64_t stage_stride = 0;
     int stage_blocks = 0;
     int stage_min = 0;   // the fewest distinct CPU misses a layer stages a share of
-    bool stage_decode = false;   // decode windows stage too (EXL3: its CPU rows are slower than the link), not only batch windows
+    double stage_pool = 0;   // the pool's bytes per us in the staged-share table
+    bool stage_decode = false;   // decode windows stage too (MS: its CPU rows are slower than the link), not only batch windows
     // pinned staging of the residency uploads: the copies take their source from here, so the call does
     // not wait for the stream; a ring of slots, each reused only after the window's stream sync
     uint8_t* pin = nullptr;

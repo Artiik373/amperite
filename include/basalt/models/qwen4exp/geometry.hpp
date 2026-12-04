@@ -1,23 +1,23 @@
-// basalt/models/qwen4exp/geometry.hpp - the Flash-Next drafter's Q2_0 expert blob layout.
-//
-// The model's own shape is runtime (`core::ModelGeometry`, read from the file); these sizes are only the layout of the
-// Flash-Next MTP pack's Q2_0 expert blobs.
+// basalt/models/qwen4exp/geometry.hpp - Flash-Next's expert widths and its blob's layout.
 #pragma once
 
 #include "basalt/kernels/cpu/expert.hpp"
 
 namespace basalt::kernels::cpu {
 
-inline constexpr int BLOB_H = 2560;      // the blob's n_embd
-inline constexpr int BLOB_FF = 640;      // the blob's expert width
-inline constexpr int ROW_GU = BLOB_H * 2 / 8;         // 640 B of codes per gate/up row
-inline constexpr int ROW_D = BLOB_FF * 2 / 8;         // 160 B of codes per down row
-inline constexpr int SC_GU = BLOB_H / QK;             // 40 weight blocks per gate/up row
-inline constexpr int SC_D = BLOB_FF / QK;             // 10 weight blocks per down row
-inline constexpr size_t BLOB = 3ull * (BLOB_H * BLOB_FF * BB / QK);   // 1,382,400
+inline constexpr int H = 2560;      // n_embd
+inline constexpr int FF = 640;      // expert intermediate width
+inline constexpr int NE = 512;      // routed experts per layer
+inline constexpr int ROW_GU = H * 2 / 8;         // 640 B of codes per gate/up row
+inline constexpr int ROW_D = FF * 2 / 8;         // 160 B of codes per down row
+inline constexpr int SC_GU = H / QK;             // 40 weight blocks per gate/up row
+inline constexpr int SC_D = FF / QK;             // 10 weight blocks per down row
+inline constexpr size_t BLOB = 3ull * (H * FF * BB / QK);   // 1,382,400
+/// The bytes of one Q2_0 expert blob at other widths (the drafter's experts are the model's: BLOB at Flash-Next's).
+inline constexpr uint64_t q2_blob_bytes(int64_t h, int64_t ff) { return 3ull * (uint64_t) (h * ff * BB / QK); }
 inline constexpr size_t O_GU_CODES = 0;
-inline constexpr size_t O_D_CODES = 2ull * BLOB_FF * ROW_GU;
-inline constexpr size_t O_GU_SCALES = O_D_CODES + 1ull * BLOB_H * ROW_D;
-inline constexpr size_t O_D_SCALES = O_GU_SCALES + 2ull * BLOB_FF * SC_GU * 2;
+inline constexpr size_t O_D_CODES = 2ull * FF * ROW_GU;
+inline constexpr size_t O_GU_SCALES = O_D_CODES + 1ull * H * ROW_D;
+inline constexpr size_t O_D_SCALES = O_GU_SCALES + 2ull * FF * SC_GU * 2;
 
 }  // namespace basalt::kernels::cpu

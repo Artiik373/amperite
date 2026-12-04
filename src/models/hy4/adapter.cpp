@@ -378,6 +378,7 @@ public:
                           ms_since(t0) / 1000.0, (long long) ho.max_context);
         return Server(eng, ho).run();
     }
+    int max_slots() const override { return 1; }   // one slot: no slot flags
     program::GpuModes gpu_modes() const override { return {1, 0, 0}; } 
     bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         auto& ho = static_cast<Hy4Options&>(o);

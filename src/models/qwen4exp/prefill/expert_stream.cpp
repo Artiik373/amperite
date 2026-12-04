@@ -95,6 +95,7 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
 
 bool Prefill::Run::Chunk::Experts::Group::walk() {
     if (cpu_maybe) cudaEventRecord(m.cpu_gev[0], m.cs);
+    for (int i = 0; i < DQ; ++i) m.dq_of[i] = -1;   // the ring's contents are this layer's
     if (!stream_all) {
         size_t staged = 0;
         // staged this far ahead, a slot is copied into again only after the group that read it
@@ -111,7 +112,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                 const uint8_t* bd = rs >= 0 && m.cache ? m.cache->device_slot(rs) : m.ring_peer->slot_ptr(l, e);
                 if (!compute(j, bd, -1)) return false;
             } else {
-                if (!group_gather) cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
+                cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
                 if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j])) return false;
             }
         }

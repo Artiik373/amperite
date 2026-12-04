@@ -5,8 +5,9 @@
 //   * `ngram_rows` - the HOST hash.  Sixteen row indices per token from the last three token ids, computed
 //     with 64-bit multiply/xor and no tensor op at all.  The source computes it on the host
 //     because "ggml has no int64 and no xor".
-//   * `PleTable`  - the row gather.  `per_layer_token_embd.weight` is IQ4_NL and is NOT IN THE DENSE POOL: it is
-//     51.2e9 elements (28.8 GB) and is read straight from the source GGUF section of the model file.
+//   * `PleTable`  - the row gather.  `per_layer_token_embd.weight` is IQ4_NL in the official pack (a standalone table
+//     may also be Q5_0, Q5_1, Q8_0, BF16 or EXL3 rows) and is NOT IN THE DENSE POOL: it is 51.2e9 elements (28.8 GB) and is
+//     read straight from the source GGUF section of the model file.
 //
 // THE HASH IS THE ONE PLACE IN THIS MODEL WHERE A WRONG BIT IS SILENTLY PLAUSIBLE.  Every one of its
 // properties has a rival reading that produces a valid index in range:
@@ -21,50 +22,44 @@
 // All of those are asserted observable in `ple_parity.cpp` rather than trusted.
 #pragma once
 
+#include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
+
 #include <cstdint>
 #include <string>
 
 namespace basalt::kernels {
 
-// ---- geometry.  The widths are the model file's, set once at load by `ple_set_dims`; the rest is the same in every
-// qwen4exp model and checked against the metadata at load.
-inline int NG_N_EMBD = 2560;                    // n_embd
-inline int PLE_HEAD_DIM = 160;                  // qwen4exp.embedding_length_per_layer_input
+// ---- geometry, every value confirmed against Flash-Next's artifact.  Another model's widths are its own: the table's row
+// width is n_embd / 16 (the table's ne0, PleTable::head_dim), the block's widths the active shape's (ple_n_embd).
+inline constexpr int NG_N_EMBD = 2560;          // Flash-Next's n_embd
+inline constexpr int PLE_HEAD_DIM = 160;        // Flash-Next's qwen4exp.embedding_length_per_layer_input, the widest row read
 inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
 inline constexpr int HEADS_PER_NGRAM = 8;       // qwen4exp.ple.heads_per_ngram
 inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16
 inline constexpr int PLE_CONV_KERNEL = 4;       // qwen4exp.ple.conv_kernel
 inline constexpr int32_t PLE_EOS_TOKEN_ID = 248044;
 inline constexpr int NG_HC = 4;                 // hyper_connection.count
-inline int NG_HC_DIM = NG_HC * NG_N_EMBD;
+inline constexpr int NG_HC_DIM = NG_HC * NG_N_EMBD;                      // 10240
+/// The loaded model's widths for the PLE block (the active shape's hidden size; a PLE pack's table rows are a sixteenth of it).
+inline int ple_n_embd() { return models::qwen4exp::active_shape().embd; }
+inline int ple_hc_dim() { return NG_HC * ple_n_embd(); }
 inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;       // 9
 inline constexpr int32_t TOKEN_NULL = -1;       // LLAMA_TOKEN_NULL
 inline constexpr float NG_RMS_EPS = 1e-6f;
 
-// The table: [head_dim, rows] with ne0 = head_dim the FAST axis.  The head-slowest flatten makes 16 rows exactly
-// n_embd values.
-inline constexpr int PLE_HEAD_DIM_MAX = 160;
-inline constexpr int NG_N_EMBD_MAX = PLE_N_HEADS * PLE_HEAD_DIM_MAX;
-inline int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;            // an IQ4_NL row
-inline int PLE_ROW_BYTES_Q5_0 = (PLE_HEAD_DIM / 32) * 22;       // a Q5_0 row
-inline int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;       // a Q8_0 row
-inline int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;               // a BF16 row, two bytes a value
-inline constexpr int PLE_ROW_BYTES_MAX = PLE_HEAD_DIM_MAX * 2;
-inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;   // Flash-Next's table
-
-/// Sets the widths above from the model's n_embd (16 heads of n_embd/16).  False when n_embd is not 16 heads of a
-/// whole number of 32-value blocks, or is over the maximum.
-inline bool ple_set_dims(int n_embd) {
-    if (n_embd <= 0 || n_embd > NG_N_EMBD_MAX || n_embd % (PLE_N_HEADS * 32) != 0) return false;
-    NG_N_EMBD = n_embd;
-    PLE_HEAD_DIM = n_embd / PLE_N_HEADS;
-    NG_HC_DIM = NG_HC * n_embd;
-    PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;
-    PLE_ROW_BYTES_Q5_0 = (PLE_HEAD_DIM / 32) * 22;
-    PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;
-    PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;
-    return true;
-}
+// The table: [160, 320001536] IQ4_NL.  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements =
+// 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
+inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
+inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90: an IQ4_NL row
+inline constexpr int PLE_ROW_BYTES_Q5_0 = (PLE_HEAD_DIM / 32) * 22;       // 110: a Q5_0 row
+inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;       // 120: a Q5_1 row
+inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;       // 170: a Q8_0 row
+inline constexpr int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;                // 320: a BF16 row
+inline constexpr int PLE_ROW_BYTES_MAX = PLE_ROW_BYTES_BF16;
+// An EXL3 row of K bits per value (type id PLE_EXL3_TYPE_BASE + K, K = 1 .. 8): 2 + 20 K bytes, at most 162.
+inline constexpr int PLE_EXL3_TYPE_BASE = 180;
+inline constexpr int ple_exl3_row_bytes(int k, int hd = PLE_HEAD_DIM) { return 2 + hd * k / 8; }
 
 /// The artifact's own hash constants, transcribed from the GGUF metadata:
 ///
@@ -81,8 +76,13 @@ struct PleConsts {
     uint64_t mult[NGRAM_SIZE];
     uint64_t vocab[PLE_N_HEADS];
     uint64_t offset[PLE_N_HEADS];
+    int32_t eos = PLE_EOS_TOKEN_ID;   ///< the id that ends a document: the history behind it is cut
 };
 PleConsts ple_artifact_consts();
+/// The constants a pack's metadata states (`qwen4exp.ple.layer_multipliers`, `ple.head_vocab_sizes`, `ple.head_offsets`, and
+/// `ple.eos_token_id` when it names one),
+/// which are the n-gram hash of that model: another config hashes into another table. Empty string on success.
+std::string ple_consts_from_meta(const GgufFile& g, PleConsts& out);
 
 /// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64.
 ///
@@ -114,7 +114,14 @@ int iq4nl_code(int code);
 ///     y[j + QK4_NL/2] = d * kvalues[qs[j] >> 4];
 /// so byte j carries elements j and j+16 - NOT 2j and 2j+1, which is the natural reading and which produces
 /// a perfectly plausible embedding of the wrong 160 values.
-void iq4nl_dequant_row(const uint8_t* row, float* out160);
+void iq4nl_dequant_row(const uint8_t* row, float* out160, int hd = PLE_HEAD_DIM);
+
+/// One EXL3 n-gram row (ExLlamaV3's exl3_ngram_trellis) -> 160 floats.  The row is 1 + 10 K little-endian uint16:
+/// an fp16 scale, then a tail-biting ring of 160 steps of K bits, step i in stream bits [i K, (i + 1) K), least
+/// significant bit first.  Step i's 16-bit state has its own K bits lowest and the earlier steps' above them, and
+///     out[i] = fp16(fma(1024 + S, 0x1eee, 0xc931)) * scale + bias[i],   S = bytesum(state * 0x83DCD12D mod 2^32)
+/// in float; `bias160` is the row's head's 160 values (`per_layer_token_embd.head_bias`), or null for none.
+void exl3_ring_dequant_row(const uint8_t* row, int k, const float* bias160, float* out160, int hd = PLE_HEAD_DIM);
 
 /// One 320-byte BF16 row -> 160 floats.  bf16 is the top half of an f32, so widening is exact for every value,
 /// normal or not: no codebook, no scale, no rounding to get wrong.  Each pair of bytes is assembled little-endian
@@ -143,6 +150,9 @@ struct PleIoOptions {
     /// (see PleReader::set_keepalive).
     double keepalive_ms = 0;
     double keepalive_window_s = 60;
+    /// The heads' row ranges, which pick an EXL3 row's bias: the same constants the hash is given. The default is
+    /// the artifact's.
+    PleConsts consts = ple_artifact_consts();
 };
 
 /// The PLE table.  Held by pointer-to-impl so this header does not drag the file reader and the I/O ring into every
@@ -164,7 +174,7 @@ public:
     /// Non-blocking prefetch of 16 rows for one token into the reader's row cache while the GPU is busy.
     void prefetch_rows(const uint32_t* rows16);
     void wait_prefetches();
-    /// Plan v0.3 P5: the rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
+    /// The rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
     /// while a single-token `issue` is pending.  The mapped mode gathers row by row.
     bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
@@ -196,7 +206,9 @@ public:
     /// True when `PleIoOptions::lock` was asked for and the whole table was locked (false: pages only pre-touched).
     bool locked() const;
     uint64_t rows() const;
-    /// "IQ4_NL", "Q5_0", "Q8_0" or "BF16".
+    /// Values per row (the table's ne0: n_embd / 16, 160 for Flash-Next); a gathered token is 16 rows of it.
+    int head_dim() const;
+    /// "IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "BF16" or "EXL3R_<K>".
     const char* format() const;
 
     /// 16 row indices -> 2560 floats.  The gathered rows are flattened HEAD-SLOWEST: row h's 160 values

@@ -40,7 +40,7 @@ bool MtpDrafter::parse_index(const FileRange& index, std::vector<Tensor>& out, E
             if (tag == "#experts") {
                 const bool read = (fmt == "exl3" || fmt == "ms" || fmt == "gguf") && (hs >> ex.gu_type >> ex.d_type >> ex.blob) &&
                                   ex.blob != 0;
-                const bool typed = fmt == "exl3" ? basalt::kernels::cpu::exl3_type(ex.gu_type) && basalt::kernels::cpu::exl3_type(ex.d_type)
+                const bool typed = fmt == "exl3" ? basalt::kernels::cpu::exl3_supported(ex.gu_type) && basalt::kernels::cpu::exl3_supported(ex.d_type)
                                  : fmt == "ms"   ? ms_tensor_type((uint32_t) ex.gu_type) && ex.d_type == ex.gu_type
                                                  : ex.gu_type >= 0 && ex.gu_type < 64 && ex.d_type >= 0 && ex.d_type < 64;
                 if (!read || !typed) {
@@ -56,16 +56,7 @@ bool MtpDrafter::parse_index(const FileRange& index, std::vector<Tensor>& out, E
         is >> t.name >> t.kind >> t.rows >> t.cols >> t.off >> t.bytes;
         if (!is) { err = "mtp: malformed dense index line: " + line; return false; }
         if (t.kind == "q8_0") t.type = 8;   // GGML_TYPE_Q8_0
-        else if (t.kind == "exl3") {   // bytes = (k/16)(n/16) W 2 + 2 (k + n): the rate is implied
-            const int64_t k = t.cols, n = t.rows;
-            const int64_t body = (int64_t) t.bytes - 2 * (k + n), per = k * n / 128;   // bytes per word of W
-            if (k % 128 || n % 128 || body <= 0 || body % per || (body / per) % 8) {
-                err = "mtp: bad EXL3 tensor in the dense index: " + line;
-                return false;
-            }
-            t.type = basalt::kernels::cpu::kExl3TypeBase + (int) (body / per) / 8;
-            if (!basalt::kernels::cpu::exl3_type(t.type)) { err = "mtp: bad EXL3 rate: " + line; return false; }
-        } else if (t.kind == "ms") {   // rows of ms_row_bytes(cols, K), then int8 signs[cols]: K is implied
+        else if (t.kind == "ms") {   // rows of ms_row_bytes(cols, K), then int8 signs[cols]: K is implied
             for (int k = 2; k <= 6 && t.type < 0; ++k)
                 if ((uint64_t) t.rows * ms_row_bytes((uint64_t) t.cols, k) + (uint64_t) t.cols == t.bytes) t.type = 120 + k;
             if (t.type < 0) { err = "mtp: bad MS tensor in the dense index: " + line; return false; }
@@ -98,8 +89,15 @@ bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint6
         std::vector<Tensor> tensors;
         if (!parse_index(files.index, tensors, ex, err)) return false;
     }
-    out = dense + (uint64_t) g.n_expert * (ex.native ? ex.blob : (uint64_t) basalt::kernels::cpu::BLOB);
+    out = dense + (uint64_t) g.n_expert * (ex.native ? ex.blob : basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff));
     return true;
+}
+
+ModelGeometry MtpDrafter::draft_geometry(const MtpFiles& files, const ModelGeometry& g) {
+    ModelGeometry d = g;
+    const uint64_t blob = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+    if (blob > 0 && files.experts.size() >= blob) d.n_expert = (int64_t) (files.experts.size() / blob);
+    return d;
 }
 
 }

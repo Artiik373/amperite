@@ -13,6 +13,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include <algorithm>
+#include <atomic>
 #include <vector>
 #include <memory>
 #include <future>
@@ -33,8 +34,6 @@ struct Prefill::Impl {
     int64_t hist_n = 0, hist_tokens = 0;
     bool hist_on = false;
     cudaStream_t cs = nullptr, copy = nullptr;
-    cudaStream_t ds = nullptr;               // the fp16 path's dequant stream (overlaps the GEMMs on cs)
-    cudaEvent_t dq_done[DQ] = {}, dq_free[DQ] = {};   // dequant q finished / the GEMMs that read buffer q finished
     Gemm gemm;
     std::vector<void*> owned;
     // chunk buffers
@@ -68,7 +67,7 @@ struct Prefill::Impl {
     // row map, the group bounds, the group buffers of gathered experts
     void *Xq = nullptr, *Hq = nullptr;
     float* H = nullptr;
-    int32_t* bounds_dev = nullptr;
+    int32_t *ids_identity = nullptr, *bounds_dev = nullptr;
     uint8_t *grp_gu = nullptr, *grp_d = nullptr;
     std::vector<int32_t> bounds_host;
     std::unique_ptr<mmq::Context> mmq_ctx;
@@ -95,6 +94,13 @@ struct Prefill::Impl {
     size_t grp_n = 0, grp_tk = 0;        // int32s allocated; T_max * K (the offset of slot, and of src past it)
     uint16_t* dq_gu[DQ] = {};
     uint16_t* dq_d[DQ] = {};
+    int dq_of[DQ] = {};   // the expert each ring buffer holds, -1 when it holds none
+    // The dequantizer runs on its own stream: `dq_done[s]` is recorded when slot s's fp16 weights are made, and the
+    // compute stream waits on it before the slot's first GEMM; `dq_free[s]` is recorded after the slot's last GEMM, and
+    // the dequantizer waits on it before writing s again.
+    cudaStream_t dq_s = nullptr;
+    cudaEvent_t dq_done[DQ] = {}, dq_free[DQ] = {};
+    bool dq_live = false;
     uint8_t* stage_dev[RING_MAX] = {};
     int ring = STAGE;                        // the slots of this layout's ring (ring_slots)
     std::unique_ptr<Stager> stager;          // the unpinned experts' host copies
@@ -146,6 +152,7 @@ struct Prefill::Impl {
         std::vector<int64_t> tok;            // tokens[from - 2, to)
         int64_t run_pos0 = 0, to = 0;
         bool pending = false;
+        std::atomic<bool> stop{false};
         std::future<void> fut;
     } warm;
 };

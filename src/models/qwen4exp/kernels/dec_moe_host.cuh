@@ -233,9 +233,9 @@ std::string dec_moe_stats_text(const unsigned long long* w, double windows) {
 }
 
 size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff) {
-    return (size_t) kDmCap * n_ff * 2 * sizeof(float) + (size_t) kVerifyMaxT * (n_embd / 32) * sizeof(block_q8_1) +
-           sizeof(DmRing) + (kDmCap + 4) * sizeof(unsigned int) + (size_t) kVerifyMaxT * kDmPredExperts * sizeof(float) +
-           kDmCap * sizeof(unsigned long long) + (size_t) kVerifyMaxT * (n_embd / 32) * sizeof(block_q8_1) + 256;
+    return (size_t) kDmCap * n_ff * 2 * sizeof(float) + (size_t) kVerifyDmMaxT * (n_embd / 32) * sizeof(block_q8_1) +
+           sizeof(DmRing) + (kDmCap + 4) * sizeof(unsigned int) + (size_t) kVerifyDmMaxT * kDmPredExperts * sizeof(float) +
+           kDmCap * sizeof(unsigned long long) + (size_t) kVerifyDmMaxT * (n_embd / 32) * sizeof(block_q8_1) + 256;
 }
 
 std::string dec_moe_peer_diag(const uint32_t* d) {
@@ -252,11 +252,7 @@ std::string dec_moe_peer_diag(const uint32_t* d) {
 }
 
 bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) {
-    // EXL3 experts: the planner is format-blind, and the layer runs native_expert_grouped on the device plan
-    if (cpu::exl3_type(gu_type))
-        return d_type == gu_type && (up_type < 0 || up_type == gu_type) && n_embd == 2560 && n_ff == 640 &&
-               !native_grouped_v1();
-    // MS experts: the same, on ms_expert_grouped
+    // MS experts: the planner is format-blind, and the layer runs ms_expert_grouped on the device plan
     if (basalt::ms_expert_type((uint32_t) gu_type))
         return d_type == gu_type && (up_type < 0 || up_type == gu_type) && ms_expert_supported(gu_type, n_embd, n_ff) &&
                !native_grouped_v1();
@@ -293,6 +289,12 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
     // the fixed-length down dots (kDown40, type 42) are built for n_ff == 640; the others take any n_ff up to it
     const bool ff = n_ff == 640 || (!kDown40Type(d_type) && d_type != 42 && n_ff % 32 == 0 && n_ff > 0 && n_ff < 640);
     return pair && gu && d && ff && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
+}
+
+bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {
+    if (dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) return true;
+    // float-row layers: qfn_run's start check (exl3_expert_supported) has already required the grouped kernels to cover them
+    return !has_peer && f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % kDmThreads == 0;
 }
 
 static const void* dm_peer_fn(bool q2, bool mix = false) {

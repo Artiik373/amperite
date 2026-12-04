@@ -46,7 +46,7 @@ struct ExpertLayout {
     }
 };
 
-/// Plan v0.3 P6: whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI, and BMI2).  Probed in a
+/// Whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI, and BMI2).  Probed in a
 /// file compiled without AVX-512, so asking is safe everywhere.
 bool cpu_avx512_ok();
 /// Whether this CPU (and its OS) runs the AVX2 kernels (AVX, AVX2, FMA, F16C): the floor of every expert kernel
@@ -81,6 +81,8 @@ const ExpertLayout& expert_layout();
 /// `n_embd` / `n_ff` / `swiglu_limit`: the model's expert geometry.
 bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t n_expert, std::string& err,
                              int64_t n_embd, int64_t n_ff, float swiglu_limit = 0.f);
+/// The layout of a model with no routed experts (a dense model): `n_layers` layers, no expert, every blob 0 bytes, nothing native.
+void expert_layout_none(int64_t n_layers);
 /// The newest layout version this engine reads.
 inline constexpr int kExpertLayoutVersion = 9;   // v6: NVFP4 blobs end in a 16-byte scale tail; v7: up_type column; v8: EXL3 types (exl3.hpp); v9: mixed MS layers
 

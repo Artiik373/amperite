@@ -3,7 +3,6 @@
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
-#include "basalt/core/diag.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/on_device.hpp"
@@ -22,7 +21,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cstdio>
 #include <cmath>
 #include <string>
 #include <utility>
@@ -71,14 +69,29 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         one_card = one_card || (v->next_ != nullptr && v->next_->device_ == device_);
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    auto release_from = [](Verifier* first, Verifier* stop) {
+        for (Verifier* s = first; s != stop; s = s->next_) {
+            s->release_gpu_waits(5000);
+            (void) s->peer_released();
+        }
+    };
     for (Verifier* v = this; v != nullptr && !one_card; v = v->next_)
-        if (!v->run_begin(T, tokens, pos0, err)) return false;
+        if (!v->run_begin(T, tokens, pos0, err)) {
+            release_from(this, v);
+            return false;
+        }
     void* u = user;
     for (Verifier* v = this; v != nullptr; v = v->next_) {
         if (one_card && !v->run_begin(T, tokens, pos0, err)) return false;
-        if (!v->run_serve(pool, u, err)) return false;
+        if (!v->run_serve(pool, u, err)) {
+            release_from(v, one_card ? v->next_ : nullptr);
+            return false;
+        }
         if (v->next_ == nullptr && served) served();
-        if (!v->run_end(v->next_ == nullptr ? out : nullptr, err)) return false;
+        if (!v->run_end(v->next_ == nullptr ? out : nullptr, err)) {
+            release_from(v->next_, one_card ? v->next_ : nullptr);
+            return false;
+        }
         u = v->next_user_;
     }
     return true;
@@ -87,9 +100,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 // The window's staging and launch, and the flags that need no host service.
 bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after) {
     using namespace basalt::kernels;
+    if (!commit_flush(err)) return false;
     const OnDevice on_device(device_);
     last_batch_ = false;
-    if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
+    if (T < 1 || T > solo_max_t()) { err = "verify: window size out of range"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
     const ModelGeometry& g = *g_;
@@ -121,7 +135,6 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (gs_split_ && !gs_live_ && !gs_move(true, err)) return false;
     if (dm_ != nullptr) {   // this window's residency, then the peer window ahead of CUDA0's
         if (!dm_begin(err, &gm)) return false;
-        if (dm_->stage_decode && !dm_stage_places(err)) return false;
     }
     ms_host += ms_since(t0);
     if (prof_on_) decode_gaps().verify_end = 0;   // set again only by a collected window
@@ -143,11 +156,18 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     head_from_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     set_head_keep(head_keep());
-    if (!hs_launch(T, err)) return false;
+    if (!hs_launch(T, err)) {
+        if (dm_ != nullptr) { release_gpu_waits(5000); (void) peer_released(); }
+        return false;
+    }
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
     if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
     ms_launch += ms_since(tl);
-    if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    if (le != cudaSuccess) {
+        if (dm_ != nullptr) { release_gpu_waits(5000); (void) peer_released(); }
+        err = std::string("verify: launch: ") + cudaGetErrorString(le);
+        return false;
+    }
     lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
     // a sampled or penalized request's head sampling queued behind the window now, not after a sync
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
@@ -164,8 +184,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
-        if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err))
+        if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err)) {
+            release_gpu_waits(5000);
+            (void) peer_released();
             return false;
+        }
         sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
     }
@@ -184,16 +207,24 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (ar_on()) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                release_gpu_waits(5000);
+                (void) peer_released();
+                return false;
+            }
             ms_host += ms_since(tp);
         }
         ar_handoff();
     } else {
-    // the side branch of layer 1's PLE projections waits for the rows alone
-    const bool ple_early = ple_side_ && do_ple;
+    // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
+    const bool ple_early = (ple_side_ || lb_ == 1) && do_ple;
     if (ple_early) {
         const Clock::time_point tp = Clock::now();
-        if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+        if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+            release_gpu_waits(5000);
+            (void) peer_released();
+            return false;
+        }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         basalt::platform::store_fence();
         *(volatile uint32_t*) (h_flag_ + 8) = 1;
@@ -202,34 +233,6 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_.ple_early = ple_early;
     }
     return true;
-}
-
-WindowExperts& window_experts() {
-    static WindowExperts w;
-    return w;
-}
-
-// --exp expert_trace=N with --draft-log F: F.trace gets, for the first N windows, every served layer's routing and the
-// q8_1 rows of its FFN input (what the warm-up scores the next layer's router on), after a header with the geometry and
-// the warm-up's 4-bit router tables.  Layout (little-endian): header int32 {magic 'XTR1', n_layers, n_expert, n_embd, k,
-// row_bytes}, rq bytes, rs floats; per record int32 {seq, layer, T}, int32 ids[T * k], int32 kind[T * k], T rows.
-static void trace_layer(const CpuWarm& w, int64_t n_layers, int64_t seq, int64_t layer, int T, int k,
-                 const basalt::kernels::DmRing& R, const uint8_t* xq, size_t row_bytes) {
-    static std::FILE* const f = std::fopen((diagnostics().draft_log + ".trace").c_str(), "wb");
-    if (f == nullptr || seq >= (int64_t) exp_flag("expert_trace")) return;
-    static bool head = false;
-    if (!head) {
-        const int32_t h[6] = {0x31525458, (int32_t) n_layers, w.n_expert, w.n_embd, w.k, (int32_t) row_bytes};
-        std::fwrite(h, sizeof h, 1, f);
-        std::fwrite(w.rq.data(), 1, w.rq.size(), f);
-        std::fwrite(w.rs.data(), sizeof(float), w.rs.size(), f);
-        head = true;
-    }
-    const int32_t r[3] = {(int32_t) seq, (int32_t) layer, T};
-    std::fwrite(r, sizeof r, 1, f);
-    std::fwrite(R.ids, sizeof(int32_t), (size_t) T * k, f);
-    std::fwrite(R.kind, sizeof(int32_t), (size_t) T * k, f);
-    std::fwrite(xq, 1, (size_t) T * row_bytes, f);
 }
 
 // The host's side of the window: each layer's ring, served as the GPU reaches it.
@@ -270,8 +273,10 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
                 fl_.last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
                 if (q != cudaErrorNotReady && *seq < want) {
+                    const bool drained = release_gpu_waits(5000);
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
-                          (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
+                          (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
+                          released_note(drained) + peer_released();
                     return -1;
                 }
             }
@@ -320,7 +325,11 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
         if (k == 0 && do_ple && !ple_early) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return -1;
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                release_gpu_waits(5000);
+                (void) peer_released();
+                return -1;
+            }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             basalt::platform::store_fence();
             ms_host += ms_since(tp);
@@ -339,41 +348,8 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             w.blob = nullptr;
             warm_pool_->idle_start(&warm_job, &w);
         }
-        const double ms_layer = ms_since(b);
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += ms_layer;
-        if (l >= 0 && (size_t) l < ms_pool_layer.size()) {   // the PCIe balance reads these per layer
-            ms_pool_layer[(size_t) l] += ms_layer;
-            int64_t cpu_entries = 0;
-            if (dm_ != nullptr) {
-                const int32_t* kind = dm_->h_ring[k].kind;
-                for (int i = 0; i < n * (int) ss.k && kind != nullptr; ++i) cpu_entries += kind[i] < 0 ? 1 : 0;
-            } else cpu_entries += n;
-            cpu_layer[(size_t) l] += cpu_entries;
-        }
-        if (dm_ != nullptr && !diagnostics().draft_log.empty()) {   // the window's distinct experts per token prefix
-            WindowExperts& we = window_experts();
-            static int64_t seq = -1;
-            if (k == 0) we = WindowExperts{}, we.seq = ++seq;
-            const int nt = std::min(n, 8);
-            we.T = nt;
-            we.ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-            we.ms_pool += ms_layer;
-            const basalt::kernels::DmRing& R = dm_->h_ring[k];
-            for (int i = 0; i < nt * (int) ss.k; ++i) {
-                bool first = true;
-                for (int j = 0; j < i && first; ++j) first = R.ids[j] != R.ids[i];
-                if (!first) continue;
-                for (int t = i / (int) ss.k; t < nt; ++t) {
-                    ++we.u[t];
-                    we.c[t] += R.kind[i] < 0;
-                    we.s[t] += R.kind[i] == 1;
-                }
-            }
-            if (const CpuWarm* tw = dm_->warm != nullptr ? dm_->warm : dm_->trace; tw != nullptr && exp_flag("expert_trace") > 0)
-                trace_layer(*tw, g.n_layers, we.seq, l, nt, (int) ss.k, R, dm_->h_xq + (size_t) k * dm_->xq_stride,
-                            (size_t) (g.n_embd / 32) * 36);
-        }
+        ms_pool += ms_since(b);
         ++fl_.k;
     }
     if (dm_ != nullptr && dm_->warm != nullptr) warm_pool_->idle_stop();
@@ -489,7 +465,7 @@ void Verifier::set_plan_slot() {
     sink_.ptr = (unsigned long long*) (base + ptr_off);
     sink_.ptr2 = sink_.ptr + cap;
     sink_.start2 = base + ptr_off + 4 * cap;
-    sink_.staging_cap = kStagingBlobs;
+    sink_.staging_cap = kStagingHost;
 }
 
 // Flag B only rises.

@@ -963,11 +963,13 @@ int main(int argc, char** argv) {
                                    h_words + 32, h_words + 48, d_seen);
                 if (late) {   // the peer's rows land, then the pool's word
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                    // Publish each word once; bulk copies can revisit an already-consumed prefix.
+                    // Write each word once in order: glibc memcpy can issue overlapping 64-byte vector stores
+                    // that overwrite the tag word the combine kernel already restored for that line.
                     for (int i = 0; i < n; ++i) {
                         if (kind[i] != 2) continue;
-                        volatile float* dst = h_peer + (size_t) i * H;
-                        for (int c = 0; c < (int) H; ++c) dst[c] = peer[(size_t) i * H + c];
+                        auto* dst = reinterpret_cast<volatile uint32_t*>(h_peer + (size_t) i * H);
+                        const auto* src = reinterpret_cast<const uint32_t*>(peer.data() + (size_t) i * H);
+                        for (int c = 0; c < (int) H; ++c) dst[c] = src[c];
                     }
                     std::atomic_thread_fence(std::memory_order_seq_cst);
                     _mm_sfence();
@@ -977,26 +979,25 @@ int main(int argc, char** argv) {
                 }
                 ck(cudaStreamSynchronize(s0), "combine, own wait");
                 const auto c4 = down(d_bo4, (size_t) T * H);
-                size_t nd4 = 0;
-                for (size_t i = 0; i < a.size(); ++i) nd4 += std::memcmp(&a[i], &c4[i], 4) != 0;
-                const size_t out_diff = nd4;
+                size_t out_diff = 0, tag_diff = 0;
+                for (size_t i = 0; i < a.size(); ++i) out_diff += std::memcmp(&a[i], &c4[i], 4) != 0;
                 unsigned seen = 0;
                 ck(cudaMemcpy(&seen, d_seen, 4, cudaMemcpyDeviceToHost), "seen");
-                nd4 += seen != 6u;
-                size_t tag_diff = 0;
+                const size_t seen_diff = seen != 6u;
                 for (int i = 0; i < n; ++i) {
                     if (kind[i] != 2) continue;
                     float* r = h_peer + (size_t) i * H;
                     for (int c = 0; c < (int) H; ++c) {
                         uint32_t u;
                         std::memcpy(&u, r + c, 4);
-                        if (u != tagw && tag_diff < 8)
-                            std::printf("  peer row %d column %d: tag=%08x want=%08x\n", i, c, u, tagw);
                         tag_diff += u != tagw;
                     }
                     std::memcpy(r, peer.data() + (size_t) i * H, H * 4);   // for the cases below
                 }
-                nd4 += tag_diff;
+                const size_t nd4 = out_diff + seen_diff + tag_diff;
+                if (nd4)
+                    std::printf("    detail: out=%zu seen=%u (want 6) tags_not_restored=%zu\n",
+                                out_diff, seen, tag_diff);
                 std::snprintf(what, sizeof what, "combine, own wait%s T=%d", late ? " (landing late)" : "", T);
                 report(what, l, nd4, a.size());
                 if (nd4 != 0) {

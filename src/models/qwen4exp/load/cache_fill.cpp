@@ -23,6 +23,13 @@ int cache_fill(Context& context) {
     auto& peer_prompt_bytes = context.peer_prompt_bytes;
     auto& xcache = *context.xcache;
 
+    if (g.dense()) {   // no experts, no tier to fill
+        uint64_t no_fill_bytes = 0;
+        context.cache_fill_bytes = &no_fill_bytes;
+        context.peer_split_bytes = [](int) -> int64_t { return 0; };
+        context.peer_expert_room = []() -> uint64_t { return 0; };
+        return token_path(context);
+    }
     // ---- fill the tier from the profile.  This is the only place the plan is applied, and it runs
     // ONCE: with `slots` pairs and `slots` slots the cache is full when this returns, so the decode-time
     // admission finds no room and every non-profiled expert stays a CPU miss.  That is what makes the profile
@@ -41,7 +48,7 @@ int cache_fill(Context& context) {
         if (gs == 0) return 0;
         const int64_t hs = native_head.loaded()
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd,
-                                                    std::max({o.spec, o.batch, 2}), dev0, o.peer_device) : 0;
+                                                    std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}), dev0, o.peer_device) : 0;
         return hs + gs;
     };
     // what one peer card can hold of experts: its free memory less its tier's buffers and reserve
@@ -141,7 +148,7 @@ int cache_fill(Context& context) {
                 const basalt::core::OnDevice on(0);
                 return xcache.verify_slot(xcache.slot_of(profile[0].first, profile[0].second),
                                           srcp->blob(profile[0].first, profile[0].second), e,
-                                          (int64_t) basalt::kernels::cpu::expert_layout().expert_bytes(profile[0].first, profile[0].second));
+                                          (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(profile[0].first));
             });
         basalt::log::info("basalt generate", "pre-filled %lld of %lld slots from the profile (%.0f MB, read in the start's "
                              "pass; slot 0 verified after it)",
@@ -167,7 +174,7 @@ int cache_fill(Context& context) {
             const int64_t b = ((int64_t) lay.blob_bytes(pr.first) + 255) / 256 * 256;
             if (used + b > room) break;
             used += b;
-            sized.push_back((int64_t) lay.expert_bytes(pr.first, pr.second));
+            sized.push_back((int64_t) lay.blob_bytes(pr.first));
         }
         if (sized.empty() ||
             !st.cache.open_sized(sized, g.n_layers, g.n_expert, err)) {
@@ -199,7 +206,7 @@ int cache_fill(Context& context) {
             const basalt::core::OnDevice on(st.dev);
             if (st.cache.verify_slot(st.cache.slot_of(st.profile[0].first, st.profile[0].second),
                                      srcp->blob(st.profile[0].first, st.profile[0].second), e,
-                                     (int64_t) basalt::kernels::cpu::expert_layout().expert_bytes(st.profile[0].first, st.profile[0].second)))
+                                     (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(st.profile[0].first)))
                 return true;
             e = "layer split, CUDA" + std::to_string(st.dev) + " expert cache: " + e;
             return false;

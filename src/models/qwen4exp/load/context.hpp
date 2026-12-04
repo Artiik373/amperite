@@ -1,9 +1,10 @@
 #pragma once
-#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 
 #include "basalt/core/loader.hpp"
+#include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -75,8 +76,9 @@ struct Context {
     uint64_t* slot_kv_cuda0 = nullptr;
     bool* slot0_is_solo = nullptr;
     basalt::core::MtpDrafter* mtp = nullptr;
-    basalt::core::Dflash2Drafter* dflash2 = nullptr;
     const bool* mtp_on = nullptr;
+    basalt::core::Dflash2Drafter* dflash2 = nullptr;
+    const bool* df_on = nullptr;
     const basalt::core::QsaState *const* mtp_kv = nullptr;
     const int64_t* n_vocab = nullptr;
     std::optional<basalt::program::grammar::PackVocab>* grammar_vocab = nullptr;
@@ -91,6 +93,7 @@ struct Context {
     const basalt::core::FileCache* file_cache = nullptr;
     std::function<uint64_t()> peer_prompt_bytes;
     basalt::core::ExpertCache* xcache = nullptr;
+    const int64_t* kv_tail_slots = nullptr;
     uint64_t* cache_fill_bytes = nullptr;
     std::function<int64_t(int)> peer_split_bytes;
     std::function<uint64_t()> peer_expert_room;
@@ -144,6 +147,7 @@ struct Context {
     std::function<engine_local::SplitPart(int64_t, int64_t, int64_t)> split_part;
     std::function<std::string (int, const std::vector<int> &)> split_layers_text;
     const std::vector<int>* split_cuts = nullptr;
+    basalt::model::StageTuner* split_tuner = nullptr;
     int* split_stages = nullptr;
     int64_t* spec_pos = nullptr;
 };

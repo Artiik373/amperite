@@ -1,7 +1,7 @@
 # Qwen3.8-Flash-Next precision
 
-Where Flash-Next rounds and what each rounding costs. Method and reference: [quality](quality.md). Guide:
-[Flash-Next](../models/qwen38-flash-next.md).
+Where Flash-Next rounds and what each rounding costs. Guide: [Flash-Next](../models/qwen38-flash-next.md).
+Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-1 figures on this page were measured with [wikitext KLD](quality.md#wikitext-kld).
 
 Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W as the peer expert tier, 128 GB of system RAM. Each number names its
 build. Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 QSA), 512 experts, top-10.
@@ -27,7 +27,7 @@ build. Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 
 |---|---|---|
 | Routed experts (GGUF packs) | GGUF blocks, byte for byte; mixed types across layers, and within one (UD-IQ1_S: IQ2_S gate, IQ2_XXS up) | q8_1 activations, dp4a or int8 mma, fp32 scales |
 | Routed experts (NVFP4) | NVIDIA's E2M1 codes and UE4M3 scales, 4.5 bits/weight; FP32 tail `{s_gate, s_up, s_down}` | q8_1 activations, exact int32 per 16-value sub-block, fp32 scales; tails applied in fp32 |
-| Routed experts (EXL3) | QTIP trellis tiles (16x16, 3 or 3.5 bits/weight) with fp16 `suh`/`svh`, exactly as the EXL3 checkpoint stores them | CPU: with AVX-VNNI, int8 activations with one fp32 scale a 128-block, the hashed weight bytes times the activation bytes summed exactly in int32 over the block (`vpdpbusd`), fp32 across blocks; without it fp16 activations, fp32 accumulation. The int8 activations measure KLD 0.0978 against 0.0979 for fp16 (paired dKLD -0.0001, 95% CI [-0.0011, +0.0008], 100 chunks). GPU decode: q8_1 activations, on the tensor cores with the decoded weights exact in fp16 and each transformed activation as an fp16 pair (high part plus remainder), fp32 accumulation, partial sums joined in a fixed order; the dense EXL3 projections use the same arithmetic. With an EXL3 head the drafter ranks its token subset on a Q8_0 copy of the dequantized head rows; the head itself verifies every draft. In decode a layer's CPU-tier experts are split between the CPU and a PCIe copy computed on the GPU, so which of the two kernels computes an expert varies by window. Prompt: W dequantized to fp16 with both Hadamard transforms applied. Sign placement is a flag (`--exl3-variant`), not yet checked against model output |
+| Routed experts ([EXL3 packs](exl3.md)) | Checkpoint mul1 trellises and fp16 sign-and-scale vectors | fp32 Hadamard transforms per expert and matrix. The GPU uses fp16 hi/lo activations and fp32 MMA sums. The CPU uses int16 activations and int32 block sums. |
 | Dense projections (attention, GDN qkv/z/out, QSA) | Q8_0 (or Q6_K in the NVFP4 pack; Q4_K/Q5_K/Q6_K in others) | q8_1 activations, int8 tensor-core dot, exact int32 per 32 block |
 | Routed experts, dense projections and head (MS) | 1MAD bitshift trellis per row (MS_C3/C4/C6: 3, 4 or 6 bits/weight), fp16 row scale, int8 input signs; [format](../ms-trellis-qwen4exp.md) | GPU decode: q8_1 activations dequantized to fp32, signs and block Hadamard (up to 512) in fp32, each weight decoded exactly to an integer, fp32 multiply-add per lane, fixed-order warp sum, row scale times 1/sqrt(block) last; a dense column's value does not depend on the window width. The expert SwiGLU output stays fp32 into the down projection. CPU tier: fp32 activations, rotated in fp32, int8 per 128 columns, exact int32 byte dots per 128-block, fp32 across blocks. With an MS head the drafter ranks its token subset on a Q8_0 copy of the dequantized head rows. Prompt: dense W dequantized to fp16 with the rotation undone, fp16 GEMM; routed experts dequantized to Q8_0 (`quantize_row_q8_0`'s scale, nearest rounding), int8 MMQ |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored | fp32 activations and sums |
@@ -35,7 +35,7 @@ build. Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 
 | Token embedding | GGUF type; one row dequantized to fp32 per token | fp32 |
 | Output head | Q8_0 (NVFP4 pack) or Q6_K (IQ3_S pack) | two-stage in verify, see [head](#two-stage-verify-head) |
 | Drafter | Q8_0 and BF16 dense; Q2_0 experts in VRAM | proposes only; verify decides |
-| KV cache | fp16 (default), int8 (fp16 scale per 64), q4_0, k8v4 | K/V dequantized to fp32; scores and softmax fp32 |
+| KV cache | fp16 (default), int8 (fp16 scale per 64), q4_0, k8v4, k8v5 (experimental) | K/V dequantized to fp32; scores and softmax fp32 |
 | GDN state and conv history | fp32 | fp32 |
 
 `q4_0` fuses K/V post-processing (norm, RoPE, the Hadamard rotation and the Q4_0 pack) and uses the same decode
@@ -43,13 +43,9 @@ attention launches as `int8`. Attention copies packed rows directly into shared 
 for the FP32 dot products and value accumulation. It reads 576 bytes per selected cell across both KV heads,
 compared with 1,056 for `int8`. A streamed cache (`--kv-resident`) uses the per-token path and also writes the host copy.
 
-On an RTX 5090 at 475 W, `q4_attn_bench` at 2,048 selected cells measured 9.2 → 8.2 µs per Q4_0 attention call
-(129 → 144 GB/s effective pool bandwidth). Int8 measured 8.8 µs. Random Q4_0 attention outputs matched the GPU
-reference bit for bit, with a maximum absolute error of 1.8e-8 against the double-precision CPU reference.
-
-The fused Q4_0 prelude uses warp shuffles to rotate Q, K and V and exchanges K and V together across warps. In
-`qsa_dec_fused_parity` on the same GPU at 475 W, the fused stages averaged 4.92 → 4.15 µs for one token and
-7.33 → 6.98 µs for eight. Rotated Q/K and the packed K/V blocks matched the separate kernels bit for bit.
+Random Q4_0 attention outputs match the GPU reference bit for bit, with a maximum absolute error of 1.8e-8 against the
+double-precision CPU reference (`q4_attn_bench`). The fused Q4_0 prelude rotates Q, K and V with warp shuffles and exchanges K and
+V together across warps; the rotated Q/K and the packed K/V blocks match the separate kernels bit for bit (`qsa_dec_fused_parity`).
 
 Decode activations are int8 (q8_1) into every quantized matmul. The hc read stays fp32 (llama.cpp quantizes it to Q8_0).
 
@@ -92,7 +88,7 @@ Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8
 
 ## QAD checkpoint
 
-The [QAD pack](../model-file.md#flash-next-qad-pack) keeps the routed experts bit for bit and re-quantizes the checkpoint's
+The [QAD pack](../model-file/qwen38-flash-next.md#flash-next-qad-pack) keeps the routed experts bit for bit and re-quantizes the checkpoint's
 MXFP8 projections and NVFP4 shared experts to Q6_K. Gate: 100 chunks, 400 W + 180 W, tiers pinned, int8 KV; decode is
 `basalt-bench` on two cards, int8 KV.
 
@@ -142,18 +138,11 @@ All roundings off at once (BF16 dense, fp32 activations everywhere, fp16 KV, exa
 KLD 0.05308 against 0.06213, top-1 92.55% against 91.59%. Removing every rounding lowers KLD by about 0.009 (15%). The Q8_0-dense
 pack alone gives -0.0059 of that. The Q8_0-dense pack is about 7% slower on prose and 3% on struct than the default.
 
-UD-IQ1_S, converted as shipped (layer 18: IQ2_S gate, IQ2_XXS up; each half on its own format's kernels, the same bits as
-a uniform layer's rows): PPL 3.4049, KLD 0.2676, top-1 82.76% (100 chunks, T 3, int8 KV, resident experts).
+### K8V5 experiment
 
-WV-v5 3.5 bpw (Q3_K gate/up, Q4_0 or Q2_0 down, Q4_0 n-gram table, converted with `--compat-bf16`): PPL 2.5922 against base
-2.2918, KLD 0.2776, top-1 85.41% (20 chunks, T 3, int8 KV). The Q4_0 kernels are bitwise equal to their reference paths.
-
-A Q3_K GPU dot sums two weight words in int32 before its float scale (one word before): the rounding of every Q3_K
-expert moves. On WV-v5: KLD 0.2776 against 0.2783, PPL 2.5922 against 2.5972 (20 chunks).
-
-The Q5_0 rows: KLD 0.0943 against 0.0948 on UD-Q3_K_XL, 0.1520 against 0.1517 on UD-Q2_K_XL, tiers auto-sized. The
-device-planned tail runs only when every layer's expert formats are in it, so on these packs the decode rounding moves as well as
-the prompt's.
+`--kv k8v5` is rotated Q8_0 K plus rotated Q5_1 V (928 bytes per cell). Upstream measured it on an RTX 5090 at 475 W
+(100 wikitext chunks, tiers pinned): paired against int8, dKLD +0.0007 [-0.0009, +0.0021] and top-1 -0.12 [-0.37, +0.15]
+points, so lossless; against k8v4 it is better (dKLD -0.0051). Not yet repeated on Ampere.
 
 IQ2_S, IQ3_XXS and IQ3_S gate/up with Q5_1 down can use the device-planned tail. On the mixed IQ3_S-Q4 pack, enabling
 these pairs changes the decode path. With tiers pinned, the BF16 gate (100 chunks, T 3, INT8 KV) measured PPL 3.23857 to
@@ -262,7 +251,7 @@ off on 320x240 and 640x360 sources, 0.1% on a 720x358 one (40 of 14.9 M two step
 What differs is the resize: the image path's Pillow-style bicubic against torchvision's float antialiased bicubic.
 
 A group's two frames go through the patch embedding's two temporal taps apart (W0 a + W1 b, rel L2 6e-7 to 9e-7 against double
-precision). A picture keeps the summed taps, so image output is bitwise as before. In the prompt, the template's whole video marker
+precision). A picture keeps the summed taps. In the prompt, the template's whole video marker
 becomes per-group `<t seconds>` text and pads, as the processor at the model's release (transformers 4.57.1) writes it.
 
 ## Lossy routing flags

@@ -14,7 +14,7 @@ so no weight pack or KV format is excluded on 8.6 by design.
 Hy4-flash runs on an RTX 3090 (the README's measurements). Still open on Ampere:
 
 - Kernel parity tests of the ported cluster kernels (GDN window, `gdn_gating_proj`) against the CPU references.
-- Decode-path PPL/KLD against the BF16 reference (`basalt-bench --quality`) for Hy4-flash and Qwen3.8-Flash-Next.
+- Decode-path PPL/KLD against the BF16 reference (`basalt-bench --kld`) for Hy4-flash and Qwen3.8-Flash-Next.
 - Memcheck of the `cp.async` copy paths.
 - Fast paths gated on SM count and their fallback on smaller cards.
 
@@ -37,7 +37,6 @@ Measurements in the table below that name a 450 W power limit were taken by upst
 | Native GR RMSNorm weight prefetch | Loads gamma values before the original input reduction for supported row widths, then uses them in the output pass; the input accumulation loop is unchanged | `native_gr_norm_parity` matches the previous kernel bitwise and compares against a double-precision CPU reference. Development A/B at 450 W: 2560 columns, baseline→prefetch 2.769→2.493 µs; 4096 columns, 2.615→2.683 µs. Results vary by width; no end-to-end speed claim. Technique follows NInfer Apache-2.0 commit `9954867a`; no source was copied. |
 | Native MMQ expert gather and output map | One grouped gather handles each native expert group after waits on its staged slots; identity row destinations are derived from expert bounds instead of a per-run iota buffer | Weight bytes and MMQ arithmetic are unchanged. Grouped/per-expert parity passed; IQ4_XS focused memcheck and racecheck reported zero errors and hazards. A deployed-pack memcheck completed a 511-token prefill and reached verify capture, then timed out without a sanitizer summary; it is incomplete. |
 | Shared expert gate/up MMVQ pair | One launch handles two same-format Q8_0 or Q6_K projections over the same Q8_1 inputs; each output uses the existing exact-layout MMVQ row and reduction code | CPU reference and focused GPU parity pass; final-binary deployed-pack greedy check passed 900 tokens across 3 requests. Pair eligibility is restricted to 2–8 columns, exact multi-column mode, and a shared stream; other calls keep the prior launches. One matched development A/B at 450 W used the deployed IQ4_XS pack, profile `c31d790a…`, 7,461 resident slots, CPU share 0.60, PCIe share 0.55, context 262144, int8 KV, spec 4, chunk 32768, seed 1: 4096-token prefill 2777.34→2775.68 ms; decode conversion 152.396→153.537 ms, struct 232.277→234.923 ms, prose 152.182→152.530 ms; struct verify window 17.197→17.003 ms and verify 14.096→13.905 ms (58.15→58.81 tokens/s). This is one development pair with mixed small changes; it does not establish a general speedup. Full-model memcheck is incomplete. BF16 quality comparison is pending because a usable BF16 reference run was unavailable. |
-| Decode CPU/PCIe miss split (`ADAMANT_PCIE_BALANCE=1`) | The per-layer fit changes the fixed 1.85 factor to a linear pool-rate factor from 1.85 at 30 GB/s to 0.8 at 12 GB/s; the rounded PCIe share cap rises from 0.60 to 0.95 | Scheduling changes which expert misses run on CPU versus GPU. Expert arithmetic is unchanged, but accumulation order and output numerics may change. BF16 quality validation and Ampere performance measurements are pending; no quality or speed claim is made. |
 
 ### 0.3.1 paths
 
@@ -57,6 +56,26 @@ Measurements in the table below that name a 450 W power limit were taken by upst
 
 On the deployed IQ4_XS pack, 64 greedy tokens (prose ids, int8 KV, expert cache 700, swaps 0, one RTX 4090 at 450 W, upstream Adamant) were
 identical between the pre-merge build and this one.
+
+## Upstream Basalt 0.6.2 merge
+
+What the merge changes on sm_86. Numerics change on the paths marked so; none of them is measured on Ampere yet.
+
+| Path | Change | Numerics |
+|---|---|---|
+| Flash-Next EXL3 experts | Upstream's EXL3 format and kernels replace the earlier local EXL3 format ([EXL3 packs](exl3.md)). A pack built with the earlier format is refused; convert it again with `convert.py --exl3`. | Changed: upstream's mul1 trellis decode and Hadamard order. |
+| Hy4-flash Engram norm | The gate norm runs on the GPU (`engram_norm`) for E4M3 (type 43) and Q4_0 (type 2) rows, before the host computed it. `hy4flash_kernels_parity` compares both types with the host `engram_row`. | Changed: the GPU's fp32 reduction order. |
+| ERNIE-5.5, GLM-5.3 expert tiles | `expert_tile.cuh` decodes E2M1 and E4M3 in software (exact, table and half conversions) in place of the sm_100 `cvt` pairs; kernels build for sm_80 and up. | Intended exact; the tile parity tests are not run on sm_86. |
+| Bulk L2 prefetch (Inkling 2 glue, ERNIE-5.5) | One `prefetch.global.L2` per 128-byte line. | None. |
+| Qwen4exp persistent GDN middle (`mid_chain`) | Not carried (sm_90 only); the separate kernels run. | None against the earlier build. |
+| Inkling 2 window attention | Upstream's KV pool and `--kv nvfp4` are carried. The fused cluster window kernel is not: a window runs prepare, slices and merge. | `--kv nvfp4` is new; other formats unchanged. |
+| Inkling 2 batched drafter head | Upstream's int8 MMA head step replaces the local per-slot loop and its CUDA graphs. | Drafts may differ; the target verifies every token. |
+| Inkling 2 LoopCD and QSA indexer | Kept on upstream's memory plan: LoopCD's weak-coda buffers and the QSA state are counted in the plan. | Off by default; unchanged when off. |
+| Qwen4exp DFlash 2 drafter | Upstream's drafter (`--drafter dflash2`, `dflash2_tap`) replaces the local copy. | Drafts may differ; the target verifies every token. |
+| Qwen4exp 8-bit hyper-connection read (`hc8_gr`) | One CTA computes every stream's partials in turn in its own shared memory, in place of a cluster of one CTA per stream. | None against upstream: each stream's sums are the same operations in the same order. No parity run on sm_86 yet. |
+| Qwen4exp verify L2 prefetch, `qsa_qproj_half` | One `prefetch.global.L2` per 128-byte line; `qsa_qproj_half` is not used (it needs `dense_tc`). | None. |
+| Inkling 2 DFlash 2 drafter | Not carried: its products are FP4 block-scaled MMA. A pack with it is refused at load; DSpark packs run as before. | None. |
+| Flash-Next peer prompt share | No 767-row cap for NVFP4 packs: every card reads NVFP4 through MMQ, so a peer takes up to 2,559 rows. | None (placement of rows only). |
 
 ## Prompt memory and peer execution
 
@@ -126,7 +145,7 @@ After the Basalt 0.5.7 merge (INT8 caches, shared-KV MMA attention, peer and spl
 above has run again: the merge was built and tested on no machine yet. They, the frozen hashes in `inkling2_kernels_parity`
 and `inkling2_kv_int8_parity`, and LoopCD on the new decode path are open. In `inkling2_kernels_parity` the three frozen
 FP16/FP8 attention hashes do not match on sm_86. All other checks pass, and so do the QSA indexer kernels
-([QSA indexer](inkling2.md#qsa-indexer)).
+([QSA indexer](inkling2-options.md#qsa-indexer)).
 
 Open: decode-path PPL/KLD against the BF16 reference (`basalt-bench --quality`; no Inkling 2 base is built locally), the
 `NVFP4-DQ8` pack, experts in RAM, and two cards.

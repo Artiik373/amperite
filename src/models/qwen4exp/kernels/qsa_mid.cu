@@ -13,7 +13,7 @@
 namespace basalt::kernels {
 namespace {
 
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 // dense_tc_tile_block over the tiles of one half: the block's tile i is the half's tile j = blk + i * nblk, which is
 // the projection's tile 32 (j / 16) + 16 half + j % 16; every step of a tile is dense_tc_tile_block's.  Two tiles in
 // flight per block.  early: the dependents are let in at the start, else once the last tile is read.
@@ -109,9 +109,11 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
 template<int TYPE>
 __global__ void __launch_bounds__(256) qproj_half_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ x,
                                                          float* __restrict__ y, int n_in, int n_out, int ncols, int half) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem_qh[];
     qproj_half_block<TYPE>((int) blockIdx.x, (int) gridDim.x, half, half == 1, smem_qh, w, x, y, n_in, n_out, ncols);
+#elif defined(__CUDA_ARCH__)
+    __trap();
 #endif
 }
 

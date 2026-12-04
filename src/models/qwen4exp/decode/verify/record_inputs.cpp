@@ -30,18 +30,20 @@ bool Verifier::WindowRecorder::ple_fork() {
         err = std::string("verify PLE side: ") + e.what();
         return false;
     }
+    ple_open = true;
     return true;
 }
 
 bool Verifier::WindowRecorder::inputs() {
     using namespace basalt::kernels;
     if (v_.prof_on_ && !v_.batch_rec_) gpu_stamp(v_.prof_, (int) (g.n_layers * kProfPer + 2), cs);
-    // layer 1's PLE projections read only the host-gated rows: they run on a side branch, forked at the window's start
-    // when it begins at layer 1 and else after layer 0's middle (ple_fork), so its spin kernel holds no SM
+    // layer 1's PLE projections read only the host-gated rows: they run on a side branch, forked once no mid chain is
+    // left before layer 1's join (ple_fork), so its spin kernel never holds an SM the mid chain needs
     ple_side = ple_on && !v_.batch_rec_ && dm && v_.lb_ <= 1 && v_.le_ > 1 && !v_.prof_on_ &&
                           v_.ple_s_ != nullptr && v_.ev_ple_fork_ != nullptr && v_.ev_ple_join_ != nullptr &&
                           ss.ple.w.key_bf16 != nullptr && ss.ple.w.value_bf16 != nullptr;
     if (!v_.batch_rec_) v_.ple_side_ = ple_side;
+    ple_open = false;
     if (ple_side && v_.lb_ == 1 && !ple_fork()) return false;
     // ---- the async commit's remainder (a no-op when none is pending): nothing later in the window reads or writes
     // what it works on until this node returns - the GDN state, conv history, indexer buffers and PLE history, nor the
@@ -58,8 +60,8 @@ bool Verifier::WindowRecorder::inputs() {
     // word crosses the link
     if (!v_.batch_rec_ && v_.head_from_d_ != nullptr) copy_i32_from_mapped(v_.head_from_d_, v_.m_head_from_, 1, cs);
     if (v_.batch_rec_) {   // the segment tables: which slot each row is
-        copy_i32_from_mapped((int32_t*) v_.segb_, (const int32_t*) v_.m_segb_, (int64_t) T * 8, cs);
-        copy_i32_from_mapped((int32_t*) v_.d_qrows_, (const int32_t*) v_.m_qseg_, (int64_t) (kQsaSegMaxRows + 8) * 4, cs);
+        copy_i32_from_mapped((int32_t*) v_.segb_, (const int32_t*) v_.m_segb_, (int64_t) T * kSegRowWords, cs);
+        copy_i32_from_mapped((int32_t*) v_.d_qrows_, (const int32_t*) v_.m_qseg_, (int64_t) (kQsaSegMaxRows + kVerifyMaxT) * kQsaSegWords, cs);
         if (ple_on) ple_hist_gather(v_.ple_work_, v_.d_ple_slots_, v_.segb_, HS, T, cs);
     }
     // per-row positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
@@ -106,7 +108,7 @@ bool Verifier::WindowRecorder::inputs() {
     // a lazy GDN layer: one after the stage's first, in a solo window (lazy_on)
     gdn_first = -1;
     for (int64_t l = v_.lb_; l < v_.le_ && gdn_first < 0; ++l) gdn_first = gdn_idx[(size_t) l];
-    lazy = v_.lazy_on() && !v_.batch_rec_ && cs == v_.cs_ && dm;
+    lazy = v_.lazy_on() && !v_.batch_rec_ && !v_.prof_on_ && cs == v_.cs_ && dm;
     lazy_args = lazy ? v_.commit_gdn_lazy_args() : GdnCommitLayers{};
     lz_open = false;
     return true;

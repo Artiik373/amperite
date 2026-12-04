@@ -39,7 +39,6 @@ struct Out {
 Out run(int hv, const std::vector<float>& qkv, const std::vector<float>& hist, const std::vector<float>& w,
         const std::vector<float>& ab, const std::vector<float>& dt, const std::vector<float>& a,
         const std::vector<float>& z, const std::vector<float>& state, const std::vector<float>& gamma) {
-    basalt::kernels::gdn_prompt_set_v_heads(hv);
     float *dq = up(qkv), *dhist = up(hist), *dw = up(w), *dab = up(ab), *ddt = up(dt), *da = up(a), *dz = up(z),
           *dst = up(state), *dg = up(gamma), *dh, *dgate, *dbeta, *dy;
     uint16_t* dy16;
@@ -49,10 +48,11 @@ Out run(int hv, const std::vector<float>& qkv, const std::vector<float>& hist, c
     cudaMalloc((void**) &dbeta, (size_t) T * hv * 4);
     cudaMalloc((void**) &dy, (size_t) T * hv * S * 4);
     cudaMalloc((void**) &dy16, (size_t) T * hv * S * 2);
-    cudaMalloc(&work, basalt::kernels::gdn_work_bytes(T));
-    basalt::kernels::gdn_gates(dab, ddt, da, dgate, dbeta, T, nullptr);
-    basalt::kernels::gdn_conv(dhist, dq, dw, dh, T, nullptr);
-    basalt::kernels::gdn_recurrence(dst, dh, dgate, dbeta, dz, dg, EPS, work, dy, dy16, T, nullptr);
+    cudaMalloc(&work, basalt::kernels::gdn_work_bytes(T, hv));
+    basalt::kernels::gdn_gates(dab, ddt, da, dgate, dbeta, T, nullptr, hv);
+    basalt::kernels::gdn_conv(dhist, dq, dw, dh, T, nullptr, hv);
+    basalt::kernels::gdn_recurrence(dst, dh, dgate, dbeta, dz, dg, EPS, work, dy, dy16, T, nullptr,
+                                    basalt::kernels::GdnGate::Sigmoid, nullptr, nullptr, nullptr, hv);
     cudaDeviceSynchronize();
     Out o{down(dh, (size_t) T * C(hv)), down(dgate, (size_t) T * hv), down(dbeta, (size_t) T * hv),
           down(dst, state.size()), down(dhist, hist.size()), down(dy16, (size_t) T * hv * S)};

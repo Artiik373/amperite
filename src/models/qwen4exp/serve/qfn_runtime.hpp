@@ -1,6 +1,8 @@
 // src/models/qwen4exp/serve/qfn_runtime.hpp - the persistent driver over startup's loaded engine.
 #pragma once
 
+#include "basalt/model/stage_tuner.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/state.hpp"
 #include "../load/engine_local.hpp"
@@ -14,7 +16,6 @@
 namespace basalt::core {
 class ModelFile;
 class MtpDrafter;
-class Dflash2Drafter;
 }  // namespace basalt::core
 namespace basalt::kernels { class PleTable; }
 namespace basalt::kernels::cpu { class ExpertPool; }
@@ -62,8 +63,9 @@ struct Context {
     std::vector<int64_t>& slot_cap;
     bool& slot0_is_solo;
     basalt::core::MtpDrafter& mtp;
-    basalt::core::Dflash2Drafter& dflash2;
     const bool& mtp_on;
+    basalt::core::Dflash2Drafter& dflash2;   ///< the block drafter, in place of the MTP (df_on)
+    const bool& df_on;
     const basalt::core::QsaState* const& mtp_kv;
     const int64_t& n_vocab;
     std::optional<basalt::program::grammar::PackVocab>& grammar_vocab;
@@ -92,6 +94,7 @@ struct Context {
     std::function<engine_local::SplitPart(int64_t, int64_t, int64_t)> split_part;
     std::function<std::string(int, const std::vector<int>&)> split_layers_text;
     const std::vector<int>& split_cuts;
+    basalt::model::StageTuner& split_tuner;
     int& split_stages;
     basalt::program::ExpertSpill& tier_spill;
     std::function<void()> report_expert_tiers;
