@@ -133,7 +133,8 @@ Open: decode-path PPL/KLD against the BF16 reference (`basalt-bench --quality`; 
 
 ## Qwen4-35B-A3B
 
-Amperite's own model on the `qwen4exp` path ([precision](qwen4-35b-a3b.md)). The GDN prompt kernels take the value-head count as a
-template parameter, the prompt MoE combine takes the experts per token, and QSA at 8 query heads per KV head runs on
-`qsa_decode_attn_batch` (`--batch` is refused). Flash-Next's token ids are unchanged. Development check, one RTX 3090 at 350 W:
-KLD 0.02231 against llama.cpp on the same GGUF (20 chunks); there is no BF16 base yet.
+Amperite's own model on the `qwen4exp` path ([precision](qwen4-35b-a3b.md)). All `qwen4exp` decode, verify, draft, MoE tail
+(`down_sub8`), hyper-connection/router (`hc_fused`), `q80p_vhead`, `dec_gdn_rec`, and QSA attention (`qsa_dec_attn` at 8 and 12
+query heads per KV head, including `--batch` segments) kernels support this shape. Flash-Next's token ids are unchanged. Development
+check, one RTX 3090 at 350 W: PPL 7.368, KLD 0.02204 (same top-1 93.96%) against llama.cpp on the same GGUF (20 chunks); there is no
+BF16 base yet.

@@ -38,13 +38,19 @@ The pack is 57.2 GiB. The GGUF's next-n block (block 40) becomes the drafter (`m
 
 The drafter is on by default (`--spec 8`). Its experts are Q8_0, made from the GGUF block's BF16 experts at conversion.
 
-Drafting does not make decode faster yet. The verify windows' MoE tail runs a device-planned kernel only at Flash-Next's
-widths (2560, experts of 640); at this model's widths the verify path is slower than plain decode. Development A/B, one RTX 3090
-at 350 W, 64 tokens after the same prompt: 68 tok/s without drafting, 44–50 tok/s with it, with 26 of 31 drafts accepted.
+The verify and draft windows run the native `n_embd = 2048` / `G = 8` kernels across all stages (fused `hc_fused` read and top-8
+router, `dense_tc_pair` + `dec_gdn_rec` recurrence, `qsa_dec_attn` + Q4_0 draft attention, device-planned MoE tail with `down_sub8`
+for Q8_0 512-wide experts, and `q80p_vhead` vocabulary head). Development A/B, one RTX 3090 at 350 W, `basalt-bench -t conv,struct,prose`
+with `file-complement` RAM experts (~590–609 MiB VRAM free):
+
+| | decode tok/s |
+| --- | --- |
+| no drafting (`--spec 0`) | 83–89 |
+| drafting (default) | 100–141 |
+
+Before unlocking the native verify/draft kernels for this geometry, `conv/struct/prose` ran at 86–105 tok/s with drafting.
 
 ## Limits
 
-- `--batch` is refused: its QSA kernels cover 12 query heads per KV head only. One-slot decode and the prompt path use the
-  general QSA attention kernel, which covers 8 and 12.
 - Vision is not converted (`--no-vision`).
 - `convert.py --verify` does not cover this pack: it does not follow the dropped next-n block or the requantized dense tensors.
