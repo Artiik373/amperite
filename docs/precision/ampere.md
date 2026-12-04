@@ -130,3 +130,10 @@ FP16/FP8 attention hashes do not match on sm_86. All other checks pass, and so d
 
 Open: decode-path PPL/KLD against the BF16 reference (`basalt-bench --quality`; no Inkling 2 base is built locally), the
 `NVFP4-DQ8` pack, experts in RAM, and two cards.
+
+## Qwen4-35B-A3B
+
+Amperite's own model on the `qwen4exp` path ([precision](qwen4-35b-a3b.md)). The GDN prompt kernels take the value-head count as a
+template parameter, the prompt MoE combine takes the experts per token, and QSA at 8 query heads per KV head runs on
+`qsa_decode_attn_batch` (`--batch` is refused). Flash-Next's token ids are unchanged. Development check, one RTX 3090 at 350 W:
+KLD 0.02231 against llama.cpp on the same GGUF (20 chunks); there is no BF16 base yet.

@@ -213,6 +213,22 @@ python3 tools/convert/convert.py --verify Hy4-flash-Q4_K_M-test.basalt --gguf Hy
 - `--verify` reads the pack back: every section's SHA-256, each source tensor found where the index, layout or `meta.tensors`
   puts it, with its type, shape, size and SHA-256.
 
+## Qwen4-35B-A3B pack
+
+From Unsloth's `UD-Q8_K_XL` GGUF (`general.architecture` `qwen4exp`, [guide](models/qwen4-35b-a3b.md)), built as in
+[Build a pack from a GGUF](#build-a-pack-from-a-gguf) with `--compat-bf16 --no-vision`. The sections are those of a
+Flash-Next pack; what differs:
+
+- `gguf`: the attention, GDN output and shared-expert projections the GGUF stores in BF16 are rounded to Q8_0
+  (`meta.conversions` lists each); the Q8_0 PLE table (160,003,584 rows of 128) and the rest as
+  stored. llama.cpp's fused projections (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`) split into their parts by rows.
+- `dense`: with `--compat-bf16`, the quantized hyper-connection matrices in BF16; `hc8` is made from those.
+- `mtp/dense`, `mtp/dense.index`, `mtp/experts`: the GGUF's next-n block (block 40), left out of the main layers and
+  `block_count` 40. Its names map to the Flash-Next drafter's (`eh_proj` splits into `fc_embedding` and `fc_hidden`, the
+  indexer's q and k projections join as `index_qk_proj`); 1-D tensors are F32, projections Q8_0 or BF16. The index's last line is
+  `#experts gguf 8 8 BYTES`: the experts are a GGUF-layout blob per expert (gate rows, up rows, down rows, all Q8_0 from the
+  block's BF16), `BYTES` = 3 x 512 x 2048 / 32 x 34 = 3,342,336 each. `meta.mtp.expert_format` is `q8_0`.
+
 ## Inkling 2 Mini pack
 
 The packs (`Inkling-2-Mini-NVFP4-DQ8.basalt`, 19.7 GB, and `Inkling-2-Mini-NVFP4-MX8.basalt`, 19.6 GB) come from Thinking Machines Lab's official release alone

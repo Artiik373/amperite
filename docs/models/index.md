@@ -28,4 +28,7 @@ switch. Several entries can share one address ([router](../configuration/models.
 The adapter registry in `src/models/builtin.cpp` is the list of architectures the engine can run; a model's own code lives in
 `src/models/<model>` ([adding a model](../adding-a-model.md)).
 
+Qwen4-35B-A3B runs on the `qwen4exp` architecture with Flash-Next's flags; Unsloth's `UD-Q8_K_XL` GGUF converts to a pack
+([guide](qwen4-35b-a3b.md), [precision](../precision/qwen4-35b-a3b.md)).
+
 GigaChat4-37B-A4B has its architecture and kernels in the tree but does not run yet ([status](gigachat4.md)).
