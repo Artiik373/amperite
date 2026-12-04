@@ -49,7 +49,7 @@ cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basa
                                         # Windows: add -G Ninja to the first line, from an x64 VS 2022 prompt ([platforms](docs/platforms.md#building-on-windows))
                                         # some models only: -DBASALT_MODELS="qwen4exp;inkling2" (from qwen4exp, hy4flash, hy4, inkling2; [building](docs/building.md#building-only-some-models))
 pip install -r requirements.txt
-hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt --local-dir models
+hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-UD-IQ4_XS.basalt --local-dir models
 ```
 
 The build targets sm_86; `-DCMAKE_CUDA_ARCHITECTURES` accepts only `86`. What the port changes against upstream and what is still open is in
@@ -65,7 +65,7 @@ top-level `engine` block ([models and the router](docs/configuration/models.md))
 ```json
 {
   "version": 2,
-  "models": [{ "model": "models/Qwen3.8-FN-GSQ-RCO-IQ3_S.basalt", "gpu": "0,1", "gpu-mode": "peer", "kv": "int8" }],
+  "models": [{ "model": "models/Qwen3.8-FN-UD-IQ4_XS.basalt", "gpu": "0,1", "gpu-mode": "peer", "kv": "int8" }],
   "engine": { "expert-cache": "auto", "prefill": "auto", "resident-experts": true },
   "server": { "port": 8080 }
 }
