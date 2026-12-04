@@ -342,41 +342,51 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
         }
     }
     int64_t displaced = 0, with_home = 0, routed_no_home = 0;   // what this move costs: see the line below
-    if (add > room && xcache.segmented()) {
-        // whole tail segments: everything from the first one at or past `keep` goes
-        const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
-        const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room)) / gran * gran);
-        if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
-        // The experts these cells displace keep no RAM copy: a tail's worth is several GiB copied on the request's
-        // path, and that burst is what pushes free RAM under the guard when slots grow together.  They are read from
-        // the file like any expert no tier holds.
-        if (!xcache.shrink(keep, e)) return false;
-        const int64_t live = xcache.slots();
-        std::vector<int32_t> off;
-        for (size_t i = 0; i < host_res.size(); ++i)
-            if (host_res[i] >= live) {
-                vram_evicted.emplace_back((int32_t) i, host_res[i]);
-                host_res[i] = basalt::core::kNotResident;
-                off.push_back((int32_t) i);
-                ++displaced;
-                const int64_t l = (int64_t) i / g.n_expert, ex = (int64_t) i % g.n_expert;
-                if (src.complement_ready() && src.has_resident(l, ex)) {
-                    ++with_home;
-                } else if (!drive.d.usage.empty() && drive.d.usage[i] > 0.0f) {
-                    ++routed_no_home;
-                }
+    const int64_t floor = xcache.segmented() ? cache_floor_slots() : 0;
+    const int64_t gran = xcache.segmented() ? (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1) : 1;
+    for (int pass = 0;; ++pass) {
+        if (add > room && xcache.segmented()) {
+            // whole tail segments: everything from the first one at or past `keep` goes
+            const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room)) / gran * gran);
+            if (pass > 0 && xcache.slots_after_shrink(keep) < floor) {
+                kv_short = true;
+                e = "elastic KV: +" + std::to_string(add >> 20) + " MiB of KV and state would take the expert cache below " +
+                    std::to_string(floor) + " slots";
+                return false;
             }
-        res_upload();
-        relend();
-        // a long prompt's cells take a block of CUDA0's cache: its experts go to the peer; a short request's few
-        // are left to the adaptive rounds
-        if (cells - had >= kPeerTakeCells && !peer_take(off, e)) return false;
-    }
-    {   // what the shrink freed, against what the grow needs: a cache that cannot give more leaves the request short of room
+            if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
+            // The experts these cells displace keep no RAM copy: a tail's worth is several GiB copied on the request's
+            // path, and that burst is what pushes free RAM under the guard when slots grow together.  They are read from
+            // the file like any expert no tier holds.
+            if (!xcache.shrink(keep, e)) return false;
+            const int64_t live = xcache.slots();
+            std::vector<int32_t> off;
+            for (size_t i = 0; i < host_res.size(); ++i)
+                if (host_res[i] >= live) {
+                    vram_evicted.emplace_back((int32_t) i, host_res[i]);
+                    host_res[i] = basalt::core::kNotResident;
+                    off.push_back((int32_t) i);
+                    ++displaced;
+                    const int64_t l = (int64_t) i / g.n_expert, ex = (int64_t) i % g.n_expert;
+                    if (src.complement_ready() && src.has_resident(l, ex)) {
+                        ++with_home;
+                    } else if (!drive.d.usage.empty() && drive.d.usage[i] > 0.0f) {
+                        ++routed_no_home;
+                    }
+                }
+            res_upload();
+            relend();
+            // a long prompt's cells take a block of CUDA0's cache: its experts go to the peer; a short request's few
+            // are left to the adaptive rounds
+            if (cells - had >= kPeerTakeCells && !peer_take(off, e)) return false;
+        }
+        // what the shrink freed, against what the grow needs: a cache that cannot give more leaves the request short of room
         size_t fa = 0, ta = 0;
         basalt::core::gpu_mem_info(&fa, &ta);
-        const int64_t left = std::max<int64_t>(0, (int64_t) fa - ((int64_t) o.vram_reserve_mib << 20) - headroom);
-        if (add > left) {
+        room = (int64_t) fa - ((int64_t) o.vram_reserve_mib << 20) - headroom;
+        const int64_t left = std::max<int64_t>(0, room);
+        if (add <= left) break;
+        if (!xcache.segmented() || pass >= 3) {
             kv_short = true;
             e = "elastic KV: +" + std::to_string(add >> 20) + " MiB of KV and state would pass the VRAM the pool may use (" +
                 std::to_string(left >> 20) + " MiB left above the reserve and the window graphs' room)";
