@@ -21,8 +21,8 @@ bool draft_rows_mapped(int head_type, int64_t n_in) {
 }
 // (the 2-bit copy only at the widths its kernels are built for; at others the subset's rows are scored as they are)
 bool draft_proxy(int head_type, int64_t n_in) {
-    return ((head_type == 13 || head_type == 14) && basalt::kernels::q5k_proxy_supported((int) n_in)) ||
-           (head_type == GGML_Q8_0 && q80_planed(n_in));
+    return (head_type == 13 || head_type == 14 || (head_type == GGML_Q8_0 && q80_planed(n_in))) &&
+           basalt::kernels::q5k_proxy_supported((int) n_in);
 }
 
 }  // namespace
