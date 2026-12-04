@@ -1,6 +1,7 @@
 // tests/models/qwen4exp/kernels/dec_moe_parity.cpp - DEC_MOE's kernels on real GGUF experts against the path they replace.
 //
 //     build/dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N]
+//         (the expert shape and top-k come from the GGUF's metadata, e.g. Qwen4-35B-A3B's 2048 / 512 / top-8)
 //     build/dec_moe_parity --nvfp4 [--bench | --stress N]   (synthetic NVFP4 experts with their scale tail, no GGUF)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
 //                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, and
@@ -52,7 +53,9 @@ namespace K = basalt::kernels;
 namespace {
 
 int g_fail = 0;
-constexpr int64_t H = 2560, FF = 640, NE = 512, KK = 10, MT = 8;
+// Flash-Next's shape; a GGUF's own metadata replaces it (main)
+int64_t H = 2560, FF = 640, NE = 512, KK = 10;
+constexpr int64_t MT = 8;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -587,6 +590,16 @@ int main(int argc, char** argv) {
     const bool synth = nvfp4 || kq;
     std::unique_ptr<basalt::GgufFile> gguf_p;
     if (!synth) gguf_p = std::make_unique<basalt::GgufFile>(argv[1]);
+    if (gguf_p) {
+        const basalt::GgufFile& g = *gguf_p;
+        const basalt::MetaValue* a = g.get("general.architecture");
+        const std::string arch = a ? a->s : "";
+        for (auto [key, v] : {std::pair{".embedding_length", &H}, {".expert_feed_forward_length", &FF},
+                              {".expert_count", &NE}, {".expert_used_count", &KK}})
+            if (const basalt::MetaValue* m = g.get(arch + key)) *v = (int64_t) m->u;
+        std::printf("shape from the GGUF: n_embd %lld, n_ff %lld, %lld experts, top-%lld\n", (long long) H, (long long) FF,
+                    (long long) NE, (long long) KK);
+    }
     int ndev = 0;
     ck(cudaGetDeviceCount(&ndev), "device count");
     const bool two = ndev >= 2;

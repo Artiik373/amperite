@@ -47,7 +47,8 @@ bool dec_moe_glue_ok(const NativeExpertLayout& L) {
         default: break;
     }
     const bool t1 = L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 13 || L.gu_type == 14;   // gate/up without gu2 row pairs: dm_glue_gu1_kernel
-    return (tg || t1) && td && (t1 || gu2_usable(L)) && L.n_ff == 640 && native_grouped_gu2() >= 2 && !iq_old_kernels() && !native_grouped_v1() &&
+    const bool ff_ok = L.n_ff == 640 || (t1 && L.n_ff > 0 && L.n_ff <= 640 && L.n_ff % 32 == 0);
+    return (tg || t1) && td && (t1 || gu2_usable(L)) && ff_ok && native_grouped_gu2() >= 2 && !iq_old_kernels() && !native_grouped_v1() &&
            native_expert_phase() == 0;
 }
 
@@ -289,7 +290,9 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 #undef DM_PAIR_OK
         default: break;
     }
-    return pair && gu && d && n_ff == 640 && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
+    // the fixed-length down dots (kDown40, type 42) are built for n_ff == 640; the others take any n_ff up to it
+    const bool ff = n_ff == 640 || (!kDown40Type(d_type) && d_type != 42 && n_ff % 32 == 0 && n_ff > 0 && n_ff < 640);
+    return pair && gu && d && ff && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
 }
 
 static const void* dm_peer_fn(bool q2, bool mix = false) {
