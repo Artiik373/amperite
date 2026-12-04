@@ -19,8 +19,11 @@ bool dec_draft_hcf() {
 }
 
 // The one-kernel hyper-connection read of the rows fa[0..T) (rows at the layer's fixed strides)
-basalt::kernels::HcFusedArgs hcf_args(const basalt::kernels::FusedGrArgs* fa, int T, float* xn) {
+// The one-kernel hyper-connection read of the rows fa[0..T) (rows at the layer's fixed strides)
+basalt::kernels::HcFusedArgs hcf_args(const basalt::kernels::FusedGrArgs* fa, int T, float* xn,
+                                      const basalt::core::ModelGeometry& g, int64_t k) {
     basalt::kernels::HcFusedArgs h;
+    h.n_embd = (int) g.n_embd; h.hc_lr = (int) g.hc_lr; h.n_expert = (int) g.n_expert; h.k = (int) k;
     h.T = T; h.R = fa[0].R; h.R_out = fa[0].R_out; h.apply = fa[0].apply;
     h.bo_prev = fa[0].bo_prev; h.inj_prev = fa[0].inj_prev;
     h.w_norm = fa[0].w_norm; h.w_down = fa[0].w_down; h.w_up = fa[0].w_up; h.w_inject = fa[0].w_inject;
@@ -128,7 +131,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                     fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
                 }
                 if (par_ && hcf) {
-                    HcFusedArgs h = hcf_args(fa, T, xn_);
+                    HcFusedArgs h = hcf_args(fa, T, xn_, g, K);
                     if (hc_fused_q8_rows_ok()) { h.xq = xq_; q8_done = true; }   // mixed's q8_1 rows from the read
                     h.next_early = pdl_ok && q8_done;   // the query projection's blocks start with the read
                     hc_fused_read(h, cs);
@@ -232,8 +235,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
             }
             if (par_ && hcf) {   // the read with its write folded in, and the router when it is native
-                HcFusedArgs h = hcf_args(fa, T, xn_);
-                if (g.n_expert == 512 && K == 10) {
+                HcFusedArgs h = hcf_args(fa, T, xn_, g, K);
+                if ((g.n_expert == 512 && K == 10) || (g.n_expert == 256 && K == 8)) {
                     h.w_router = bf16("mlp.gate.weight"); h.logits = logits_; h.ids = ids_; h.weights = w_;
                     routed = true;
                 }
@@ -252,8 +255,9 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         if (sh_par) fork(cs);
         for (int t = 0; t < T && !routed; ++t) {
             bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
-            // the native fused router reads 512 experts a row: a pruned variant takes the generic top-k kernel
+            // the native fused router reads 512/256 experts a row: a pruned variant takes the generic top-k kernel
             if (g.n_expert == 512 && K == 10) native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
+            else if (g.n_expert == 256 && K == 8) native_router_top8(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
             else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
         moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_blob(), grp_ptr_,
@@ -312,7 +316,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             fa[0].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
             fa[0].w_inject = nullptr; fa[0].eps = EPS; fa[0].lo = lo_; fa[0].rs = rs_; fa[0].mixed = sample_;
             if (T != 1) { err = "mtp: the one-kernel mixer read runs one row"; return false; }
-            HcFusedArgs h = hcf_args(fa, 1, xn_);
+            HcFusedArgs h = hcf_args(fa, 1, xn_, g, K);
             if (hc_fused_q8_rows_ok()) { h.xq = xq_; mixer_q8 = true; }
             h.next_early = head_pdl;   // the head's blocks start with the read
             hc_fused_read(h, cs);

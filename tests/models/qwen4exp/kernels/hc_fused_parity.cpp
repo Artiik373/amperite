@@ -15,6 +15,7 @@
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 
@@ -52,7 +53,7 @@ int main(int argc, char** argv) {
     bool tol = false;
     int stamp_reps = 1;
     bool check_only = false;   // --check-only: stop after the output checks (for the sanitizers)
-    int rot = 0, rotpad = 0, stress = 0;   // --rot N: the timing and stamp runs cycle through N weight sets (every read starts with its matrices out of L2)
+    int rot = 0, rotpad = 0, stress = 0, req_n = 0;   // --rot N: the timing and stamp runs cycle through N weight sets (every read starts with its matrices out of L2)
     std::string block_list = "2:4,2:100,2:165,6:4,6:100,8:169";
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -61,6 +62,7 @@ int main(int argc, char** argv) {
         else if (a == "--rot" && i + 1 < argc) rot = std::max(0, std::atoi(argv[++i]));
         else if (a == "--rotpad" && i + 1 < argc) rotpad = std::atoi(argv[++i]);
         else if (a == "--stress" && i + 1 < argc) stress = std::atoi(argv[++i]);
+        else if (a == "--shape" && i + 1 < argc) req_n = std::atoi(argv[++i]);
         else if (a == "--check-only") check_only = true;
         else if (a == "--block" && i + 1 < argc) block_list = argv[++i];
         else pos.push_back(a);
@@ -72,7 +74,18 @@ int main(int argc, char** argv) {
         return 1;
     }
     K::fused_gr_check();
-    const int N = 2560, HC = 4, D = N * HC, LR = 320, NE = 512, KT = 10, TM = 8;
+    struct Shape { int N, LR, NE, KT, FF; };
+    const Shape shapes[] = {
+        {2560, 320, 512, 10, 640},
+        {2048, 256, 256, 8, 512},
+    };
+    int all_failures = 0;
+    const int n_shapes = (check_only || req_n == 2048) ? 2 : 1;
+    for (int si = (req_n == 2048 ? 1 : 0); si < n_shapes; ++si) {
+    const int N = shapes[si].N, HC = 4, D = N * HC, LR = shapes[si].LR, NE = shapes[si].NE, KT = shapes[si].KT,
+              FF = shapes[si].FF, TM = 8;
+    K::ple_set_dims(N);
+    std::printf("hc_fused_parity: shape N=%d LR=%d NE=%d K=%d FF=%d\n", N, LR, NE, KT, FF);
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto fill = [&](std::vector<float>& v, float sc) { for (auto& x : v) x = sc * nd(rng); };
@@ -85,7 +98,7 @@ int main(int argc, char** argv) {
     for (auto& x : wi) x = bf16(0.02f * nd(rng));
     for (auto& x : wr) x = bf16(0.05f * nd(rng));
     // a few exact ties in the router rows: two experts with the same weights
-    std::memcpy(wr.data() + (size_t) 77 * N, wr.data() + (size_t) 300 * N, (size_t) N * 2);
+    std::memcpy(wr.data() + (size_t) 77 * N, wr.data() + (size_t) 200 * N, (size_t) N * 2);
 
     struct Out {
         float *R, *xn, *lo, *rs, *io, *mix, *logits, *w;
@@ -195,11 +208,13 @@ int main(int argc, char** argv) {
             K::fused_gr_read_multi(a, T, x.xn, s);
             if (router) {
                 K::bf16_gemv_fp32_mmvf_multi(x.mix, N, dwr, x.logits, NE, N, NE, T, s);
-                K::native_router_top10_multi(x.logits, x.ids, x.w, T, s);
+                if (NE == 512) K::native_router_top10_multi(x.logits, x.ids, x.w, T, s);
+                else K::native_router_top8_multi(x.logits, x.ids, x.w, T, s);
             }
         } else {
             K::HcFusedArgs a;
             const WSet w = wcur >= 0 ? ws[wcur] : WSet{dwd, dwu, dwi, dwr};
+            a.n_embd = N; a.hc_lr = LR; a.n_expert = NE; a.k = KT;
             a.T = T; a.R = x.R; a.R_out = x.R; a.apply = apply; a.bo_prev = dbo; a.inj_prev = dinj;
             a.w_norm = dwn; a.w_down = w.wd; a.w_up = w.wu; a.w_inject = inject ? w.wi : nullptr;
             a.lo = x.lo; a.rs = x.rs; a.inject_out = x.io; a.mixed = x.mix; a.xn = x.xn;
@@ -406,6 +421,7 @@ int main(int argc, char** argv) {
                 reset(1);
                 Out& x = o[1];
                 K::HcFusedArgs a;
+                a.n_embd = N; a.hc_lr = LR; a.n_expert = NE; a.k = KT;
                 a.T = T; a.R = x.R; a.R_out = x.R; a.apply = true; a.bo_prev = dbo; a.inj_prev = dinj;
                 a.w_norm = dwn; a.w_down = dwd; a.w_up = dwu; a.w_inject = dwi;
                 a.lo = x.lo; a.rs = x.rs; a.inject_out = x.io; a.mixed = x.mix; a.xn = x.xn;
@@ -450,7 +466,6 @@ int main(int argc, char** argv) {
     // up on two streams) times gate_sh, one IEEE product per value, are shared_expert_multi's output bit for bit
     // (random Q6_K gate/up and Q8_0 down at the model's shapes, a random bf16 gate-input row)
     {
-        const int FF = 640;
         std::mt19937 wr8(23);
         auto sane_half = [&]() {   // a normal fp16 in +-[2^-10, 2^-5)
             const uint32_t r = wr8();
@@ -502,6 +517,7 @@ int main(int argc, char** argv) {
             cudaMemset(dgs, 0xee, TM * 4);
             Out& x = o[1];
             K::HcFusedArgs a;
+            a.n_embd = N; a.hc_lr = LR; a.n_expert = NE; a.k = KT;
             a.T = T; a.R = x.R; a.R_out = x.R; a.apply = true; a.bo_prev = dbo; a.inj_prev = dinj;
             a.w_norm = dwn; a.w_down = dwd; a.w_up = dwu; a.w_inject = dwi;
             a.lo = x.lo; a.rs = x.rs; a.inject_out = x.io; a.mixed = x.mix; a.xn = x.xn;
@@ -612,7 +628,8 @@ int main(int argc, char** argv) {
         failures += mism ? 1 : 0;
     }
 
-    if (check_only) return failures ? 1 : 0;
+    all_failures += failures;
+    if (check_only) continue;
 
     // time: hot (back to back) and cold (192 MB written before each read, then R, bo and w_norm rewritten as the
     // previous kernels leave them; the read alone timed)
@@ -771,5 +788,7 @@ int main(int argc, char** argv) {
         std::printf("hc_fused_parity: %d stuck reads\n", stuck);
         failures += stuck;
     }
-    return failures ? 1 : 0;
+    all_failures += failures;
+    }
+    return all_failures ? 1 : 0;
 }

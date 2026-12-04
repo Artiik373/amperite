@@ -109,6 +109,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     };
     auto hc_args = [&](int half, bool apply, float* inj_prev, float* inj_out) {
         HcFusedArgs h;
+        h.n_embd = (int) N; h.hc_lr = (int) g.hc_lr; h.n_expert = (int) NE; h.k = (int) K;
         h.T = n; h.R = Rt(0); h.R_out = Rt(0); h.apply = apply;
         h.bo_prev = v_.bo_; h.inj_prev = inj_prev;
         h.w_norm = (const float*) wn[half]->data; h.w_down = (const uint16_t*) wd[half]->data;
@@ -119,7 +120,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     };
     const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
-    const bool router_multi = w_router != nullptr && NE == 512 && K == 10;
+    const bool router_multi = w_router != nullptr && ((NE == 512 && K == 10) || (NE == 256 && K == 8));
     // the GDN mixer split by key head: the layer's q8_1 rows and a doorbell for the peer's key heads; in a batch
     // window CUDA0 runs the whole layer and the doorbell only passes
     const bool gs_ring = dm && v_.gs_nk0_ > 0 && !is_qsa_layer(g, l);
@@ -133,8 +134,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             HcFusedArgs h = hc_args(0, pending, v_.inj2_, v_.inj_);
             if (read_q8) h.xq = v_.xq_;
             // the GDN qkv+z pair kernel follows (dense_tc_pair_mask & 16): its blocks start on the SMs the read leaves
-            h.next_early = read_q8 && (kernels::dense_tc_pair_mask() & 16) && !is_qsa_layer(g, l) && N == 2560 &&
-                           n <= kDecMaxT && dec_gdnf_mode() != 0;
+            h.next_early = read_q8 && (kernels::dense_tc_pair_mask() & 16) && !is_qsa_layer(g, l) &&
+                           kernels::dec_gdn_rec_supported((int) N) && n <= kDecMaxT && dec_gdnf_mode() != 0;
             // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read
             if (read_q8 && is_qsa_layer(g, l) && N == 2560 && n <= kVerifyMaxT) {
                 const QsaState& st0 = ss.qsa_states[qsa_idx[(size_t) l]];
@@ -235,7 +236,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             PdlScope ps(pdl);   // after the hc read's last kernel (the fork adds no node on this stream)
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
                                       NE, n, cs);
-            native_router_top10_multi(v_.logits_, v_.ids_, v_.w_, n, cs);
+            if (NE == 512 && K == 10) native_router_top10_multi(v_.logits_, v_.ids_, v_.w_, n, cs);
+            else native_router_top8_multi(v_.logits_, v_.ids_, v_.w_, n, cs);
         } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
     } else
     for (int t = 0; t < T; ++t) {

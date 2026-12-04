@@ -25,6 +25,10 @@
 namespace basalt::kernels {
 
 struct HcFusedArgs {
+    int n_embd = 2560;                  ///< n_embd (2560 or 2048)
+    int hc_lr = 320;                    ///< hc_lr (320 or 256)
+    int n_expert = 512;                 ///< router experts (512 or 256)
+    int k = 10;                         ///< routed experts per token (10 or 8)
     int T = 0;                          ///< tokens, 1..8; token t's rows at the fixed strides below
     const float* R = nullptr;           ///< [T][hc * n_embd]
     float* R_out = nullptr;             ///< == R for the in-place update
