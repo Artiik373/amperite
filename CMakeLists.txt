@@ -268,9 +268,8 @@ if(BASALT_MODEL_ERNIE55)
   include(src/models/ernie55/ernie55.cmake)
 endif()
 
-if(BASALT_MODEL_INKLING2)
-# the prompt path's products: window_gemm (BF16 tensor cores, DSpark's window) and prefill_q8 (int8 tensor cores,
-# the attention projections)
+# window_gemm (BF16 tensor cores, DSpark's window): built for every model set, since qwen4exp, qwen35 and inkling2
+# all link it
 add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu
                                src/kernels/cuda/window_gemm_nvfp4.cu)
 target_include_directories(window_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -283,6 +282,9 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME narrow_bf16_parity COMMAND narrow_bf16_parity)
   set_tests_properties(narrow_bf16_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
+
+if(BASALT_MODEL_INKLING2)
+# the prompt path's products: prefill_mxfp8 and prefill_q8 (int8 tensor cores, the attention projections)
 add_library(prefill_mxfp8 STATIC src/prefill/moe_mxfp8.cu)
 target_include_directories(prefill_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_mxfp8 PUBLIC core ${_gpu_runtime_target})
