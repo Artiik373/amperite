@@ -193,14 +193,14 @@ template <int K, int N_IN, bool GL, bool MAY_PAIR, typename Entry, typename OutR
 __device__ __forceinline__ void rows4_entries(const uint8_t* p, int r, int lane, float rs, int eb, int e1, Entry entry,
                                               OutRow out_row) {
     int e = eb;
-    if constexpr (MAY_PAIR) {
+    if (MAY_PAIR) {
         for (; e + 1 < e1; e += 2) {
             const EntryI8 en[2] = {entry(e), entry(e + 1)};
             float* const o[2] = {out_row(e), out_row(e + 1)};
             rows4_i8<K, N_IN, 2, GL>(p, r, lane, rs, en, o);
         }
     }
-    if (e < e1) {
+    for (; e < e1; ++e) {
         const EntryI8 en[1] = {entry(e)};
         float* const o[1] = {out_row(e)};
         rows4_i8<K, N_IN, 1, GL>(p, r, lane, rs, en, o);
@@ -420,7 +420,7 @@ void ms_expert_grouped(const NativeExpertLayout& L, float limit, const unsigned 
     const DownIn din{(uint32_t*) (sb + 2 * fa), (float*) (sb + 3 * fa), (int*) (sb + 3 * fa) + nb};
     const unsigned gy = (unsigned) ((grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups);
     cudaStream_t s = (cudaStream_t) stream;
-    const bool may_pair = cap_entries > cap_groups;
+    const bool may_pair = cap_entries > 8;
     const int k = basalt::ms_mix_type((uint32_t) L.gu_type) ? 0 : basalt::ms_bits((uint32_t) L.gu_type);
     if (L.n_embd == 2048)
         grouped_ks<2048, 512>(k, limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, may_pair, x_q8_1, gate, up, din, out, s);
