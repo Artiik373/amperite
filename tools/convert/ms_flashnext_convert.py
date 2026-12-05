@@ -553,7 +553,10 @@ def two_stream_layer(layer, l, nl, h, hq, kws, bs, x, code_spine, code_moe, load
     tw = torch.empty(n, dtype=torch.float32, device=dev) if spine_on else None
     for b, kw in enumerate(kws):
         xa, hy, wi = attn_in(layer, hq[sl(b)].to(dev), kw)
-        xf, hy2, wi2 = layer.mlp_hyper_connection(inject(hy, attn(layer, xa, kw), wi))
+        mid_q = inject(hy, attn(layer, xa, kw), wi)
+        if not spine_on:   # hq is no longer needed before attn: store post-attn residual to skip attn in advance
+            hq[sl(b)] = mid_q.to(hq.device)
+        xf, hy2, wi2 = layer.mlp_hyper_connection(mid_q)
         xq = xf.reshape(-1, hid)
         x[rows(b)].copy_(xq, non_blocking=(x.device.type == "cpu"))
         if spine_on:
@@ -596,7 +599,11 @@ def two_stream_layer(layer, l, nl, h, hq, kws, bs, x, code_spine, code_moe, load
         code_spine("mlp.shared_expert.down_proj", ridge_refit(sh.down_proj.weight.float(), ha, ca), ha / n)
         load(["mlp.shared_expert.down_proj"], False)
         mark("down")
-    run_layer(layer, hq, kws, bs, inplace=True)
+        run_layer(layer, hq, kws, bs, inplace=True)
+    else:
+        for b in range(len(kws)):
+            xf, hy2, wi2 = layer.mlp_hyper_connection(hq[sl(b)].to(dev))
+            hq[sl(b)] = inject(hy2, layer.mlp(xf), wi2).to(hq.device)
     mark("advance")
     rec["times"] = tm
     return rec
@@ -898,6 +905,12 @@ def main() -> None:
                 with torch.no_grad():
                     parts = [layer.mlp.gate(c.to(dev))[1:] for c in xq.split(65536)]
                     wts, idx = torch.cat([q[0] for q in parts]), torch.cat([q[1] for q in parts])
+                if xq.device != dev:
+                    free_b, _ = torch.cuda.mem_get_info(dev)
+                    if cap_bytes is not None:
+                        free_b = min(free_b, cap_bytes - torch.cuda.memory_allocated(dev))
+                    if free_b > xq.numel() * xq.element_size() + (5 << 30):
+                        xq = xq.to(dev)
                 tw_use = layer_tok_w
                 if tok_w is not None:
                     tw_use = tok_w if tw_use is None else (tw_use * tok_w)
