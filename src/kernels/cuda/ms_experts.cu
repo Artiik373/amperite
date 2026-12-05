@@ -1,9 +1,11 @@
 // src/kernels/cuda/ms_experts.cu - MS (1MAD trellis) routed experts on the GPU: native_expert_grouped's MS path.
-// A blob is three MS payloads [gate | up | down] (kernels/cpu/native_expert.hpp, ms_k).  Per layer:
-//   1. each entry's input rotated once by the gate's and the up's signs, H(signs * x), into scratch
-//   2. gate and up rows, a warp per 4 rows, each weight row read and decoded once per <= 4 entries of its group
-//   3. h = SwiGLU, rotated by the down's signs in the same pass
-//   4. down rows as 2.
+// A blob is three MS payloads [gate | up | down] (kernels/cpu/native_expert.hpp, ms_k).  Per layer, three launches:
+//   1. gate and up rows: each block rotates its group's inputs, H(signs * x), into shared memory as int8 per Hadamard
+//      block, then a warp runs 4 rows on them, each weight row read and decoded once per 2 entries
+//   2. h = SwiGLU(gate, up) of every entry, rotated by the down's signs and rounded to int8 the same way, into scratch
+//   3. down rows on h as 1.
+// A row is summed in int32: dp4a of the 1MAD hash bytes with the broadcast int8 input is input times the byte sum, and
+// the decode's -510 is taken off once per block from the block's code sum.
 #include "basalt/kernels/ms_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
@@ -19,283 +21,320 @@ namespace {
 
 namespace mc = adamant::kernels::ms_cuda;
 
-constexpr int kWarps = 4;
+constexpr int kWarps = 8;
 constexpr int kThreads = kWarps * 32;
+constexpr int kEc = 2;   // entries staged in shared memory at a time
 
-// The gate payload's bytes (gate and up are the same size): the up payload's offset, half the down's.
-template <int K>
-__device__ __forceinline__ size_t gu_bytes() { return (size_t) 640 * mc::ms_row_bytes(2560, K) + 2560; }
+// mc::ms_hadamard_block as a constant: the kernels' loops and grids are built per geometry.
+__host__ __device__ constexpr int had_block(int n) {
+    int b = 1;
+    while (b < 512 && n % (2 * b) == 0) b *= 2;
+    return b;
+}
 
-__device__ __forceinline__ size_t gu_bytes_k(int k) { return (size_t) 640 * mc::ms_row_bytes(2560, k) + 2560; }
+// The gate payload's bytes (gate and up are the same size) of an H-wide, FF-row expert: the up payload's offset.
+template <int H, int FF>
+__device__ __forceinline__ size_t gu_bytes_k(int k) { return (size_t) FF * mc::ms_row_bytes(H, k) + H; }
+
+template <int K, int H, int FF>
+__device__ __forceinline__ size_t gu_bytes() { return gu_bytes_k<H, FF>(K); }
 
 // A mixed layer's blob: projection proj's K and payload.
+template <int H, int FF>
 __device__ __forceinline__ const uint8_t* mixed_proj(unsigned long long ptr, int proj, int& k) {
     const uint8_t* b = reinterpret_cast<const uint8_t*>(ptr);
     const int kg = __ldg(b);
     const int ku = __ldg(b + 1) ? (int) __ldg(b + 1) : kg;
     const int kd = __ldg(b + 2) ? (int) __ldg(b + 2) : kg;
     k = proj == 0 ? kg : proj == 1 ? ku : kd;
-    const size_t off = proj == 0 ? 0 : proj == 1 ? gu_bytes_k(kg) : gu_bytes_k(kg) + gu_bytes_k(ku);
+    const size_t off = proj == 0 ? 0 : proj == 1 ? gu_bytes_k<H, FF>(kg) : gu_bytes_k<H, FF>(kg) + gu_bytes_k<H, FF>(ku);
     return b + basalt::kernels::cpu::kMsMixHead + off;
 }
 
-// The signs of projection proj (n_in inputs, n_out rows) of a group's blob; K = 0: a mixed layer's, from its head.
-template <int K>
-__device__ __forceinline__ const int8_t* proj_signs(unsigned long long ptr, int proj, int n_in, int n_out) {
+// Projection proj's payload and K of a group's blob (K = 0: a mixed layer's, from its head).
+template <int K, int H, int FF>
+__device__ __forceinline__ const uint8_t* proj_payload(unsigned long long ptr, int proj, int& k) {
     if constexpr (K > 0) {
-        return reinterpret_cast<const int8_t*>(reinterpret_cast<const uint8_t*>(ptr) + (size_t) proj * gu_bytes<K>() +
-                                               (size_t) n_out * mc::ms_row_bytes(n_in, K));
+        k = K;
+        return reinterpret_cast<const uint8_t*>(ptr) + (size_t) proj * gu_bytes<K, H, FF>();
     } else {
-        int k;
-        const uint8_t* p = mixed_proj(ptr, proj, k);
-        return reinterpret_cast<const int8_t*>(p + (size_t) n_out * mc::ms_row_bytes(n_in, k));
+        return mixed_proj<H, FF>(ptr, proj, k);
     }
 }
 
-// xr[e][z] = H(signs_z * x[ent_tok[e]]) for z = gate, up (blockIdx.z): a warp per Hadamard block (blockIdx.x),
-// two warps per block for multi-entry groups, a group per blockIdx.y.
-template <int K>
-__global__ void __launch_bounds__(64) ms_rotate_in_kernel(
-    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok, const mc::MsQ81* __restrict__ x,
-    float* __restrict__ xr, int n_ff) {
-    constexpr int N = 2560, HB = 512;
-    const int ng = *n_groups;
-    const int z = blockIdx.z;
-    const int first = blockIdx.x * HB;
-    const int w = threadIdx.x >> 5;
-    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-        const int8_t* sg = proj_signs<K>(grp_ptr[g], z, N, n_ff);
-        const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        for (int e = e0 + w; e < e1; e += 2) {
-            const mc::MsQ81* xq = x + (size_t) ent_tok[e] * (N / 32);
-            mc::ms_rotate_block_warp(xr + ((size_t) e * 2 + z) * N, [&](int i) {
-                const mc::MsQ81& b = xq[i >> 5];
-                return __half2float(b.d) * (float) b.qs[i & 31] * (float) __ldg(sg + i);
-            }, first, HB);
-        }
+// One Hadamard block [first, first + hb) of an entry, rotated by one warp (mc::ms_rotate_block_warp) into s_f, then
+// rounded in place to int8 (amax / 127) and stored broadcast to all four bytes; the block's scale and code sum go to
+// s_sc[b] and s_sm[b].
+template <typename Load>
+__device__ __forceinline__ void rotate_block_i8(float* s_f, float* s_sc, int* s_sm, Load load, int first, int hb) {
+    mc::ms_rotate_block_warp(s_f, load, first, hb);
+    const int lane = threadIdx.x & 31, v = hb >> 5;
+    float am = 0.0f;
+    for (int i = 0; i < v; ++i) am = fmaxf(am, fabsf(s_f[first + lane + 32 * i]));   // the lane's own stores
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, o));
+    const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+    int sum = 0;
+    uint32_t* s_q = reinterpret_cast<uint32_t*>(s_f);
+    for (int i = 0; i < v; ++i) {
+        const int q = __float2int_rn(s_f[first + lane + 32 * i] * inv);
+        sum += q;
+        s_q[first + lane + 32 * i] = (uint32_t) (q & 0xFF) * 0x01010101u;
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, o);
+    if (lane == 0) {
+        s_sc[first / hb] = am / 127.0f;
+        s_sm[first / hb] = sum;
     }
 }
 
-// h[e] = H(signs_down * SwiGLU(gate[e], up[e])) (gate capped at `limit`, up clamped to +-limit, when limit > 0)
-template <int K>
-__global__ void __launch_bounds__(64) ms_swiglu_rot_kernel(
-    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-    const int32_t* __restrict__ n_groups, const float* __restrict__ gate, const float* __restrict__ up,
-    float* __restrict__ h, float limit) {
-    constexpr int N = 640, N_OUT = 2560, HB = 128;
-    const int ng = *n_groups;
-    const int first = blockIdx.x * HB;
-    const int w = threadIdx.x >> 5;
-    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-        const int8_t* sg = proj_signs<K>(grp_ptr[g], 2, N, N_OUT);
-        const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        for (int e = e0 + w; e < e1; e += 2) {
-            const float* ge = gate + (size_t) e * N;
-            const float* ue = up + (size_t) e * N;
-            mc::ms_rotate_block_warp(h + (size_t) e * N, [&](int i) {
-                float a = ge[i], b = ue[i];
-                if (limit > 0.0f) {
-                    a = fminf(a, limit);
-                    b = fmaxf(fminf(b, limit), -limit);
-                }
-                return a / (1.0f + __expf(-a)) * b * (float) __ldg(sg + i);
-            }, first, HB);
-        }
-    }
+__device__ __forceinline__ int dp4a_us(uint32_t a, uint32_t b, int c) {
+    int d;
+    asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
 }
 
-// NE (1 or 2) entries of 4 rows: keeps register count within __launch_bounds__(128, 6) while halving 2+ entry loads.
-template <int K, int N_IN, int NE, bool IS_GU>
-__device__ __forceinline__ void proj_4row_ne(const uint8_t* __restrict__ p, int eb,
-                                             const int32_t* __restrict__ ent_dst, const float* __restrict__ xr,
-                                             float* __restrict__ out, int r, int n_out, int lane, float rs, int z) {
-    constexpr int STEPS = N_IN / 128;
+// The int8 input of one entry in shared memory: codes (broadcast, as uint4 per 4 columns), block scales, block sums.
+struct EntryI8 {
+    const uint4* q;
+    const float* sc;
+    const int* sm;
+};
+
+// 4 rows from r of one payload against NE (1 or 2) entries; o[e][i] receives row r + i's sum.  GL: the entries'
+// input is in global memory (read through the read-only cache), else in shared memory.
+template <int K, int N_IN, int NE, bool GL>
+__device__ __forceinline__ void rows4_i8(const uint8_t* __restrict__ p, int r, int lane, float rs, const EntryI8* en,
+                                         float* const* o) {
+    constexpr int STEPS = N_IN / 128, HB = had_block(N_IN), SPB = HB / 128;
+    static_assert(HB >= 128, "a step's 128 columns lie in one Hadamard block");
     const int stride_words = (int) (mc::ms_row_bytes(N_IN, K) >> 2);
     const int lane_bit = 4 * lane * K + 18, w_lane = lane_bit >> 5, b_lane = lane_bit & 31;
-    const uint32_t* g32_0 = reinterpret_cast<const uint32_t*>(p) + (size_t) r * stride_words;
-    const uint32_t* g32_1 = g32_0 + stride_words;
-    const uint32_t* g32_2 = g32_1 + stride_words;
-    const uint32_t* g32_3 = g32_2 + stride_words;
-    const uint32_t hdr0 = __ldg(g32_0), hdr1 = __ldg(g32_1), hdr2 = __ldg(g32_2), hdr3 = __ldg(g32_3);
-    const float s0 = __half2float(__ushort_as_half((unsigned short) (hdr0 & 0xFFFFu))) * rs;
-    const float s1 = __half2float(__ushort_as_half((unsigned short) (hdr1 & 0xFFFFu))) * rs;
-    const float s2 = __half2float(__ushort_as_half((unsigned short) (hdr2 & 0xFFFFu))) * rs;
-    const float s3 = __half2float(__ushort_as_half((unsigned short) (hdr3 & 0xFFFFu))) * rs;
-
-    const float4* xv4_0 = reinterpret_cast<const float4*>(
-        IS_GU ? xr + ((size_t) eb * 2 + z) * N_IN : xr + (size_t) eb * N_IN);
-    const float4* xv4_1 = NE == 2 ? reinterpret_cast<const float4*>(
-        IS_GU ? xr + ((size_t) (eb + 1) * 2 + z) * N_IN : xr + (size_t) (eb + 1) * N_IN) : nullptr;
-    float acc0_0 = 0.0f, acc1_0 = 0.0f, acc2_0 = 0.0f, acc3_0 = 0.0f;
-    float acc0_1 = 0.0f, acc1_1 = 0.0f, acc2_1 = 0.0f, acc3_1 = 0.0f;
+    const uint32_t* g32[4];
+    uint32_t hdr[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        g32[i] = reinterpret_cast<const uint32_t*>(p) + (size_t) (r + i) * stride_words;
+        hdr[i] = __ldg(g32[i]);
+    }
+    float accf[NE][4];
+    int acci[NE][4];
+    #pragma unroll
+    for (int e = 0; e < NE; ++e)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) accf[e][i] = 0.0f, acci[e][i] = 0;
 
     constexpr int CHUNK = (STEPS % 4 == 0) ? 4 : STEPS;
     for (int st0 = 0; st0 < STEPS; st0 += CHUNK) {
-        uint32_t wa0[CHUNK], wb0[CHUNK], wa1[CHUNK], wb1[CHUNK];
-        uint32_t wa2[CHUNK], wb2[CHUNK], wa3[CHUNK], wb3[CHUNK];
+        uint32_t wa[4][CHUNK], wb[4][CHUNK];
         #pragma unroll
-        for (int i = 0; i < CHUNK; ++i) {
-            const int wi = w_lane + 4 * K * (st0 + i);
-            wa0[i] = __ldg(g32_0 + wi); wb0[i] = wi + 1 < stride_words ? __ldg(g32_0 + wi + 1) : 0u;
-            wa1[i] = __ldg(g32_1 + wi); wb1[i] = wi + 1 < stride_words ? __ldg(g32_1 + wi + 1) : 0u;
-            wa2[i] = __ldg(g32_2 + wi); wb2[i] = wi + 1 < stride_words ? __ldg(g32_2 + wi + 1) : 0u;
-            wa3[i] = __ldg(g32_3 + wi); wb3[i] = wi + 1 < stride_words ? __ldg(g32_3 + wi + 1) : 0u;
+        for (int c = 0; c < CHUNK; ++c) {
+            const int wi = w_lane + 4 * K * (st0 + c);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                wa[i][c] = __ldg(g32[i] + wi);
+                wb[i][c] = wi + 1 < stride_words ? __ldg(g32[i] + wi + 1) : 0u;
+            }
         }
         #pragma unroll
-        for (int i = 0; i < CHUNK; ++i) {
-            const int st = st0 + i;
+        for (int c = 0; c < CHUNK; ++c) {
+            const int st = st0 + c;
             const int wi = w_lane + 4 * K * st;
-            const uint32_t a0 = wi == 0 ? (hdr0 >> 16) & mc::kStateMask : __byte_perm(wa0[i], 0, 0x0123);
-            const uint32_t v0 = __funnelshift_l(__byte_perm(wb0[i], 0, 0x0123), a0, b_lane);
-            const uint32_t a1 = wi == 0 ? (hdr1 >> 16) & mc::kStateMask : __byte_perm(wa1[i], 0, 0x0123);
-            const uint32_t v1 = __funnelshift_l(__byte_perm(wb1[i], 0, 0x0123), a1, b_lane);
-            const uint32_t a2 = wi == 0 ? (hdr2 >> 16) & mc::kStateMask : __byte_perm(wa2[i], 0, 0x0123);
-            const uint32_t v2 = __funnelshift_l(__byte_perm(wb2[i], 0, 0x0123), a2, b_lane);
-            const uint32_t a3 = wi == 0 ? (hdr3 >> 16) & mc::kStateMask : __byte_perm(wa3[i], 0, 0x0123);
-            const uint32_t v3 = __funnelshift_l(__byte_perm(wb3[i], 0, 0x0123), a3, b_lane);
-            const int col = lane + 32 * st;
-            const float4 xv0 = __ldg(xv4_0 + col);
-            if constexpr (NE == 1) {
-                acc0_0 = fmaf(mc::decode_1mad_dp4a((v0 >> 18) & mc::kStateMask), xv0.x,
-                         fmaf(mc::decode_1mad_dp4a((v0 >> (18 - K)) & mc::kStateMask), xv0.y,
-                         fmaf(mc::decode_1mad_dp4a((v0 >> (18 - 2 * K)) & mc::kStateMask), xv0.z,
-                         fmaf(mc::decode_1mad_dp4a((v0 >> (18 - 3 * K)) & mc::kStateMask), xv0.w, acc0_0))));
-                acc1_0 = fmaf(mc::decode_1mad_dp4a((v1 >> 18) & mc::kStateMask), xv0.x,
-                         fmaf(mc::decode_1mad_dp4a((v1 >> (18 - K)) & mc::kStateMask), xv0.y,
-                         fmaf(mc::decode_1mad_dp4a((v1 >> (18 - 2 * K)) & mc::kStateMask), xv0.z,
-                         fmaf(mc::decode_1mad_dp4a((v1 >> (18 - 3 * K)) & mc::kStateMask), xv0.w, acc1_0))));
-                acc2_0 = fmaf(mc::decode_1mad_dp4a((v2 >> 18) & mc::kStateMask), xv0.x,
-                         fmaf(mc::decode_1mad_dp4a((v2 >> (18 - K)) & mc::kStateMask), xv0.y,
-                         fmaf(mc::decode_1mad_dp4a((v2 >> (18 - 2 * K)) & mc::kStateMask), xv0.z,
-                         fmaf(mc::decode_1mad_dp4a((v2 >> (18 - 3 * K)) & mc::kStateMask), xv0.w, acc2_0))));
-                acc3_0 = fmaf(mc::decode_1mad_dp4a((v3 >> 18) & mc::kStateMask), xv0.x,
-                         fmaf(mc::decode_1mad_dp4a((v3 >> (18 - K)) & mc::kStateMask), xv0.y,
-                         fmaf(mc::decode_1mad_dp4a((v3 >> (18 - 2 * K)) & mc::kStateMask), xv0.z,
-                         fmaf(mc::decode_1mad_dp4a((v3 >> (18 - 3 * K)) & mc::kStateMask), xv0.w, acc3_0))));
-            } else {
-                const float4 xv1 = __ldg(xv4_1 + col);
-                const float w00 = mc::decode_1mad_dp4a((v0 >> 18) & mc::kStateMask);
-                const float w01 = mc::decode_1mad_dp4a((v0 >> (18 - K)) & mc::kStateMask);
-                const float w02 = mc::decode_1mad_dp4a((v0 >> (18 - 2 * K)) & mc::kStateMask);
-                const float w03 = mc::decode_1mad_dp4a((v0 >> (18 - 3 * K)) & mc::kStateMask);
-                acc0_0 = fmaf(w00, xv0.x, fmaf(w01, xv0.y, fmaf(w02, xv0.z, fmaf(w03, xv0.w, acc0_0))));
-                acc0_1 = fmaf(w00, xv1.x, fmaf(w01, xv1.y, fmaf(w02, xv1.z, fmaf(w03, xv1.w, acc0_1))));
-
-                const float w10 = mc::decode_1mad_dp4a((v1 >> 18) & mc::kStateMask);
-                const float w11 = mc::decode_1mad_dp4a((v1 >> (18 - K)) & mc::kStateMask);
-                const float w12 = mc::decode_1mad_dp4a((v1 >> (18 - 2 * K)) & mc::kStateMask);
-                const float w13 = mc::decode_1mad_dp4a((v1 >> (18 - 3 * K)) & mc::kStateMask);
-                acc1_0 = fmaf(w10, xv0.x, fmaf(w11, xv0.y, fmaf(w12, xv0.z, fmaf(w13, xv0.w, acc1_0))));
-                acc1_1 = fmaf(w10, xv1.x, fmaf(w11, xv1.y, fmaf(w12, xv1.z, fmaf(w13, xv1.w, acc1_1))));
-
-                const float w20 = mc::decode_1mad_dp4a((v2 >> 18) & mc::kStateMask);
-                const float w21 = mc::decode_1mad_dp4a((v2 >> (18 - K)) & mc::kStateMask);
-                const float w22 = mc::decode_1mad_dp4a((v2 >> (18 - 2 * K)) & mc::kStateMask);
-                const float w23 = mc::decode_1mad_dp4a((v2 >> (18 - 3 * K)) & mc::kStateMask);
-                acc2_0 = fmaf(w20, xv0.x, fmaf(w21, xv0.y, fmaf(w22, xv0.z, fmaf(w23, xv0.w, acc2_0))));
-                acc2_1 = fmaf(w20, xv1.x, fmaf(w21, xv1.y, fmaf(w22, xv1.z, fmaf(w23, xv1.w, acc2_1))));
-
-                const float w30 = mc::decode_1mad_dp4a((v3 >> 18) & mc::kStateMask);
-                const float w31 = mc::decode_1mad_dp4a((v3 >> (18 - K)) & mc::kStateMask);
-                const float w32 = mc::decode_1mad_dp4a((v3 >> (18 - 2 * K)) & mc::kStateMask);
-                const float w33 = mc::decode_1mad_dp4a((v3 >> (18 - 3 * K)) & mc::kStateMask);
-                acc3_0 = fmaf(w30, xv0.x, fmaf(w31, xv0.y, fmaf(w32, xv0.z, fmaf(w33, xv0.w, acc3_0))));
-                acc3_1 = fmaf(w30, xv1.x, fmaf(w31, xv1.y, fmaf(w32, xv1.z, fmaf(w33, xv1.w, acc3_1))));
+            uint4 qv[NE];
+            #pragma unroll
+            for (int e = 0; e < NE; ++e) qv[e] = GL ? __ldg(en[e].q + lane + 32 * st) : en[e].q[lane + 32 * st];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t a = wi == 0 ? (hdr[i] >> 16) & mc::kStateMask : __byte_perm(wa[i][c], 0, 0x0123);
+                const uint32_t v = __funnelshift_l(__byte_perm(wb[i][c], 0, 0x0123), a, b_lane);
+                const uint32_t x0 = ((v >> 18) & mc::kStateMask) * mc::kMadMul + mc::kMadAdd;
+                const uint32_t x1 = ((v >> (18 - K)) & mc::kStateMask) * mc::kMadMul + mc::kMadAdd;
+                const uint32_t x2 = ((v >> (18 - 2 * K)) & mc::kStateMask) * mc::kMadMul + mc::kMadAdd;
+                const uint32_t x3 = ((v >> (18 - 3 * K)) & mc::kStateMask) * mc::kMadMul + mc::kMadAdd;
+                #pragma unroll
+                for (int e = 0; e < NE; ++e)
+                    acci[e][i] = dp4a_us(x3, qv[e].w, dp4a_us(x2, qv[e].z, dp4a_us(x1, qv[e].y,
+                                 dp4a_us(x0, qv[e].x, acci[e][i]))));
+            }
+            if ((st + 1) % SPB == 0) {   // the Hadamard block ends: scale its sums into the float total
+                const int b = st / SPB;
+                #pragma unroll
+                for (int e = 0; e < NE; ++e) {
+                    const float sc = GL ? __ldg(en[e].sc + b) : en[e].sc[b];
+                    const int bias = 510 * (GL ? __ldg(en[e].sm + b) : en[e].sm[b]);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        accf[e][i] = fmaf((float) (acci[e][i] - (lane == 0 ? bias : 0)), sc, accf[e][i]);
+                        acci[e][i] = 0;
+                    }
+                }
             }
         }
     }
     #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        acc0_0 += __shfl_down_sync(0xFFFFFFFFu, acc0_0, o);
-        acc1_0 += __shfl_down_sync(0xFFFFFFFFu, acc1_0, o);
-        acc2_0 += __shfl_down_sync(0xFFFFFFFFu, acc2_0, o);
-        acc3_0 += __shfl_down_sync(0xFFFFFFFFu, acc3_0, o);
-        if constexpr (NE == 2) {
-            acc0_1 += __shfl_down_sync(0xFFFFFFFFu, acc0_1, o);
-            acc1_1 += __shfl_down_sync(0xFFFFFFFFu, acc1_1, o);
-            acc2_1 += __shfl_down_sync(0xFFFFFFFFu, acc2_1, o);
-            acc3_1 += __shfl_down_sync(0xFFFFFFFFu, acc3_1, o);
-        }
-    }
+    for (int o2 = 16; o2 > 0; o2 >>= 1)
+        #pragma unroll
+        for (int e = 0; e < NE; ++e)
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) accf[e][i] += __shfl_down_sync(0xFFFFFFFFu, accf[e][i], o2);
     if (lane == 0) {
-        const size_t b0 = (size_t) (IS_GU ? eb : ent_dst[eb]) * n_out + r;
-        out[b0] = acc0_0 * s0; out[b0 + 1] = acc1_0 * s1; out[b0 + 2] = acc2_0 * s2; out[b0 + 3] = acc3_0 * s3;
-        if constexpr (NE == 2) {
-            const size_t b1 = (size_t) (IS_GU ? eb + 1 : ent_dst[eb + 1]) * n_out + r;
-            out[b1] = acc0_1 * s0; out[b1 + 1] = acc1_1 * s1; out[b1 + 2] = acc2_1 * s2; out[b1 + 3] = acc3_1 * s3;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float d = __half2float(__ushort_as_half((unsigned short) (hdr[i] & 0xFFFFu))) * rs;
+            #pragma unroll
+            for (int e = 0; e < NE; ++e) o[e][i] = accf[e][i] * d;
         }
     }
 }
 
-template <int K, int N_IN, bool IS_GU>
-__device__ __forceinline__ void proj_4row_group(const uint8_t* __restrict__ p, int e0, int e1,
-                                                const int32_t* __restrict__ ent_dst, const float* __restrict__ xr,
-                                                float* __restrict__ out, int r, int n_out, int lane, float rs, int z) {
-    int eb = e0;
-    if constexpr (IS_GU) {
-        for (; eb + 1 < e1; eb += 2) proj_4row_ne<K, N_IN, 2, IS_GU>(p, eb, ent_dst, xr, out, r, n_out, lane, rs, z);
+// Entries [eb, e1), two at a time: entry(e) is entry e's int8 input, out_row(e) its output at row r.
+template <int K, int N_IN, bool GL, typename Entry, typename OutRow>
+__device__ __forceinline__ void rows4_entries(const uint8_t* p, int r, int lane, float rs, int eb, int e1, Entry entry,
+                                              OutRow out_row) {
+    int e = eb;
+    for (; e + 1 < e1; e += 2) {
+        const EntryI8 en[2] = {entry(e), entry(e + 1)};
+        float* const o[2] = {out_row(e), out_row(e + 1)};
+        rows4_i8<K, N_IN, 2, GL>(p, r, lane, rs, en, o);
     }
-    for (; eb < e1; ++eb) proj_4row_ne<K, N_IN, 1, IS_GU>(p, eb, ent_dst, xr, out, r, n_out, lane, rs, z);
+    if (e < e1) {
+        const EntryI8 en[1] = {entry(e)};
+        float* const o[1] = {out_row(e)};
+        rows4_i8<K, N_IN, 1, GL>(p, r, lane, rs, en, o);
+    }
 }
 
-template <int K, bool MIX>
-__global__ void __launch_bounds__(kThreads, 6) ms_gu_kernel(
+// K 0: a mixed layer's group, k read from its head.
+template <int K, int N_IN, bool GL, typename Entry, typename OutRow>
+__device__ __forceinline__ void rows4_entries_k(int k, const uint8_t* p, int r, int lane, float rs, int eb, int e1,
+                                                Entry entry, OutRow out_row) {
+    if constexpr (K > 0) {
+        rows4_entries<K, N_IN, GL>(p, r, lane, rs, eb, e1, entry, out_row);
+    } else {
+        switch (k) {
+        case 2: rows4_entries<2, N_IN, GL>(p, r, lane, rs, eb, e1, entry, out_row); break;
+        case 3: rows4_entries<3, N_IN, GL>(p, r, lane, rs, eb, e1, entry, out_row); break;
+        case 4: rows4_entries<4, N_IN, GL>(p, r, lane, rs, eb, e1, entry, out_row); break;
+        case 5: rows4_entries<5, N_IN, GL>(p, r, lane, rs, eb, e1, entry, out_row); break;
+        default: rows4_entries<6, N_IN, GL>(p, r, lane, rs, eb, e1, entry, out_row); break;
+        }
+    }
+}
+
+// Gate (blockIdx.z 0) and up (1) rows of each group's entries into gate/up[e][row], 8 warps of 4 rows a block.  The
+// block rotates its chunk's inputs, H(signs * x), into shared int8 first.
+template <int K, int H, int FF>
+__global__ void __launch_bounds__(kThreads, 3) ms_gu_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-    const int32_t* __restrict__ n_groups, const float* __restrict__ xr, float* __restrict__ out0,
-    float* __restrict__ out1, int n_out) {
+    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok, const mc::MsQ81* __restrict__ x,
+    float* __restrict__ gate, float* __restrict__ up) {
+    constexpr int HB = had_block(H), NB = H / HB;
+    __shared__ uint4 s_q4[kEc * H / 4];
+    __shared__ float s_sc[kEc * NB];
+    __shared__ int s_sm[kEc * NB];
+    float* s_f = reinterpret_cast<float*>(s_q4);
+    const uint32_t* s_q = reinterpret_cast<const uint32_t*>(s_q4);
     const int ng = *n_groups;
-    const int lane = threadIdx.x & 31;
-    const int r = 4 * (blockIdx.x * kWarps + (threadIdx.x >> 5));
-    if (r >= n_out) return;
-    float* __restrict__ out = blockIdx.z ? out1 : out0;
-    const float rs = rsqrtf((float) mc::ms_hadamard_block(2560));
-    const int proj = blockIdx.z ? 1 : 0;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int r = 4 * (blockIdx.x * kWarps + w);   // the grid covers FF exactly (FF % 32 == 0)
+    float* __restrict__ out = blockIdx.z ? up : gate;
+    const float rs = rsqrtf((float) HB);
+    const int proj = blockIdx.z;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        if constexpr (MIX) {
-            int gk;
-            const uint8_t* p = mixed_proj(grp_ptr[g], proj, gk);
-            switch (gk) {
-            case 2: proj_4row_group<2, 2560, true>(p, e0, e1, nullptr, xr, out, r, n_out, lane, rs, blockIdx.z); break;
-            case 3: proj_4row_group<3, 2560, true>(p, e0, e1, nullptr, xr, out, r, n_out, lane, rs, blockIdx.z); break;
-            case 4: proj_4row_group<4, 2560, true>(p, e0, e1, nullptr, xr, out, r, n_out, lane, rs, blockIdx.z); break;
-            case 5: proj_4row_group<5, 2560, true>(p, e0, e1, nullptr, xr, out, r, n_out, lane, rs, blockIdx.z); break;
-            default: proj_4row_group<6, 2560, true>(p, e0, e1, nullptr, xr, out, r, n_out, lane, rs, blockIdx.z); break;
+        int k;
+        const uint8_t* p = proj_payload<K, H, FF>(grp_ptr[g], proj, k);
+        const int8_t* sg = reinterpret_cast<const int8_t*>(p + (size_t) FF * mc::ms_row_bytes(H, k));
+        for (int ec = e0; ec < e1; ec += kEc) {
+            const int ne = min(kEc, e1 - ec);
+            __syncthreads();   // the previous chunk's rows are done with the shared input
+            for (int j = w; j < ne * NB; j += kWarps) {
+                const mc::MsQ81* xq = x + (size_t) ent_tok[ec + j / NB] * (H / 32);
+                rotate_block_i8(s_f + (j / NB) * H, s_sc + (j / NB) * NB, s_sm + (j / NB) * NB, [&](int i) {
+                    const mc::MsQ81& b = xq[i >> 5];
+                    return __half2float(b.d) * (float) b.qs[i & 31] * (float) __ldg(sg + i);
+                }, (j % NB) * HB, HB);
             }
-        } else {
-            const uint8_t* p = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + (size_t) proj * gu_bytes<K>();
-            proj_4row_group<K, 2560, true>(p, e0, e1, nullptr, xr, out, r, n_out, lane, rs, blockIdx.z);
+            __syncthreads();
+            rows4_entries_k<K, H, false>(k, p, r, lane, rs, ec, ec + ne,
+                [&](int e) { return EntryI8{reinterpret_cast<const uint4*>(s_q + (size_t) (e - ec) * H),
+                                            s_sc + (e - ec) * NB, s_sm + (e - ec) * NB}; },
+                [&](int e) { return out + (size_t) e * FF + r; });
+        }
+
+    }
+}
+
+// The down input of the entries in scratch: h = H(signs_down * SwiGLU(gate, up)) as broadcast int8 codes per column,
+// a scale and a code sum per Hadamard block.
+struct DownIn {
+    uint32_t* q;   // cap x FF
+    float* sc;     // cap x NB
+    int* sm;       // cap x NB
+};
+
+// DownIn of every entry (gate capped at `limit`, up clamped to +-limit, when limit > 0): a warp per Hadamard block of
+// an entry, kWarps of them a block, a group per blockIdx.y.
+template <int K, int H, int FF>
+__global__ void __launch_bounds__(kThreads) ms_swiglu_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups, const float* __restrict__ gate, const float* __restrict__ up, DownIn din,
+    float limit) {
+    constexpr int HB = had_block(FF), NB = FF / HB;
+    __shared__ float s_f[kWarps * HB];
+    const int ng = *n_groups;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    float* s_w = s_f + w * HB;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        int k;
+        const uint8_t* p = proj_payload<K, H, FF>(grp_ptr[g], 2, k);
+        const int8_t* sd = reinterpret_cast<const int8_t*>(p + (size_t) H * mc::ms_row_bytes(FF, k));
+        for (int j = blockIdx.x * kWarps + w; j < (e1 - e0) * NB; j += gridDim.x * kWarps) {
+            const int e = e0 + j / NB, b = j % NB;
+            const float* ge = gate + (size_t) e * FF + b * HB;
+            const float* ue = up + (size_t) e * FF + b * HB;
+            const int8_t* sb = sd + b * HB;
+            float sc;
+            int sm;
+            rotate_block_i8(s_w, &sc, &sm, [&](int i) {
+                float a = ge[i], c = ue[i];
+                if (limit > 0.0f) {
+                    a = fminf(a, limit);
+                    c = fmaxf(fminf(c, limit), -limit);
+                }
+                return __fdividef(a, 1.0f + __expf(-a)) * c * (float) __ldg(sb + i);   // fast divide: int8 next
+            }, 0, HB);
+            const uint32_t* s_q = reinterpret_cast<const uint32_t*>(s_w);
+            for (int i = lane; i < HB; i += 32) din.q[(size_t) e * FF + b * HB + i] = s_q[i];   // the lane's own stores
+            if (lane == 0) {
+                din.sc[(size_t) e * NB + b] = sc;
+                din.sm[(size_t) e * NB + b] = sm;
+            }
+            __syncwarp();
         }
     }
 }
 
-template <int K, bool MIX>
-__global__ void __launch_bounds__(kThreads, 6) ms_down_kernel(
+// Down rows of each group's entries from their DownIn into out[ent_dst[e]][row], 8 warps of 4 rows a block.
+template <int K, int H, int FF>
+__global__ void __launch_bounds__(kThreads, 3) ms_down_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst, const float* __restrict__ xr,
-    float* __restrict__ out, int n_out) {
+    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst, DownIn din, float* __restrict__ out) {
+    constexpr int NB = FF / had_block(FF);
     const int ng = *n_groups;
-    const int lane = threadIdx.x & 31;
-    const int r = 4 * (blockIdx.x * kWarps + (threadIdx.x >> 5));
-    if (r >= n_out) return;
-    const float rs = rsqrtf((float) mc::ms_hadamard_block(640));
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int r = 4 * (blockIdx.x * kWarps + w);   // the grid covers H exactly
+    const float rs = rsqrtf((float) had_block(FF));
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        if constexpr (MIX) {
-            int gk;
-            const uint8_t* p = mixed_proj(grp_ptr[g], 2, gk);
-            switch (gk) {
-            case 2: proj_4row_group<2, 640, false>(p, e0, e1, ent_dst, xr, out, r, n_out, lane, rs, 0); break;
-            case 3: proj_4row_group<3, 640, false>(p, e0, e1, ent_dst, xr, out, r, n_out, lane, rs, 0); break;
-            case 4: proj_4row_group<4, 640, false>(p, e0, e1, ent_dst, xr, out, r, n_out, lane, rs, 0); break;
-            case 5: proj_4row_group<5, 640, false>(p, e0, e1, ent_dst, xr, out, r, n_out, lane, rs, 0); break;
-            default: proj_4row_group<6, 640, false>(p, e0, e1, ent_dst, xr, out, r, n_out, lane, rs, 0); break;
-            }
-        } else {
-            const uint8_t* p = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + 2 * gu_bytes<K>();
-            proj_4row_group<K, 640, false>(p, e0, e1, ent_dst, xr, out, r, n_out, lane, rs, 0);
-        }
+        int k;
+        const uint8_t* p = proj_payload<K, H, FF>(grp_ptr[g], 2, k);
+        rows4_entries_k<K, FF, true>(k, p, r, lane, rs, e0, e1,
+            [&](int e) { return EntryI8{reinterpret_cast<const uint4*>(din.q + (size_t) e * FF), din.sc + e * NB,
+                                        din.sm + e * NB}; },
+            [&](int e) { return out + (size_t) ent_dst[e] * H + r; });
     }
 }
 
@@ -307,28 +346,40 @@ void check(const char* what) {
     }
 }
 
-template <int K>   // 0: a mixed layer
-void grouped_k(float limit, const unsigned long long* grp_ptr, const int32_t* grp_start,
-               const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, unsigned gy,
-               const void* x_q8_1, float* gate, float* up, float* h, float* xr, float* out, cudaStream_t s) {
-    constexpr int NE = 2560, NF = 640;
-    ms_rotate_in_kernel<K><<<dim3(5, gy, 2), 64, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
-                                                          static_cast<const mc::MsQ81*>(x_q8_1), xr, NF);
-    check("ms_expert_grouped/rotate");
-    ms_gu_kernel<K, K == 0><<<dim3(NF / (4 * kWarps), gy, 2), kThreads, 0, s>>>(
-        grp_ptr, grp_start, n_groups, xr, gate, up, NF);
+template <int K, int NE, int NF>   // K 0: a mixed layer
+void grouped_k(float limit, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+               const int32_t* ent_dst, const int32_t* ent_tok, unsigned gy, const void* x_q8_1, float* gate, float* up,
+               DownIn din, float* out, cudaStream_t s) {
+    ms_gu_kernel<K, NE, NF><<<dim3(NF / (4 * kWarps), gy, 2), kThreads, 0, s>>>(
+        grp_ptr, grp_start, n_groups, ent_tok, static_cast<const mc::MsQ81*>(x_q8_1), gate, up);
     check("ms_expert_grouped/gu");
-    ms_swiglu_rot_kernel<K><<<dim3(5, gy), 64, 0, s>>>(grp_ptr, grp_start, n_groups, gate, up, h, limit);
+    ms_swiglu_kernel<K, NE, NF><<<dim3(1, gy), kThreads, 0, s>>>(grp_ptr, grp_start, n_groups, gate, up, din, limit);
     check("ms_expert_grouped/swiglu");
-    ms_down_kernel<K, K == 0><<<dim3(NE / (4 * kWarps), gy, 1), kThreads, 0, s>>>(
-        grp_ptr, grp_start, n_groups, ent_dst, h, out, NE);
+    ms_down_kernel<K, NE, NF><<<dim3(NE / (4 * kWarps), gy, 1), kThreads, 0, s>>>(
+        grp_ptr, grp_start, n_groups, ent_dst, din, out);
     check("ms_expert_grouped/down");
+}
+
+template <int NE, int NF>
+void grouped_ks(int k, float limit, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, unsigned gy,
+                const void* x_q8_1, float* gate, float* up, DownIn din, float* out, cudaStream_t s) {
+    switch (k) {
+    case 0: grouped_k<0, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, din, out, s); break;
+    case 2: grouped_k<2, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, din, out, s); break;
+    case 3: grouped_k<3, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, din, out, s); break;
+    case 4: grouped_k<4, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, din, out, s); break;
+    case 5: grouped_k<5, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, din, out, s); break;
+    default: grouped_k<6, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, din, out, s); break;
+    }
 }
 
 }  // namespace
 
 bool ms_expert_supported(int type, int64_t n_embd, int64_t n_ff) noexcept {
-    return basalt::ms_expert_type((uint32_t) type) && n_embd == 2560 && n_ff == 640;   // grouped_k's geometry
+    // grouped_k's geometries: Flash-Next's and Qwen4-35B-A3B's
+    return basalt::ms_expert_type((uint32_t) type) &&
+           ((n_embd == 2560 && n_ff == 640) || (n_embd == 2048 && n_ff == 512));
 }
 
 void ms_expert_grouped(const NativeExpertLayout& L, float limit, const unsigned long long* grp_ptr,
@@ -341,22 +392,21 @@ void ms_expert_grouped(const NativeExpertLayout& L, float limit, const unsigned 
                            (long long) L.n_embd, (long long) L.n_ff);
         std::exit(1);
     }
-    // native_expert_scratch_bytes: gate, up, h (cap x n_ff floats each), then the rotated inputs (2 x n_embd an entry)
+    // native_expert_scratch_bytes: three regions of cap x n_ff words (gate, up, the down codes), then the down
+    // scales and sums, cap x NB words each
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
-    float* gate = (float*) scratch;
-    float* up = (float*) ((uint8_t*) scratch + fa);
-    float* h = (float*) ((uint8_t*) scratch + 2 * fa);
-    float* xr = (float*) ((uint8_t*) scratch + 3 * fa);
+    const size_t nb = (size_t) cap_entries * (size_t) (L.n_ff / had_block((int) L.n_ff));
+    uint8_t* sb = (uint8_t*) scratch;
+    float* gate = (float*) sb;
+    float* up = (float*) (sb + fa);
+    const DownIn din{(uint32_t*) (sb + 2 * fa), (float*) (sb + 3 * fa), (int*) (sb + 3 * fa) + nb};
     const unsigned gy = (unsigned) ((grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups);
     cudaStream_t s = (cudaStream_t) stream;
-    switch (basalt::ms_mix_type((uint32_t) L.gu_type) ? 0 : basalt::ms_bits((uint32_t) L.gu_type)) {
-    case 0: grouped_k<0>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, h, xr, out, s); break;
-    case 2: grouped_k<2>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, h, xr, out, s); break;
-    case 3: grouped_k<3>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, h, xr, out, s); break;
-    case 4: grouped_k<4>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, h, xr, out, s); break;
-    case 5: grouped_k<5>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, h, xr, out, s); break;
-    default: grouped_k<6>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, h, xr, out, s); break;
-    }
+    const int k = basalt::ms_mix_type((uint32_t) L.gu_type) ? 0 : basalt::ms_bits((uint32_t) L.gu_type);
+    if (L.n_embd == 2048)
+        grouped_ks<2048, 512>(k, limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, din, out, s);
+    else
+        grouped_ks<2560, 640>(k, limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, din, out, s);
 }
 
 }  // namespace basalt::kernels

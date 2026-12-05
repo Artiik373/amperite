@@ -38,3 +38,8 @@ about half of that gain.
 
 The CPU tier's fp32 activations and the prompt path's Q8_0 experts against the fp16 / fp16-GEMM build before them, paired on
 wikitext: dKLD +0.0006 [-0.0009, +0.0021].
+
+The GPU expert rows take their rotated inputs (x for gate and up, SwiGLU(gate, up) for down) as int8 per Hadamard block,
+scale amax / 127, the same class as the CPU tier's int8 per 128 columns; SwiGLU uses a fast divide. Against the fp32
+inputs before them: parity rel error up to 1e-3 on random weights; the model-level check is the
+[Qwen4-35B-A3B MS gate](qwen4-35b-a3b.md).

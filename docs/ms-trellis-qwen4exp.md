@@ -38,7 +38,8 @@ Hadamard of size `largest_pow2_divisor(n_in)`, at most 512. `n_in` must be a mul
   input, 1 to 8 columns in one kernel: each row is decoded once for all columns of a chunk, and a column's sum has one
   order whatever rides along (the verifier's requirement). The block stages its columns rotated in shared memory.
 - **Routed experts:** an expert blob is three MS payloads `[gate | up | down]`; `experts.layout` v8 with type 120 + K.
-  GPU: `native_expert_grouped` (`src/kernels/cuda/ms_experts.cu`), the input rotated once per entry. CPU tier:
+  GPU: `native_expert_grouped` (`src/kernels/cuda/ms_experts.cu`, 2560 x 640 and 2048 x 512), inputs rotated and rounded
+  to int8 per Hadamard block, `dp4a` on the code bytes. CPU tier:
   `src/kernels/cpu/ms_expert.cpp`, fp32 activations rotated and quantized to int8 per 128 columns, AVX-VNNI byte dots.
   With an MS head the drafter ranks its token subset on a Q8_0 copy of the dequantized head rows.
 - **Prompt:** dense MS rows are dequantized to fp16 with the rotation undone, then an fp16 GEMM. Routed experts are

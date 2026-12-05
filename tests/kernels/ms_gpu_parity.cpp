@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -56,19 +57,28 @@ void ref_gemv(const std::vector<uint8_t>& p, const float* x, float* y, int n_in,
     ms::ms_1mad_gemv<K>(p.data(), xr.data(), y, n_out, n_in);
 }
 
-void ref_gemv_k(int k, const std::vector<uint8_t>& p, const float* x, float* y, int n_in, int n_out) {
+// The GPU expert rows' arithmetic: the rotated input rounded to int8 per Hadamard block (amax / 127), then the rows.
+void ref_rows_i8(int k, const std::vector<uint8_t>& p, const float* x, float* y, int n_in, int n_out) {
+    std::vector<float> xr(n_in);
+    const int8_t* signs = (const int8_t*) p.data() + (size_t) n_out * ms::ms_row_bytes(n_in, k);
+    const int hb = basalt::ms_hadamard_block((uint64_t) n_in);
+    ms::fwht_rotate_input(x, signs, xr.data(), n_in, hb);
+    for (int b = 0; b < n_in; b += hb) {
+        float am = 0.f;
+        for (int i = b; i < b + hb; ++i) am = std::max(am, std::fabs(xr[i]));
+        for (int i = b; i < b + hb; ++i) xr[i] = am > 0.f ? std::nearbyint(xr[i] * (127.f / am)) * (am / 127.f) : 0.f;
+    }
     switch (k) {
-    case 2: ref_gemv<2>(p, x, y, n_in, n_out); break;
-    case 3: ref_gemv<3>(p, x, y, n_in, n_out); break;
-    case 4: ref_gemv<4>(p, x, y, n_in, n_out); break;
-    case 5: ref_gemv<5>(p, x, y, n_in, n_out); break;
-    default: ref_gemv<6>(p, x, y, n_in, n_out); break;
+    case 2: ms::ms_1mad_gemv<2>(p.data(), xr.data(), y, n_out, n_in); break;
+    case 3: ms::ms_1mad_gemv<3>(p.data(), xr.data(), y, n_out, n_in); break;
+    case 4: ms::ms_1mad_gemv<4>(p.data(), xr.data(), y, n_out, n_in); break;
+    case 5: ms::ms_1mad_gemv<5>(p.data(), xr.data(), y, n_out, n_in); break;
+    default: ms::ms_1mad_gemv<6>(p.data(), xr.data(), y, n_out, n_in); break;
     }
 }
 
 // One expert's blob [gate | up | down] at (kg, ku, kd); a mixed layer's blob starts with its head (bytes 0..2 = kg, ku, kd).
-std::vector<uint8_t> random_blob3(int kg, int ku, int kd, bool mix, std::mt19937& rng) {
-    const int H = 2560, FF = 640;
+std::vector<uint8_t> random_blob3(int kg, int ku, int kd, bool mix, std::mt19937& rng, int H = 2560, int FF = 640) {
     std::vector<uint8_t> b(mix ? basalt::kernels::cpu::kMsMixHead : 0, 0);
     if (mix) {
         b[0] = (uint8_t) kg;
@@ -81,8 +91,8 @@ std::vector<uint8_t> random_blob3(int kg, int ku, int kd, bool mix, std::mt19937
     return b;
 }
 
-std::vector<uint8_t> random_blob(int k, bool mix, std::mt19937& rng) {
-    return random_blob3(k, k, k, mix, rng);
+std::vector<uint8_t> random_blob(int k, bool mix, std::mt19937& rng, int H = 2560, int FF = 640) {
+    return random_blob3(k, k, k, mix, rng, H, FF);
 }
 
 template <int K>
@@ -353,13 +363,14 @@ void bench_dequant_expert() {
     CK(cudaStreamDestroy(s));
 }
 
-// native_expert_grouped on MS experts (2560 x 640): groups of 1, 3, 6 (two passes of the block's 4) and 2 entries on
-// random tokens and output rows, against gate/up -> SwiGLU -> down on the CPU from the same dequantized q8_1 inputs.
-// ks: each group's K; more than one K makes a mixed layer (type 130 + the widest K, blobs with their head).
-void run_grouped(const std::vector<int>& ks, float limit, uint32_t seed) {
+// native_expert_grouped on MS experts (H x FF: 2560 x 640 or 2048 x 512): groups of 1, 3, 6 (two passes of the block's
+// 4) and 2 entries on random tokens and output rows, against gate/up -> SwiGLU -> down on the CPU from the same
+// dequantized q8_1 inputs.  ks: each group's K; more than one K makes a mixed layer (type 130 + the widest K, blobs
+// with their head).
+void run_grouped(const std::vector<int>& ks, float limit, uint32_t seed, int H = 2560, int FF = 640) {
     const int kmax = *std::max_element(ks.begin(), ks.end());
     const bool mix = *std::min_element(ks.begin(), ks.end()) != kmax;
-    const int type = (mix ? 130 : 120) + kmax, H = 2560, FF = 640, NT = 5;
+    const int type = (mix ? 130 : 120) + kmax, NT = 5;
     const gpu::NativeExpertLayout L = gpu::native_expert_layout(type, type, H, FF, limit);
     if (!gpu::native_expert_supported(type, type, H, FF) ||
         L.bytes != 2 * (FF * ms::ms_row_bytes(H, kmax) + H) + H * ms::ms_row_bytes(FF, kmax) + FF +
@@ -372,7 +383,7 @@ void run_grouped(const std::vector<int>& ks, float limit, uint32_t seed) {
     const std::vector<int> sizes = {1, 3, 6, 2};
     const int G = (int) sizes.size();
     std::vector<std::vector<uint8_t>> blobs;
-    for (int g = 0; g < G; ++g) blobs.push_back(random_blob(ks[g], mix, rng));
+    for (int g = 0; g < G; ++g) blobs.push_back(random_blob(ks[g], mix, rng, H, FF));
     std::vector<int32_t> start(G + 1, 0), tok, dst;
     for (int g = 0; g < G; ++g) start[g + 1] = start[g] + sizes[g];
     const int E = start[G];
@@ -444,8 +455,8 @@ void run_grouped(const std::vector<int>& ks, float limit, uint32_t seed) {
                 std::memcpy(&d16, qb8, 2);
                 xd[i] = ms::fp16_to_fp32(d16) * (float) (int8_t) qb8[4 + i % 32];
             }
-            ref_gemv_k(K, pg, xd.data(), gg.data(), H, FF);
-            ref_gemv_k(K, pu, xd.data(), uu.data(), H, FF);
+            ref_rows_i8(K, pg, xd.data(), gg.data(), H, FF);
+            ref_rows_i8(K, pu, xd.data(), uu.data(), H, FF);
             for (int i = 0; i < FF; ++i) {
                 float a = gg[i], c = uu[i];
                 if (limit > 0.f) {
@@ -454,28 +465,31 @@ void run_grouped(const std::vector<int>& ks, float limit, uint32_t seed) {
                 }
                 hh[i] = a / (1.f + std::exp(-a)) * c;
             }
-            ref_gemv_k(K, pd, hh.data(), y.data(), FF, H);
+            ref_rows_i8(K, pd, hh.data(), y.data(), FF, H);
             for (int r = 0; r < H; ++r) {
                 err = std::max(err, (double) std::fabs(got[(size_t) dst[e] * H + r] - y[r]));
                 mag = std::max(mag, (double) std::fabs(y[r]));
             }
         }
     }
-    const double rel = err / (mag + 1e-30), tol = 1e-4;
+    // tol: an int8 code that rounds the other way where the CPU and GPU rotations differ in the last bit
+    const double rel = err / (mag + 1e-30), tol = 1e-2;
     const bool ok = rel <= tol;
-    std::printf("  %s grouped experts limit %g, %d groups, %d entries  max err %.2e of max |y| %.2e  (rel %.1e, tol %.0e) %s\n",
-                mix ? "MS mixed" : basalt::ggml_type_name(type), limit, G, E, err, mag, rel, tol, ok ? "ok" : "FAIL");
+    std::printf("  %s grouped experts %dx%d limit %g, %d groups, %d entries  max err %.2e of max |y| %.2e  (rel %.1e, tol %.0e) %s\n",
+                mix ? "MS mixed" : basalt::ggml_type_name(type), H, FF, limit, G, E, err, mag, rel, tol, ok ? "ok" : "FAIL");
     if (!ok) ++g_fail;
 }
 
 // One layer's experts as decode runs them: `groups` experts of `per` entries each, blobs rotating through more memory
-// than the L2 holds, replayed in a CUDA graph (the engine's launch form).  mix: the same K as a mixed layer's blobs.
-template <int K>
-void bench_grouped(int groups, int per, bool mix = false) {
-    const int type = (mix ? 130 : 120) + K, H = 2560, FF = 640, SETS = 8;
+// than the L2 holds, replayed in a CUDA graph (the engine's launch form).  b: one expert's blob of `type`.
+void bench_grouped_blob(const char* name, int type, int H, int FF, const std::vector<uint8_t>& b, int groups, int per) {
+    const int SETS = 8;
     const gpu::NativeExpertLayout L = gpu::native_expert_layout(type, type, H, FF, 0.f);
-    std::mt19937 rng(9);
-    const std::vector<uint8_t> b = random_blob(K, mix, rng);
+    if (!gpu::native_expert_supported(type, type, H, FF) || L.bytes != b.size()) {
+        std::printf("  bench %s %dx%d grouped: unsupported or blob %zu vs %zu FAIL\n", name, H, FF, b.size(), L.bytes);
+        ++g_fail;
+        return;
+    }
     std::vector<unsigned long long> hp((size_t) groups * SETS);
     std::vector<void*> dbl(hp.size());
     for (size_t i = 0; i < hp.size(); ++i) {
@@ -534,9 +548,8 @@ void bench_grouped(int groups, int per, bool mix = false) {
     float ms_ = 0;
     CK(cudaEventElapsedTime(&ms_, e0, e1));
     const double us = ms_ * 1e3 / (IT / PER * PER);
-    std::printf("  bench %s%s grouped: %.1f us per layer (%d experts x %d entries, %.1f MB) = %.0f GB/s\n",
-                basalt::ggml_type_name(120 + K), mix ? " mixed" : "", us, groups, per, (double) L.bytes * groups / 1e6,
-                (double) L.bytes * groups / (us * 1e-6) / 1e9);
+    std::printf("  bench %s %dx%d grouped: %.1f us per layer (%d experts x %d entries, %.1f MB) = %.0f GB/s\n", name, H,
+                FF, us, groups, per, (double) L.bytes * groups / 1e6, (double) L.bytes * groups / (us * 1e-6) / 1e9);
     CK(cudaGraphExecDestroy(exec));
     CK(cudaGraphDestroy(graph));
     CK(cudaStreamDestroy(st));
@@ -544,6 +557,26 @@ void bench_grouped(int groups, int per, bool mix = false) {
     for (void* pp : {(void*) d_ptr, (void*) d_start, (void*) d_ng, (void*) d_dst, (void*) d_tok, (void*) d_x, d_q,
                      (void*) d_out, d_scr})
         cudaFree(pp);
+}
+
+// mix: the same K as a mixed layer's blobs.
+template <int K>
+void bench_grouped(int groups, int per, bool mix = false, int H = 2560, int FF = 640) {
+    std::mt19937 rng(9);
+    const std::string name = std::string(basalt::ggml_type_name(120 + K)) + (mix ? " mixed" : "");
+    bench_grouped_blob(name.c_str(), (mix ? 130 : 120) + K, H, FF, random_blob(K, mix, rng, H, FF), groups, per);
+}
+
+// NVFP4 (type 40) experts at the same geometry: the format an MS pack replaces.  Random codes and sub-block scales,
+// the FP32 tail {s_gate, s_up, s_down, 0} set to 1.
+void bench_grouped_nvfp4(int groups, int per, int H, int FF) {
+    const gpu::NativeExpertLayout L = gpu::native_expert_layout(40, 40, H, FF, 0.f);
+    std::mt19937 rng(9);
+    std::vector<uint8_t> b(L.bytes);
+    for (uint8_t& v : b) v = (uint8_t) (rng() & 0x77);   // sub-block scale bytes stay finite
+    const float tail[4] = {1.f, 1.f, 1.f, 0.f};
+    std::memcpy(b.data() + b.size() - 16, tail, 16);
+    bench_grouped_blob("NVFP4", 40, H, FF, b, groups, per);
 }
 
 // ms_dequant_dense_f16 rows [row0, row0 + rows) times a float x, against the CPU rotation + GEMV on the same x.
@@ -585,13 +618,30 @@ void run_dequant(int n_in, int n_out, int row0, int rows, uint32_t seed) {
                 basalt::ggml_type_name(type), n_out, n_in, row0, rows, err, mag, rel, tol, ok ? "ok" : "FAIL");
     if (!ok) ++g_fail;
 }
+// Qwen4-35B-A3B's experts (2048 x 512), and NVFP4 at the same geometry.
+void a3b_experts() {
+    run_grouped({4, 4, 4, 4}, 0.f, 51, 2048, 512);
+    run_grouped({3, 3, 3, 3}, 7.f, 52, 2048, 512);
+    run_grouped({2, 2, 2, 2}, 0.f, 53, 2048, 512);
+    run_grouped({5, 5, 5, 5}, 0.f, 54, 2048, 512);
+    run_grouped({3, 2, 4, 3}, 0.f, 55, 2048, 512);
+    for (const auto& [g, p] : {std::pair{8, 1}, std::pair{24, 1}, std::pair{40, 1}, std::pair{20, 2}}) {
+        bench_grouped_nvfp4(g, p, 2048, 512);
+        bench_grouped<4>(g, p, false, 2048, 512);
+        bench_grouped<3>(g, p, false, 2048, 512);
+    }
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::printf("no CUDA device: skipped\n");
         return 77;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "a3b") == 0) {   // the 2048 x 512 expert checks and benches alone
+        a3b_experts();
+        return g_fail ? 1 : 0;
     }
     run<6>(2560, 2560, 1, 1);    // a GDN / attention input projection
     run<6>(2560, 4096, 8, 2);    // a verify window's columns
@@ -695,10 +745,10 @@ int main() {
                     uint16_t d16; std::memcpy(&d16, qb8, 2);
                     xd[i] = ms::fp16_to_fp32(d16) * (float) (int8_t) qb8[4 + i % 32];
                 }
-                ref_gemv_k(ks3[g][0], pg, xd.data(), gg.data(), H, FF);
-                ref_gemv_k(ks3[g][1], pu, xd.data(), uu.data(), H, FF);
+                ref_rows_i8(ks3[g][0], pg, xd.data(), gg.data(), H, FF);
+                ref_rows_i8(ks3[g][1], pu, xd.data(), uu.data(), H, FF);
                 for (int i = 0; i < FF; ++i) hh[i] = (gg[i] / (1.f + std::exp(-gg[i]))) * uu[i];
-                ref_gemv_k(ks3[g][2], pd, hh.data(), y.data(), FF, H);
+                ref_rows_i8(ks3[g][2], pd, hh.data(), y.data(), FF, H);
                 for (int i = 0; i < H; ++i) {
                     err = std::max(err, (double) std::abs(got[(size_t) dst[e] * H + i] - y[i]));
                     mag = std::max(mag, (double) std::abs(y[i]));
@@ -706,9 +756,9 @@ int main() {
             }
         }
         const double rel = err / std::max(mag, 1e-12);
-        std::printf("  MS per-proj grouped (4/2/5, 3/5/2)  max err %.2e of max |y| %.2e  (rel %.1e, tol 1e-04) %s\n",
-                    err, mag, rel, rel <= 1e-4 ? "ok" : "FAIL");
-        if (rel > 1e-4) ++g_fail;
+        std::printf("  MS per-proj grouped (4/2/5, 3/5/2)  max err %.2e of max |y| %.2e  (rel %.1e, tol 1e-02) %s\n",
+                    err, mag, rel, rel <= 1e-2 ? "ok" : "FAIL");
+        if (rel > 1e-2) ++g_fail;
     }
     run_grouped({4, 4, 4, 4}, 7.f, 15);
     run_grouped({3, 2, 4, 3}, 0.f, 49);
@@ -719,6 +769,7 @@ int main() {
     bench_grouped<2>(10, 1);
     bench_grouped<5>(10, 1);
     bench_grouped<4>(20, 2);
+    a3b_experts();
     std::printf(g_fail ? "ms_gpu_parity: %d FAILED\n" : "ms_gpu_parity: all ok\n", g_fail);
     return g_fail ? 1 : 0;
 }

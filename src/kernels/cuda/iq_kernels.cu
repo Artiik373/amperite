@@ -3789,8 +3789,8 @@ uint64_t native_expert_stride(int type, uint64_t blob) {
 size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
     const size_t f = (size_t) cap * (size_t) n_ff * sizeof(float);
     const size_t hq = (size_t) cap * (size_t) (down_k(46, n_ff) / 32) * sizeof(block_q8_1);   // an MXFP8 down's padded entries
-    // MS keeps the rotated gate and up inputs, 2 x n_embd floats an entry, n_embd = 4 n_ff (ms_expert_supported)
-    const size_t ms_in = (size_t) cap * (size_t) n_ff * 32;
+    // MS keeps a scale and a code sum per Hadamard block of the down input (ms_experts.cu), at most n_ff / 32 blocks
+    const size_t ms_in = (size_t) cap * (size_t) (n_ff / 32) * 8;
     return 3 * ((f + 255) & ~(size_t) 255) + std::max((hq + 255) & ~(size_t) 255, ms_in);
 }
 
