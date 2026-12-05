@@ -494,9 +494,10 @@ def two_stream_layer(layer, l, nl, h, hq, kws, bs, x, code_spine, code_moe, load
     sh = layer.mlp.shared_expert
     n, hid = x.shape
     spine_on = code_spine is not None
-    need_ffn_ref = spine_on or align_router is not None
+    need_ffn_ref = spine_on
     att_ref = torch.empty(n, hid, dtype=torch.bfloat16, device=dev) if spine_on else None
     ffn_ref = torch.empty(n, hid, dtype=torch.bfloat16, device=x.device, pin_memory=(x.device.type == "cpu")) if need_ffn_ref else None
+    ref_logits = torch.empty(n, layer.mlp.gate.weight.shape[0], dtype=torch.float16, device="cpu") if (align_router is not None and not spine_on) else None
     mid_ref = torch.empty(n, h.shape[-1], dtype=torch.bfloat16, device=dev) if spine_on else None
     sl = lambda b: slice(b * bs, (b + 1) * bs)
     rows = lambda b: slice(b * bs * h.shape[1], (b + 1) * bs * h.shape[1])
@@ -513,8 +514,9 @@ def two_stream_layer(layer, l, nl, h, hq, kws, bs, x, code_spine, code_moe, load
         if spine_on:
             att_ref[rows(b)] = xa.reshape(-1, xa.shape[-1])
             mid_ref[rows(b)] = mid.reshape(-1, mid.shape[-1])
-        if need_ffn_ref:
             ffn_ref[rows(b)].copy_(xf.reshape(-1, xf.shape[-1]), non_blocking=(ffn_ref.device.type == "cpu"))
+        elif ref_logits is not None:
+            ref_logits[rows(b)] = torch.nn.functional.linear(xf.reshape(-1, hid), layer.mlp.gate.weight).half().cpu()
         h[sl(b)] = o.to(h.device)
     if ffn_ref is not None and ffn_ref.device.type == "cpu":
         torch.cuda.synchronize()
@@ -567,10 +569,11 @@ def two_stream_layer(layer, l, nl, h, hq, kws, bs, x, code_spine, code_moe, load
             tgt[rows(b)], tw[rows(b)] = stream_target(d.reshape(-1, d.shape[-1]), wi2.reshape(-1, wi2.shape[-1]))
     if x.device.type == "cpu":
         torch.cuda.synchronize()
+    mark("hq-fwd")
     if align_router is not None:
-        align_router(layer.mlp, ffn_ref, x)
+        align_router(layer.mlp, ffn_ref if spine_on else ref_logits, x, precomputed=(not spine_on))
         mark("router")
-    del ffn_ref
+    del ffn_ref, ref_logits
     if spine_on:
         torch.backends.cuda.matmul.allow_tf32 = tf32
         for name in ("mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"):
@@ -820,7 +823,17 @@ def main() -> None:
     # a large calibration set's stream (tokens x hyper-connection streams x hidden, bf16) stays in host RAM
     host_h = cal_ids.numel() * cfg.hc_count * cfg.hidden_size * 2 > (4 << 30)
     h, kws = prelude(cfg, args.hf_dir, wmap, cal_ids, dev, bs, host=host_h)
-    hq = h.clone() if args.two_stream else None   # the converted model's stream
+    hq = None
+    if args.two_stream:
+        if host_h:
+            # Back h with a file-mapped tensor on disk so h + hq (43 GB) does not thrash 64 GB RAM
+            h_mmap_path = out / "h_stream.bin"
+            h_mmap = torch.from_file(str(h_mmap_path), shared=True, size=h.numel(), dtype=torch.bfloat16).reshape_as(h)
+            h_mmap.copy_(h)
+            hq = h
+            h = h_mmap
+        else:
+            hq = h.clone()
     state = out / "state.pt"
     start = 0
     if args.mtp_only:
@@ -836,8 +849,13 @@ def main() -> None:
         return
     if state.exists():
         st = torch.load(state, map_location="cpu" if host_h else dev, weights_only=True)
-        start, h, hq = st["next_layer"], st["h"], st.get("hq")
-        assert (hq is not None) == args.two_stream, "the state was written with another --two-stream setting"
+        start, h_st, hq_st = st["next_layer"], st["h"], st.get("hq")
+        assert (hq_st is not None) == args.two_stream, "the state was written with another --two-stream setting"
+        if h.data_ptr() != h_st.data_ptr():
+            h.copy_(h_st)
+        if hq is not None and hq_st is not None:
+            hq.copy_(hq_st)
+        del st, h_st, hq_st
         print(f"resuming at layer {start}", flush=True)
     lut = ms.build_1mad_lut(dev)
     last = nl - 1 if args.stop_after is None else args.stop_after
@@ -875,25 +893,37 @@ def main() -> None:
                 rows, signs, _ = code(w.unsqueeze(0), hh.unsqueeze(0), args.spine_k, lut, [l * 4096 + 3000 + len(gguf)])[0]
                 write_record(out, gguf, args.spine_k, w.shape[1], w.shape[0], rows, signs)
 
-            def align_router_fn(moe, x_ref, x_q):
-                with torch.no_grad():
-                    ref_logits = torch.cat([torch.nn.functional.linear(c.to(dev), moe.gate.weight).float().cpu()
-                                            for c in x_ref.split(65536)])
+            def align_router_fn(moe, x_ref_or_logits, x_q, precomputed=False):
+                if precomputed:
+                    ref_logits = x_ref_or_logits
+                else:
+                    with torch.no_grad():
+                        ref_logits = torch.cat([torch.nn.functional.linear(c.to(dev), moe.gate.weight).half().cpu()
+                                                for c in x_ref_or_logits.split(65536)])
+                xq_dev = x_q
+                if xq_dev.device != dev:
+                    free_b, _ = torch.cuda.mem_get_info(dev)
+                    if cap_bytes is not None:
+                        free_b = min(free_b, cap_bytes - torch.cuda.memory_allocated(dev))
+                    if free_b > xq_dev.numel() * xq_dev.element_size() + (5 << 30):
+                        xq_dev = xq_dev.to(dev)
+                ref_dev = ref_logits.to(dev) if xq_dev.device == dev else ref_logits
                 with torch.enable_grad():
                     w_r = torch.nn.Parameter(moe.gate.weight.detach().float().clone())
                     opt = torch.optim.AdamW([w_r], lr=args.router_lr, weight_decay=0.0)
-                    n_tok = x_q.shape[0]
+                    n_tok = xq_dev.shape[0]
                     bs_r = min(65536, n_tok)
                     for step in range(args.router_steps):
                         i0 = (step * bs_r) % n_tok
                         i1 = min(i0 + bs_r, n_tok)
-                        xq_b = x_q[i0:i1].to(dev).float()
-                        lp_ref = torch.log_softmax(ref_logits[i0:i1].to(dev), dim=-1)
+                        xq_b = xq_dev[i0:i1].float()
+                        lp_ref = torch.log_softmax(ref_dev[i0:i1].to(dev).float(), dim=-1)
                         lp_q = torch.log_softmax(torch.nn.functional.linear(xq_b, w_r), dim=-1)
                         loss = torch.nn.functional.kl_div(lp_q, lp_ref, log_target=True, reduction="batchmean")
                         opt.zero_grad(set_to_none=True)
                         loss.backward()
                         opt.step()
+                del xq_dev, ref_dev
                 with torch.no_grad():
                     moe.gate.weight.copy_(w_r.to(moe.gate.weight.dtype))
                 rdir = out / "routers"
