@@ -37,6 +37,9 @@ PRE = "model.language_model."
 NGRAM = "ple.ple_embedding.ngram_embedding."
 
 
+_MEMMAP_POOL = ThreadPoolExecutor(32)
+
+
 class MemmapEmbedding(torch.nn.Module):
     """Row lookup into the n-gram table shards on disk (BF16, equal rows per shard)."""
 
@@ -56,8 +59,7 @@ class MemmapEmbedding(torch.nn.Module):
             out[m] = self.shards[s][row[m]]
 
         # parallel page faults keep the disk queue full on a cold cache
-        with ThreadPoolExecutor(32) as pool:
-            list(pool.map(fetch, np.unique(shard)))
+        list(_MEMMAP_POOL.map(fetch, np.unique(shard)))
         return torch.from_numpy(out).view(torch.bfloat16).reshape(*ids.shape, -1)
 
 

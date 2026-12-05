@@ -296,7 +296,7 @@ def code_experts(moe, x, idx, k, lut, l, out_dir: Path, wts=None, tau: float = 0
         if EXPERT_BATCH:
             return EXPERT_BATCH
         return min(32, max(1, 8 * 32 // vit_w) * min(4, 1 << max(0, kk - 2)))
-    chunk_exp = min(n_exp, 32)
+    chunk_exp = min(n_exp, 64)
     zero = 0
     try:
         for e0 in range(0, n_exp, chunk_exp):
