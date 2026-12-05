@@ -615,8 +615,8 @@ void ms_experts_to_q8_0_slots(int ggml_type, const uint8_t* const* blobs, const 
     if (up_type < 0) up_type = ggml_type;
     if (d_type < 0) d_type = ggml_type;
     if (!basalt::ms_tensor_type((uint32_t) ggml_type) || !basalt::ms_tensor_type((uint32_t) up_type) ||
-        !basalt::ms_tensor_type((uint32_t) d_type) || n_embd != 2560 || n_ff != 640 || n < 1 || n > kMsGroupMax ||
-        blobs == nullptr || gu_dst == nullptr || d_dst == nullptr)
+        !basalt::ms_tensor_type((uint32_t) d_type) || !ms_expert_supported(ggml_type, n_embd, n_ff) || n < 1 ||
+        n > kMsGroupMax || blobs == nullptr || gu_dst == nullptr || d_dst == nullptr)
         throw std::invalid_argument("ms_experts_to_q8_0: unsupported type, shape, count or pointer");
     MsBlobs g{};
     for (int i = 0; i < n; ++i) {
@@ -641,26 +641,31 @@ void ms_experts_to_q8_0_slots(int ggml_type, const uint8_t* const* blobs, const 
         default: fn(std::integral_constant<int, 6>{}); break;
         }
     };
-    if (ggml_type == up_type) {
-        with_k(ggml_type, [&](auto kc) {
+    auto run = [&](auto hc, auto fc) {
+        constexpr int H = decltype(hc)::value, FF = decltype(fc)::value;
+        if (ggml_type == up_type) {
+            with_k(ggml_type, [&](auto kc) {
+                constexpr int K = decltype(kc)::value;
+                ms_q80_rows_kernel<K, H, FF, 2><<<grid(n * 2 * FF), kWarps * 32, 0, s>>>(g, n, 0, up_off, gu, gu_stride);
+            });
+        } else {
+            uint8_t* up_dst = gu + (size_t) n_ff * (n_embd / 32) * sizeof(adamant::kernels::ms_cuda::MsQ80);
+            with_k(ggml_type, [&](auto kc) {
+                constexpr int K = decltype(kc)::value;
+                ms_q80_rows_kernel<K, H, FF, 1><<<grid(n * FF), kWarps * 32, 0, s>>>(g, n, 0, 0, gu, gu_stride);
+            });
+            with_k(up_type, [&](auto kc) {
+                constexpr int K = decltype(kc)::value;
+                ms_q80_rows_kernel<K, H, FF, 1><<<grid(n * FF), kWarps * 32, 0, s>>>(g, n, up_off, up_off, up_dst, gu_stride);
+            });
+        }
+        with_k(d_type, [&](auto kc) {
             constexpr int K = decltype(kc)::value;
-            ms_q80_rows_kernel<K, 2560, 640, 2><<<grid(n * 1280), kWarps * 32, 0, s>>>(g, n, 0, up_off, gu, gu_stride);
+            ms_q80_rows_kernel<K, FF, H, 1><<<grid(n * H), kWarps * 32, 0, s>>>(g, n, down_off, down_off, d, d_stride);
         });
-    } else {
-        uint8_t* up_dst = gu + (size_t) n_ff * (n_embd / 32) * sizeof(adamant::kernels::ms_cuda::MsQ80);
-        with_k(ggml_type, [&](auto kc) {
-            constexpr int K = decltype(kc)::value;
-            ms_q80_rows_kernel<K, 2560, 640, 1><<<grid(n * 640), kWarps * 32, 0, s>>>(g, n, 0, 0, gu, gu_stride);
-        });
-        with_k(up_type, [&](auto kc) {
-            constexpr int K = decltype(kc)::value;
-            ms_q80_rows_kernel<K, 2560, 640, 1><<<grid(n * 640), kWarps * 32, 0, s>>>(g, n, up_off, up_off, up_dst, gu_stride);
-        });
-    }
-    with_k(d_type, [&](auto kc) {
-        constexpr int K = decltype(kc)::value;
-        ms_q80_rows_kernel<K, 640, 2560, 1><<<grid(n * 2560), kWarps * 32, 0, s>>>(g, n, down_off, down_off, d, d_stride);
-    });
+    };
+    if (n_embd == 2048) run(std::integral_constant<int, 2048>{}, std::integral_constant<int, 512>{});
+    else run(std::integral_constant<int, 2560>{}, std::integral_constant<int, 640>{});
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) throw std::runtime_error(std::string("ms_experts_to_q8_0: ") + cudaGetErrorString(err));
 }

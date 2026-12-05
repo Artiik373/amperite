@@ -223,8 +223,8 @@ void run_cols(int n_in, int n_out, uint32_t seed) {
 
 // The prompt path's dequantizer of one expert blob (2560 x 640): microseconds an expert, fp16 bytes written a second.
 template <int K>
-void bench_dequant_expert() {
-    const int type = 120 + K, H = 2560, FF = 640;
+void bench_dequant_expert(int H = 2560, int FF = 640) {
+    const int type = 120 + K;
     const gpu::NativeExpertLayout L = gpu::native_expert_layout(type, type, H, FF, 0.f);
     std::mt19937 rng(31);
     std::vector<uint8_t> b = random_payload(K, H, FF, rng), u = random_payload(K, H, FF, rng),
@@ -625,6 +625,8 @@ void a3b_experts() {
     run_grouped({2, 2, 2, 2}, 0.f, 53, 2048, 512);
     run_grouped({5, 5, 5, 5}, 0.f, 54, 2048, 512);
     run_grouped({3, 2, 4, 3}, 0.f, 55, 2048, 512);
+    bench_dequant_expert<4>(2048, 512);
+    bench_dequant_expert<3>(2048, 512);
     for (const auto& [g, p] : {std::pair{8, 1}, std::pair{24, 1}, std::pair{40, 1}, std::pair{20, 2}}) {
         bench_grouped_nvfp4(g, p, 2048, 512);
         bench_grouped<4>(g, p, false, 2048, 512);
