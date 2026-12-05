@@ -430,7 +430,7 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     n_vocab_ = n_vocab;
     bool ok = true;
     const int B = c_.block;
-    if (head->type() == kGgmlQ8_0 && kernels::q80_screen_supported((int) n_embd_)) {   // screened through a 2-bit copy
+    if (!head->planes() && head->type() == kGgmlQ8_0 && kernels::q80_screen_supported((int) n_embd_)) {   // screened through a 2-bit copy
         screen_ = dev(kernels::q80_screen_bytes((int) n_embd_, n_vocab), ok);
         screen_scr_ = dev(kernels::q80_screen_topk_scratch_bytes(n_vocab, B), ok);
         if (!ok) { err = "dflash2: out of device memory for the head's 2-bit copy"; return false; }
