@@ -188,15 +188,17 @@ __device__ __forceinline__ void rows4_i8(const uint8_t* __restrict__ p, int r, i
     }
 }
 
-// Entries [eb, e1), two at a time: entry(e) is entry e's int8 input, out_row(e) its output at row r.
-template <int K, int N_IN, bool GL, typename Entry, typename OutRow>
+// Entries [eb, e1), two at a time when MAY_PAIR is true: entry(e) is entry e's int8 input, out_row(e) its output at row r.
+template <int K, int N_IN, bool GL, bool MAY_PAIR, typename Entry, typename OutRow>
 __device__ __forceinline__ void rows4_entries(const uint8_t* p, int r, int lane, float rs, int eb, int e1, Entry entry,
                                               OutRow out_row) {
     int e = eb;
-    for (; e + 1 < e1; e += 2) {
-        const EntryI8 en[2] = {entry(e), entry(e + 1)};
-        float* const o[2] = {out_row(e), out_row(e + 1)};
-        rows4_i8<K, N_IN, 2, GL>(p, r, lane, rs, en, o);
+    if constexpr (MAY_PAIR) {
+        for (; e + 1 < e1; e += 2) {
+            const EntryI8 en[2] = {entry(e), entry(e + 1)};
+            float* const o[2] = {out_row(e), out_row(e + 1)};
+            rows4_i8<K, N_IN, 2, GL>(p, r, lane, rs, en, o);
+        }
     }
     if (e < e1) {
         const EntryI8 en[1] = {entry(e)};
@@ -206,33 +208,34 @@ __device__ __forceinline__ void rows4_entries(const uint8_t* p, int r, int lane,
 }
 
 // K 0: a mixed layer's group, k read from its head.
-template <int K, int N_IN, bool GL, typename Entry, typename OutRow>
+template <int K, int N_IN, bool GL, bool MAY_PAIR, typename Entry, typename OutRow>
 __device__ __forceinline__ void rows4_entries_k(int k, const uint8_t* p, int r, int lane, float rs, int eb, int e1,
                                                 Entry entry, OutRow out_row) {
     if constexpr (K > 0) {
-        rows4_entries<K, N_IN, GL>(p, r, lane, rs, eb, e1, entry, out_row);
+        rows4_entries<K, N_IN, GL, MAY_PAIR>(p, r, lane, rs, eb, e1, entry, out_row);
     } else {
         switch (k) {
-        case 2: rows4_entries<2, N_IN, GL>(p, r, lane, rs, eb, e1, entry, out_row); break;
-        case 3: rows4_entries<3, N_IN, GL>(p, r, lane, rs, eb, e1, entry, out_row); break;
-        case 4: rows4_entries<4, N_IN, GL>(p, r, lane, rs, eb, e1, entry, out_row); break;
-        case 5: rows4_entries<5, N_IN, GL>(p, r, lane, rs, eb, e1, entry, out_row); break;
-        default: rows4_entries<6, N_IN, GL>(p, r, lane, rs, eb, e1, entry, out_row); break;
+        case 2: rows4_entries<2, N_IN, GL, MAY_PAIR>(p, r, lane, rs, eb, e1, entry, out_row); break;
+        case 3: rows4_entries<3, N_IN, GL, MAY_PAIR>(p, r, lane, rs, eb, e1, entry, out_row); break;
+        case 4: rows4_entries<4, N_IN, GL, MAY_PAIR>(p, r, lane, rs, eb, e1, entry, out_row); break;
+        case 5: rows4_entries<5, N_IN, GL, MAY_PAIR>(p, r, lane, rs, eb, e1, entry, out_row); break;
+        default: rows4_entries<6, N_IN, GL, MAY_PAIR>(p, r, lane, rs, eb, e1, entry, out_row); break;
         }
     }
 }
 
 // Gate (blockIdx.z 0) and up (1) rows of each group's entries into gate/up[e][row], 8 warps of 4 rows a block.  The
 // block rotates its chunk's inputs, H(signs * x), into shared int8 first.
-template <int K, int H, int FF>
+template <int K, int H, int FF, bool MAY_PAIR>
 __global__ void __launch_bounds__(kThreads, 3) ms_gu_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok, const mc::MsQ81* __restrict__ x,
     float* __restrict__ gate, float* __restrict__ up) {
     constexpr int HB = had_block(H), NB = H / HB;
-    __shared__ uint4 s_q4[kEc * H / 4];
-    __shared__ float s_sc[kEc * NB];
-    __shared__ int s_sm[kEc * NB];
+    constexpr int EC = MAY_PAIR ? kEc : 1;
+    __shared__ uint4 s_q4[EC * H / 4];
+    __shared__ float s_sc[EC * NB];
+    __shared__ int s_sm[EC * NB];
     float* s_f = reinterpret_cast<float*>(s_q4);
     const uint32_t* s_q = reinterpret_cast<const uint32_t*>(s_q4);
     const int ng = *n_groups;
@@ -246,8 +249,8 @@ __global__ void __launch_bounds__(kThreads, 3) ms_gu_kernel(
         int k;
         const uint8_t* p = proj_payload<K, H, FF>(grp_ptr[g], proj, k);
         const int8_t* sg = reinterpret_cast<const int8_t*>(p + (size_t) FF * mc::ms_row_bytes(H, k));
-        for (int ec = e0; ec < e1; ec += kEc) {
-            const int ne = min(kEc, e1 - ec);
+        for (int ec = e0; ec < e1; ec += EC) {
+            const int ne = min(EC, e1 - ec);
             __syncthreads();   // the previous chunk's rows are done with the shared input
             for (int j = w; j < ne * NB; j += kWarps) {
                 const mc::MsQ81* xq = x + (size_t) ent_tok[ec + j / NB] * (H / 32);
@@ -257,7 +260,7 @@ __global__ void __launch_bounds__(kThreads, 3) ms_gu_kernel(
                 }, (j % NB) * HB, HB);
             }
             __syncthreads();
-            rows4_entries_k<K, H, false>(k, p, r, lane, rs, ec, ec + ne,
+            rows4_entries_k<K, H, false, MAY_PAIR>(k, p, r, lane, rs, ec, ec + ne,
                 [&](int e) { return EntryI8{reinterpret_cast<const uint4*>(s_q + (size_t) (e - ec) * H),
                                             s_sc + (e - ec) * NB, s_sm + (e - ec) * NB}; },
                 [&](int e) { return out + (size_t) e * FF + r; });
@@ -277,12 +280,12 @@ struct DownIn {
 // DownIn of every entry (gate capped at `limit`, up clamped to +-limit, when limit > 0): a warp per Hadamard block of
 // an entry, kWarps of them a block, a group per blockIdx.y.
 template <int K, int H, int FF>
-__global__ void __launch_bounds__(kThreads) ms_swiglu_kernel(
+__global__ void __launch_bounds__(FF == 512 ? 32 : kThreads) ms_swiglu_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const float* __restrict__ gate, const float* __restrict__ up, DownIn din,
     float limit) {
-    constexpr int HB = had_block(FF), NB = FF / HB;
-    __shared__ float s_f[kWarps * HB];
+    constexpr int HB = had_block(FF), NB = FF / HB, SW = (FF == 512 ? 1 : kWarps);
+    __shared__ float s_f[SW * HB];
     const int ng = *n_groups;
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     float* s_w = s_f + w * HB;
@@ -291,7 +294,7 @@ __global__ void __launch_bounds__(kThreads) ms_swiglu_kernel(
         int k;
         const uint8_t* p = proj_payload<K, H, FF>(grp_ptr[g], 2, k);
         const int8_t* sd = reinterpret_cast<const int8_t*>(p + (size_t) H * mc::ms_row_bytes(FF, k));
-        for (int j = blockIdx.x * kWarps + w; j < (e1 - e0) * NB; j += gridDim.x * kWarps) {
+        for (int j = blockIdx.x * SW + w; j < (e1 - e0) * NB; j += gridDim.x * SW) {
             const int e = e0 + j / NB, b = j % NB;
             const float* ge = gate + (size_t) e * FF + b * HB;
             const float* ue = up + (size_t) e * FF + b * HB;
@@ -318,7 +321,7 @@ __global__ void __launch_bounds__(kThreads) ms_swiglu_kernel(
 }
 
 // Down rows of each group's entries from their DownIn into out[ent_dst[e]][row], 8 warps of 4 rows a block.
-template <int K, int H, int FF>
+template <int K, int H, int FF, bool MAY_PAIR>
 __global__ void __launch_bounds__(kThreads, 3) ms_down_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst, DownIn din, float* __restrict__ out) {
@@ -331,7 +334,7 @@ __global__ void __launch_bounds__(kThreads, 3) ms_down_kernel(
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         int k;
         const uint8_t* p = proj_payload<K, H, FF>(grp_ptr[g], 2, k);
-        rows4_entries_k<K, FF, true>(k, p, r, lane, rs, e0, e1,
+        rows4_entries_k<K, FF, true, MAY_PAIR>(k, p, r, lane, rs, e0, e1,
             [&](int e) { return EntryI8{reinterpret_cast<const uint4*>(din.q + (size_t) e * FF), din.sc + e * NB,
                                         din.sm + e * NB}; },
             [&](int e) { return out + (size_t) ent_dst[e] * H + r; });
@@ -348,29 +351,44 @@ void check(const char* what) {
 
 template <int K, int NE, int NF>   // K 0: a mixed layer
 void grouped_k(float limit, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
-               const int32_t* ent_dst, const int32_t* ent_tok, unsigned gy, const void* x_q8_1, float* gate, float* up,
-               DownIn din, float* out, cudaStream_t s) {
-    ms_gu_kernel<K, NE, NF><<<dim3(NF / (4 * kWarps), gy, 2), kThreads, 0, s>>>(
-        grp_ptr, grp_start, n_groups, ent_tok, static_cast<const mc::MsQ81*>(x_q8_1), gate, up);
+               const int32_t* ent_dst, const int32_t* ent_tok, unsigned gy, bool may_pair, const void* x_q8_1,
+               float* gate, float* up, DownIn din, float* out, cudaStream_t s) {
+    if (may_pair) {
+        static const bool carve = (cudaFuncSetAttribute(ms_gu_kernel<K, NE, NF, true>,
+                                                        cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                        cudaSharedmemCarveoutMaxShared), true);
+        (void) carve;
+        ms_gu_kernel<K, NE, NF, true><<<dim3(NF / (4 * kWarps), gy, 2), kThreads, 0, s>>>(
+            grp_ptr, grp_start, n_groups, ent_tok, static_cast<const mc::MsQ81*>(x_q8_1), gate, up);
+    } else {
+        ms_gu_kernel<K, NE, NF, false><<<dim3(NF / (4 * kWarps), gy, 2), kThreads, 0, s>>>(
+            grp_ptr, grp_start, n_groups, ent_tok, static_cast<const mc::MsQ81*>(x_q8_1), gate, up);
+    }
     check("ms_expert_grouped/gu");
-    ms_swiglu_kernel<K, NE, NF><<<dim3(1, gy), kThreads, 0, s>>>(grp_ptr, grp_start, n_groups, gate, up, din, limit);
+    ms_swiglu_kernel<K, NE, NF><<<dim3((NF == 512 && may_pair) ? 2 : 1, gy), NF == 512 ? 32 : kThreads, 0, s>>>(
+        grp_ptr, grp_start, n_groups, gate, up, din, limit);
     check("ms_expert_grouped/swiglu");
-    ms_down_kernel<K, NE, NF><<<dim3(NE / (4 * kWarps), gy, 1), kThreads, 0, s>>>(
-        grp_ptr, grp_start, n_groups, ent_dst, din, out);
+    if (may_pair) {
+        ms_down_kernel<K, NE, NF, true><<<dim3(NE / (4 * kWarps), gy, 1), kThreads, 0, s>>>(
+            grp_ptr, grp_start, n_groups, ent_dst, din, out);
+    } else {
+        ms_down_kernel<K, NE, NF, false><<<dim3(NE / (4 * kWarps), gy, 1), kThreads, 0, s>>>(
+            grp_ptr, grp_start, n_groups, ent_dst, din, out);
+    }
     check("ms_expert_grouped/down");
 }
 
 template <int NE, int NF>
 void grouped_ks(int k, float limit, const unsigned long long* grp_ptr, const int32_t* grp_start,
-                const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, unsigned gy,
+                const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, unsigned gy, bool may_pair,
                 const void* x_q8_1, float* gate, float* up, DownIn din, float* out, cudaStream_t s) {
     switch (k) {
-    case 0: grouped_k<0, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, din, out, s); break;
-    case 2: grouped_k<2, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, din, out, s); break;
-    case 3: grouped_k<3, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, din, out, s); break;
-    case 4: grouped_k<4, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, din, out, s); break;
-    case 5: grouped_k<5, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, din, out, s); break;
-    default: grouped_k<6, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, din, out, s); break;
+    case 0: grouped_k<0, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, may_pair, x_q8_1, gate, up, din, out, s); break;
+    case 2: grouped_k<2, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, may_pair, x_q8_1, gate, up, din, out, s); break;
+    case 3: grouped_k<3, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, may_pair, x_q8_1, gate, up, din, out, s); break;
+    case 4: grouped_k<4, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, may_pair, x_q8_1, gate, up, din, out, s); break;
+    case 5: grouped_k<5, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, may_pair, x_q8_1, gate, up, din, out, s); break;
+    default: grouped_k<6, NE, NF>(limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, may_pair, x_q8_1, gate, up, din, out, s); break;
     }
 }
 
@@ -402,11 +420,12 @@ void ms_expert_grouped(const NativeExpertLayout& L, float limit, const unsigned 
     const DownIn din{(uint32_t*) (sb + 2 * fa), (float*) (sb + 3 * fa), (int*) (sb + 3 * fa) + nb};
     const unsigned gy = (unsigned) ((grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups);
     cudaStream_t s = (cudaStream_t) stream;
+    const bool may_pair = cap_entries > cap_groups;
     const int k = basalt::ms_mix_type((uint32_t) L.gu_type) ? 0 : basalt::ms_bits((uint32_t) L.gu_type);
     if (L.n_embd == 2048)
-        grouped_ks<2048, 512>(k, limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, din, out, s);
+        grouped_ks<2048, 512>(k, limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, may_pair, x_q8_1, gate, up, din, out, s);
     else
-        grouped_ks<2560, 640>(k, limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, x_q8_1, gate, up, din, out, s);
+        grouped_ks<2560, 640>(k, limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, gy, may_pair, x_q8_1, gate, up, din, out, s);
 }
 
 }  // namespace basalt::kernels
