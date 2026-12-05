@@ -730,6 +730,8 @@ def main() -> None:
     p.add_argument("--cold-commit", type=int, default=8, help="Viterbi commit length for cold experts")
     p.add_argument("--max-vram-gib", type=float, default=22.0,
                    help="hard per-process VRAM cap in GiB to prevent WDDM paging (0: off)")
+    p.add_argument("--experts-only", action="store_true",
+                   help="code the routed experts only: the spine, the head and the MTP drafter stay the base pack's")
     p.add_argument("--save-every", type=int, default=8,
                    help="write state.pt resume checkpoint every N layers (0: off)")
     args = p.parse_args()
@@ -737,6 +739,8 @@ def main() -> None:
         p.error("--reuse-layers needs --reuse-from")
     if args.two_stream and args.reuse_layers:
         p.error("--reuse-layers advances one stream only: not with --two-stream")
+    if args.experts_only and (args.two_stream or args.mtp_only):
+        p.error("--experts-only codes on the original stream: not with --two-stream or --mtp-only")
     if args.mtp_only and (args.two_stream or args.reuse_layers or args.stop_after is not None):
         p.error("--mtp-only runs every original layer: not with --two-stream, --reuse-layers or --stop-after")
 
@@ -856,7 +860,7 @@ def main() -> None:
                   + " ".join(f"{k} {v:.0f}s" for k, v in rec["times"].items()) + f" total {time.time() - t0:.0f}s", flush=True)
             continue
         hess, counts = {}, {}
-        hooks = spine_hooks(layer, hess, counts)
+        hooks = [] if args.experts_only else spine_hooks(layer, hess, counts)
         # the MoE inputs go straight into one buffer: in host RAM when host_h is set so 2560 seqs don't overflow 24 GB VRAM
         x = torch.empty(cal_ids.numel(), cfg.hidden_size, dtype=torch.bfloat16,
                         device="cpu" if host_h else dev, pin_memory=host_h)
@@ -912,6 +916,8 @@ def main() -> None:
               f"fwd {t_fwd:.0f}s spine {t_spine:.0f}s experts {time.time() - t0 - t_fwd - t_spine:.0f}s "
               f"total {time.time() - t0:.0f}s", flush=True)
 
+    if args.experts_only:
+        return
     if last >= nl - 1 and not (out / "output.weight.json").exists():
         t0 = time.time()
         with torch.device("meta"):

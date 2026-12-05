@@ -103,6 +103,8 @@ def load_ms_layer(layer, l: int, ms_dir: Path, lut, dev, names=None, experts: bo
     for hf_name, suffix in SPINE.items():
         if hf_name not in mods or (names is not None and hf_name not in names):
             continue
+        if not (ms_dir / f"blk.{l}.{suffix}.json").exists():   # an --experts-only conversion: the spine stays BF16
+            continue
         rec = json.loads((ms_dir / f"blk.{l}.{suffix}.json").read_text())
         n_in, n_out = rec["shape"]
         k = rec["k"]
