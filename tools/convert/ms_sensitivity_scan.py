@@ -458,6 +458,7 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     tc = json.loads((args.hf_dir / "config.json").read_text())["text_config"]
     cfg = Qwen4ExpTextConfig(**tc)
+    cfg._experts_implementation = "grouped_mm"
     wmap = json.loads((args.hf_dir / "model.safetensors.index.json").read_text())["weight_map"]
     calib = torch.load(args.calib, map_location="cpu", weights_only=True)
     bs = args.batch_size

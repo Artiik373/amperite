@@ -96,7 +96,7 @@ def read_records(ms_dir: Path, tensors: dict) -> dict:
         if name in out:
             raise PackError(f"{name}: two records")
         out[name] = (rec, path)
-    if not out:
+    if not out and not (ms_dir / "experts").is_dir() and not (ms_dir / "mtp").is_dir():
         raise PackError(f"{ms_dir}: no records")
     return out
 
