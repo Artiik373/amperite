@@ -41,19 +41,45 @@ __device__ __forceinline__ int q80_word(const int8_t* qs, int i32) {
     return (int) x[2 * i32] | ((int) x[2 * i32 + 1] << 16);
 }
 
-// One thread per 32-weight group: the group's Q8_0 values fitted into the copy.
-template <int N_IN>
-__global__ void q80_screen_pack_kernel(const Q80B* __restrict__ head, int64_t n_rows, uint4* __restrict__ wq,
+// Unpack quarter p (0..3) of block kb in a q80p bit-plane row into Q8_0 int8x4 words (v0: 8p..8p+3, v1: 8p+4..8p+7).
+template <int NB>
+__device__ __forceinline__ void q80p_quarter(const uint8_t* __restrict__ row, int kb, int p, int& v0, int& v1) {
+    const uint32_t nib = reinterpret_cast<const uint32_t*>(row + NB * 2 + kb * 16)[p];
+    const uint32_t top = reinterpret_cast<const uint32_t*>(row + NB * 18 + kb * 8)[p >> 1];
+    const uint32_t low = reinterpret_cast<const uint32_t*>(row + NB * 26 + kb * 8)[p >> 1];
+    const int s = 4 * (p & 1);
+    const uint32_t h0 = (nib & 0x0F0F0F0Fu) | (((top >> s) & 0x03030303u) << 4);
+    const uint32_t h1 = ((nib >> 4) & 0x0F0F0F0Fu) | (((top >> (s + 2)) & 0x03030303u) << 4);
+    v0 = (int) (((h0 << 2) | ((low >> s) & 0x03030303u)) ^ 0x80808080u);
+    v1 = (int) (((h1 << 2) | ((low >> (s + 2)) & 0x03030303u)) ^ 0x80808080u);
+}
+
+// One thread per 32-weight group: the group's Q8_0 (or q80p bit-plane) values fitted into the copy.
+template <int N_IN, bool Planes = false>
+__global__ void q80_screen_pack_kernel(const uint8_t* __restrict__ head, int64_t n_rows, uint4* __restrict__ wq,
                                        uint16_t* __restrict__ sc) {
     constexpr int NB = N_IN / 32;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_rows * NB) return;
     const int64_t row = i / NB;
     const int g = (int) (i % NB);
-    const Q80B* b = head + (size_t) row * NB + g;
-    const float d = __half2float(b->d);
     float w[32];
-    for (int l = 0; l < 32; ++l) w[l] = d * (float) b->qs[l];
+    if constexpr (Planes) {
+        const uint8_t* rp = head + (size_t) row * NB * 34;
+        const float d = __half2float(reinterpret_cast<const half*>(rp)[g]);
+        for (int p = 0; p < 4; ++p) {
+            int v0, v1;
+            q80p_quarter<NB>(rp, g, p, v0, v1);
+            for (int j = 0; j < 4; ++j) {
+                w[8 * p + j] = d * (float) (int8_t) (v0 >> (8 * j));
+                w[8 * p + 4 + j] = d * (float) (int8_t) (v1 >> (8 * j));
+            }
+        }
+    } else {
+        const Q80B* b = reinterpret_cast<const Q80B*>(head) + (size_t) row * NB + g;
+        const float d = __half2float(b->d);
+        for (int l = 0; l < 32; ++l) w[l] = d * (float) b->qs[l];
+    }
     px::pack_group<N_IN, true>(w, row, g, wq, sc);
 }
 
@@ -78,18 +104,25 @@ struct Q80Row {
     float d[4][NP];
 };
 
-template <int NB>
-__device__ __forceinline__ void q80_row_load(const Q80B* __restrict__ w, int lane, Q80Row<NB>& r) {
-    const int kqs = 2 * (lane % 4);
+template <int NB, bool Planes = false>
+__device__ __forceinline__ void q80_row_load(const uint8_t* __restrict__ row, int lane, Q80Row<NB>& r) {
+    const int q = lane % 4;
+    const int kqs = 2 * q;
 #pragma unroll
     for (int v = 0; v < 4; ++v)
 #pragma unroll
         for (int p = 0; p < Q80Row<NB>::NP; ++p) {
             const int kbx = 8 * v + lane / 4 + 32 * p;
             if (kbx < NB) {
-                r.v0[v][p] = q80_word(w[kbx].qs, kqs);
-                r.v1[v][p] = q80_word(w[kbx].qs, kqs + 1);
-                r.d[v][p] = __half2float(w[kbx].d);
+                if constexpr (Planes) {
+                    q80p_quarter<NB>(row, kbx, q, r.v0[v][p], r.v1[v][p]);
+                    r.d[v][p] = __half2float(reinterpret_cast<const half*>(row)[kbx]);
+                } else {
+                    const Q80B* w = reinterpret_cast<const Q80B*>(row);
+                    r.v0[v][p] = q80_word(w[kbx].qs, kqs);
+                    r.v1[v][p] = q80_word(w[kbx].qs, kqs + 1);
+                    r.d[v][p] = __half2float(w[kbx].d);
+                }
             }
         }
 }
@@ -145,9 +178,9 @@ __global__ void __launch_bounds__(512) q80_screen_final_kernel(const Q80B* __res
         return;
     }
     Q80Row<NB> cur, nxt;
-    if (warp < n) q80_row_load<NB>(head + (size_t) f.list[warp] * NB, lane, cur);
+    if (warp < n) q80_row_load<NB>(reinterpret_cast<const uint8_t*>(head + (size_t) f.list[warp] * NB), lane, cur);
     for (int c = warp; c < n; c += 16) {
-        if (c + 16 < n) q80_row_load<NB>(head + (size_t) f.list[c + 16] * NB, lane, nxt);
+        if (c + 16 < n) q80_row_load<NB>(reinterpret_cast<const uint8_t*>(head + (size_t) f.list[c + 16] * NB), lane, nxt);
         const float y = q80_row_dot<NB>(cur, xe, lane);
         if (lane == 0) f.ex[c] = y;
         cur = nxt;
@@ -272,8 +305,8 @@ struct TopShared {
 // Column blockIdx.x: the candidates within kTopWide of its best approximate score (the kTopCand best of them when more
 // qualify, by px::cand_key), each scored exactly with native_mmvq's one-column arithmetic, then the k best exact rows
 // (the lower row on a tie) at out + c * stride in row_logprobs' layout, their raw logits as the scores.
-template <int N_IN>
-__global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __restrict__ head, const Q81B* __restrict__ x,
+template <int N_IN, bool Planes = false>
+__global__ void __launch_bounds__(512) q80_screen_topk_kernel(const uint8_t* __restrict__ head, const Q81B* __restrict__ x,
                                                               int64_t n_tiles, const float2* __restrict__ cand_all,
                                                               int k, float* __restrict__ out_all, int stride) {
     constexpr int NB = N_IN / 32;
@@ -363,10 +396,11 @@ __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __rest
     }
     const int n = total < kTopCand ? total : kTopCand;
     if (n > 0) {
+        constexpr size_t kRowBytes = (size_t) NB * 34;
         Q80Row<NB> cur, nxt;
-        if (warp < n) q80_row_load<NB>(head + (size_t) f.list[warp] * NB, lane, cur);
+        if (warp < n) q80_row_load<NB, Planes>(head + (size_t) f.list[warp] * kRowBytes, lane, cur);
         for (int c = warp; c < n; c += 16) {
-            if (c + 16 < n) q80_row_load<NB>(head + (size_t) f.list[c + 16] * NB, lane, nxt);
+            if (c + 16 < n) q80_row_load<NB, Planes>(head + (size_t) f.list[c + 16] * kRowBytes, lane, nxt);
             const float y = q80_row_dot<NB>(cur, xe, lane);
             if (lane == 0) f.ex[c] = y;
             cur = nxt;
@@ -413,18 +447,22 @@ size_t q80_screen_bytes(int n_in, int64_t n_rows) { return px::bytes(n_rows, n_i
 
 size_t q80_screen_scratch_bytes(int64_t n_rows) { return px::scratch_bytes(n_rows); }
 
-void q80_screen_pack(const void* head_q8_0, int n_in, int64_t n_rows, void* screen, void* stream) {
+void q80_screen_pack(const void* head_q8_0, int n_in, int64_t n_rows, void* screen, void* stream, bool head_planes) {
     check_width(n_in, "q80_screen_pack");
     const cudaStream_t s = (cudaStream_t) stream;
     cudaMemsetAsync(screen, 0, px::bytes(n_rows, n_in), s);   // the last tile's rows past n_rows score as zeros
     const int64_t total = n_rows * (n_in / 32);
     const unsigned blocks = (unsigned) ((total + 127) / 128);
-    if (n_in == 2048)
-        q80_screen_pack_kernel<2048><<<blocks, 128, 0, s>>>((const Q80B*) head_q8_0, n_rows, (uint4*) screen,
-                                                            px::scales(screen, n_rows, n_in));
-    else
-        q80_screen_pack_kernel<3072><<<blocks, 128, 0, s>>>((const Q80B*) head_q8_0, n_rows, (uint4*) screen,
-                                                            px::scales(screen, n_rows, n_in));
+    const uint8_t* h = (const uint8_t*) head_q8_0;
+    uint4* wq = (uint4*) screen;
+    uint16_t* sc = px::scales(screen, n_rows, n_in);
+    if (n_in == 2048) {
+        if (head_planes) q80_screen_pack_kernel<2048, true><<<blocks, 128, 0, s>>>(h, n_rows, wq, sc);
+        else q80_screen_pack_kernel<2048, false><<<blocks, 128, 0, s>>>(h, n_rows, wq, sc);
+    } else {
+        if (head_planes) q80_screen_pack_kernel<3072, true><<<blocks, 128, 0, s>>>(h, n_rows, wq, sc);
+        else q80_screen_pack_kernel<3072, false><<<blocks, 128, 0, s>>>(h, n_rows, wq, sc);
+    }
     check("q80_screen_pack");
 }
 
@@ -458,7 +496,7 @@ size_t q80_screen_topk_scratch_bytes(int64_t n_rows, int ncols) {
 }
 
 void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows, int ncols,
-                     int k, void* scratch, float* out, int stride, void* stream) {
+                     int k, void* scratch, float* out, int stride, void* stream, bool head_planes) {
     check_width(n_in, "q80_screen_topk");
     if (ncols <= 0) return;
     if (k < 1 || k > kTopCand || stride < 2 + 2 * k) {
@@ -482,12 +520,22 @@ void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8
             launch_pdl(q80_screen_score_cols_kernel<3072>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc, xc, nc,
                        (int) n_rows, tiles, cc);
     }
-    if (n_in == 2048)
-        launch_pdl(q80_screen_topk_kernel<2048>, dim3((unsigned) ncols), dim3(512), 0, s, (const Q80B*) head_q8_0,
-                   (const Q81B*) x_q8_1, tiles, (const float2*) cand, k, out, stride);
-    else
-        launch_pdl(q80_screen_topk_kernel<3072>, dim3((unsigned) ncols), dim3(512), 0, s, (const Q80B*) head_q8_0,
-                   (const Q81B*) x_q8_1, tiles, (const float2*) cand, k, out, stride);
+    const uint8_t* h = (const uint8_t*) head_q8_0;
+    if (n_in == 2048) {
+        if (head_planes)
+            launch_pdl(q80_screen_topk_kernel<2048, true>, dim3((unsigned) ncols), dim3(512), 0, s, h,
+                       (const Q81B*) x_q8_1, tiles, (const float2*) cand, k, out, stride);
+        else
+            launch_pdl(q80_screen_topk_kernel<2048, false>, dim3((unsigned) ncols), dim3(512), 0, s, h,
+                       (const Q81B*) x_q8_1, tiles, (const float2*) cand, k, out, stride);
+    } else {
+        if (head_planes)
+            launch_pdl(q80_screen_topk_kernel<3072, true>, dim3((unsigned) ncols), dim3(512), 0, s, h,
+                       (const Q81B*) x_q8_1, tiles, (const float2*) cand, k, out, stride);
+        else
+            launch_pdl(q80_screen_topk_kernel<3072, false>, dim3((unsigned) ncols), dim3(512), 0, s, h,
+                       (const Q81B*) x_q8_1, tiles, (const float2*) cand, k, out, stride);
+    }
     check("q80_screen_topk");
 }
 

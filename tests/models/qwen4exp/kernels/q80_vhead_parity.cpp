@@ -15,7 +15,9 @@
 // Random Q8_0 rows (ggml's rounding of Gaussian weights) with 64 rows per column leaned towards it, so each column has
 // a head's spread of near-top logits, and random columns quantized by native_quantize_q8_1.
 //   q80_vhead_parity [rows] [iters]
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q80_screen.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/sampler.hpp"
 
@@ -520,6 +522,49 @@ int run_shape(int kNin, int rows, int iters) {
         cudaFreeHost(link);
         cudaFreeHost(input);
         cudaFreeHost(list);
+    }
+    if (k::q80_screen_supported(kNin)) {
+        const int nc = 7, top_k = 16, stride = k::kLogprobStride;
+        void *sc0 = nullptr, *sc1 = nullptr, *ss0 = nullptr, *ss1 = nullptr;
+        float *o0 = nullptr, *o1 = nullptr;
+        ck(cudaMalloc(&sc0, k::q80_screen_bytes(kNin, rows)), "sc0");
+        ck(cudaMalloc(&sc1, k::q80_screen_bytes(kNin, rows)), "sc1");
+        ck(cudaMalloc(&ss0, k::q80_screen_topk_scratch_bytes(rows, nc)), "ss0");
+        ck(cudaMalloc(&ss1, k::q80_screen_topk_scratch_bytes(rows, nc)), "ss1");
+        ck(cudaMalloc(&o0, (size_t) nc * stride * 4), "o0");
+        ck(cudaMalloc(&o1, (size_t) nc * stride * 4), "o1");
+        k::q80_screen_pack(w8, kNin, rows, sc0, s, false);
+        k::q80_screen_pack(wp, kNin, rows, sc1, s, true);
+        k::q80_screen_topk(sc0, w8, xq, kNin, rows, nc, top_k, ss0, o0, stride, s, false);
+        k::q80_screen_topk(sc1, wp, xq, kNin, rows, nc, top_k, ss1, o1, stride, s, true);
+        ck(cudaStreamSynchronize(s), "screen topk sync");
+        std::vector<uint8_t> hs0(k::q80_screen_bytes(kNin, rows)), hs1(k::q80_screen_bytes(kNin, rows));
+        std::vector<float> ho0((size_t) nc * stride), ho1((size_t) nc * stride);
+        ck(cudaMemcpy(hs0.data(), sc0, hs0.size(), cudaMemcpyDeviceToHost), "hs0");
+        ck(cudaMemcpy(hs1.data(), sc1, hs1.size(), cudaMemcpyDeviceToHost), "hs1");
+        ck(cudaMemcpy(ho0.data(), o0, ho0.size() * 4, cudaMemcpyDeviceToHost), "ho0");
+        ck(cudaMemcpy(ho1.data(), o1, ho1.size() * 4, cudaMemcpyDeviceToHost), "ho1");
+        const bool pack_eq = hs0 == hs1;
+        const bool topk_eq = ho0 == ho1;
+        std::printf("q80_screen planar n_in=%d ncols=%d k=%d: pack %s, topk %s\n", kNin, nc, top_k,
+                    pack_eq ? "bitwise" : "DIFFERS", topk_eq ? "bitwise" : "DIFFERS");
+        if (!pack_eq || !topk_eq) fail = 1;
+        float tot_sc = 0;
+        for (int it = 0; it < iters; ++it) {
+            ck(cudaMemsetAsync(flush, it, 256u << 20, s), "flush");
+            cudaEventRecord(e0, s);
+            k::q80_screen_topk(sc1, wp, xq, kNin, rows, nc, top_k, ss1, o1, stride, s, true);
+            cudaEventRecord(e1, s);
+            cudaEventSynchronize(e1);
+            float ms;
+            cudaEventElapsedTime(&ms, e0, e1);
+            tot_sc += ms;
+        }
+        const double u_sc = 1e3 * tot_sc / iters;
+        const double mb_sc = (double) k::q80_screen_bytes(kNin, rows) / 1e6;
+        std::printf("cold q80_screen_topk planar n_in=%d ncols=%d k=%d: %6.1f us (%.1f MB, %.0f GB/s)\n", kNin, nc, top_k,
+                    u_sc, mb_sc, 1e3 * mb_sc / u_sc);
+        cudaFree(sc0); cudaFree(sc1); cudaFree(ss0); cudaFree(ss1); cudaFree(o0); cudaFree(o1);
     }
     cudaFree(flush);
     cudaEventDestroy(e0);
