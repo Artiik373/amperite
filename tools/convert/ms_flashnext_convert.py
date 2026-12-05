@@ -763,6 +763,7 @@ def main() -> None:
     (out / "experts").mkdir(parents=True, exist_ok=True)
     tc = json.loads((args.hf_dir / "config.json").read_text())["text_config"]
     cfg = Qwen4ExpTextConfig(**tc)
+    cfg._experts_implementation = "grouped_mm"   # the calibration forward: one grouped GEMM, not a loop over experts
     nl = cfg.num_hidden_layers
     plan = json.loads(args.plan.read_text())["experts_k"]
     # a layer's entry: one width, one width per expert, or [k_gate, k_up, k_down] per expert
