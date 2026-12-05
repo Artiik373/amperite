@@ -41,5 +41,6 @@ wikitext: dKLD +0.0006 [-0.0009, +0.0021].
 
 The GPU expert rows take their rotated inputs (x for gate and up, SwiGLU(gate, up) for down) as int8 per Hadamard block,
 scale amax / 127, the same class as the CPU tier's int8 per 128 columns; SwiGLU uses a fast divide. Against the fp32
-inputs before them: parity rel error up to 1e-3 on random weights; the model-level check is the
-[Qwen4-35B-A3B MS gate](qwen4-35b-a3b.md).
+inputs before them: parity rel error up to 1e-3 on random weights; at model level on the
+[Qwen4-35B-A3B MS gate](qwen4-35b-a3b.md#ms-experts) (15.72 GiB experts vs NVFP4 16.88 GiB), MS scores 0.0636 vs 0.0732
+KLD on wiki2 and 0.2118 vs 0.2299 KLD on chat.

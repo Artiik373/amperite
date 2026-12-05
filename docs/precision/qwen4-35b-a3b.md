@@ -41,3 +41,21 @@ The two packs above differ only in their experts' codes and scales: RadixArk's c
 conversations are written text read teacher-forced, not the model's own greedy turns, so their KLD runs higher than a
 reference of model-written streams ([Qwen3.6-35B-A3B's](qwen36-35b-a3b.md#quality-against-bf16) is one); compare the rows
 with each other, not with another model's page.
+
+## MS experts
+
+An `--experts-only` MS pack replaces only the routed experts on top of the BF16-route NVFP4 pack's spine, head, and
+drafters: 6 layers at `MS_C3`, 23 at `MS_C4`, 10 at `MS_C5`, and 1 at `MS_C6` (layer 23), chosen by a 40-layer proxy
+sensitivity scan under a 15.8 GiB expert budget (`15.72 GiB` vs NVFP4's `16.88 GiB`), coded on 2560 × 512 tokens
+(50% balanced `calib_2m`, 50% `dl_dspine` rendered with Qwen4's chat template, `--hess-tau 256`).
+
+Paired against the local BF16 reference (`--kv int8`, `--vram-reserve-mib 3000`, `T=3`, RTX 3090 at 350 W):
+
+| Pack | Wiki2 (100 ch, 25,500 rows) KLD | Wiki2 top-1 | Wiki2 PPL (base 7.5344) | Chat (64 ch, 16,320 rows) KLD | Chat top-1 | Chat PPL (base 8.7176) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| NVFP4 (BF16 route) | 0.07315 | 89.11% | 7.5819 | 0.22988 | 88.33% | 8.8459 |
+| MS (`15.72 GiB` experts) | 0.06356 | 89.65% | 7.5671 | 0.21175 | 89.01% | 9.0565 |
+
+On one RTX 3090 at 350 W (`--kv k8v5 --spec 8 --drafter dflash2 --max-context 393216 --vram-reserve-mib 2600 --resident-experts`,
+best of 3): MS keeps all 40 expert layers in VRAM (NVFP4 swaps experts per token) and measures `3,609` vs `3,642` t/s on
+`pp16384`, `166.0` vs `173.8` t/s on `tg conv`, `312.3` vs `331.2` t/s on `tg struct`, and `144.9` vs `139.5` t/s on `tg prose`.
