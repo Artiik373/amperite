@@ -338,6 +338,25 @@ def main(argv=None) -> int:
         meta["mtp"] = {k: v for k, v in meta.get("mtp", {}).items() if k not in ("dense", "source_sha256")}
         meta["mtp"]["expert_format"] = "ms"
         meta["ms"]["mtp"] = {"experts_k": mtp[2].layers[0][0]}
+    router_patches: list[tuple[int, int, bytes]] = []
+    rdir = Path(a.ms_dir) / "routers"
+    if rdir.is_dir() and "dense.index" in base.sections:
+        for line in base.read("dense.index").decode("utf-8").splitlines():
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) >= 5 and parts[0].endswith(".ffn_gate_inp.weight"):
+                rp = rdir / f"{parts[0][:-len('.weight')]}.bf16"
+                if rp.is_file():
+                    off_d, sz_d = int(parts[3]), int(parts[4])
+                    raw = rp.read_bytes()
+                    if len(raw) != sz_d:
+                        raise PackError(f"{rp}: {len(raw)} B, expected {sz_d}")
+                    router_patches.append((off_d, sz_d, raw))
+        router_patches.sort()
+        if router_patches:
+            print(f"routers: patching {len(router_patches)} ffn_gate_inp.weight tensors into dense", file=sys.stderr)
+
     out = ModelWriter(a.out)
     try:
         for name in base.names():
@@ -361,6 +380,13 @@ def main(argv=None) -> int:
                 print(f"mtp: {name} from {a.ms_dir}", file=sys.stderr)
                 continue
             off, size = base.section(name)
+            if name == "dense" and router_patches:
+                print(f"write dense ({size / 2**30:.2f} GiB, {len(router_patches)} router patches)", file=sys.stderr)
+                buf = bytearray(base.read("dense"))
+                for roff, rsz, raw in router_patches:
+                    buf[roff : roff + rsz] = raw
+                out.add_bytes("dense", bytes(buf))
+                continue
             print(f"copy {name} ({size / 2**30:.2f} GiB)", file=sys.stderr)
             out.add_file(name, a.base, off, size)
         out.add_bytes("meta", json.dumps(meta, indent=1).encode("utf-8"))

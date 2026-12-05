@@ -480,10 +480,10 @@ def ridge_refit(w, hh, c):
 
 
 @torch.no_grad()
-def two_stream_layer(layer, l, nl, h, hq, kws, bs, x, code_spine, code_moe, load):
+def two_stream_layer(layer, l, nl, h, hq, kws, bs, x, code_spine, code_moe, load, align_router=None):
     """One layer of the two-stream conversion (the MS method's section 6.3 on the hyper-connection layer). h, the
     original stream, and hq, the converted one, advance in place; x gets the converted MoE inputs. code_spine(name, W,
-    H) and code_moe(x) write records; load(names, experts) puts their decoded values into the layer."""
+    H) (None when --experts-only) and code_moe(x) write records; load(names, experts) puts their decoded values into the layer."""
     dev = next(layer.parameters()).device
     tm, t0 = {}, time.time()
     mark = lambda k: tm.__setitem__(k, time.time() - t0 - sum(tm.values()))
@@ -493,9 +493,11 @@ def two_stream_layer(layer, l, nl, h, hq, kws, bs, x, code_spine, code_moe, load
     out_name = "linear_attn.out_proj" if "linear_attn.out_proj" in mods else "self_attn.o_proj"
     sh = layer.mlp.shared_expert
     n, hid = x.shape
-    att_ref = torch.empty(n, hid, dtype=torch.bfloat16, device=dev)
-    ffn_ref = torch.empty(n, hid, dtype=torch.bfloat16, device=dev)
-    mid_ref = torch.empty(n, h.shape[-1], dtype=torch.bfloat16, device=dev)
+    spine_on = code_spine is not None
+    need_ffn_ref = spine_on or align_router is not None
+    att_ref = torch.empty(n, hid, dtype=torch.bfloat16, device=dev) if spine_on else None
+    ffn_ref = torch.empty(n, hid, dtype=torch.bfloat16, device=x.device, pin_memory=(x.device.type == "cpu")) if need_ffn_ref else None
+    mid_ref = torch.empty(n, h.shape[-1], dtype=torch.bfloat16, device=dev) if spine_on else None
     sl = lambda b: slice(b * bs, (b + 1) * bs)
     rows = lambda b: slice(b * bs * h.shape[1], (b + 1) * bs * h.shape[1])
 
@@ -508,75 +510,92 @@ def two_stream_layer(layer, l, nl, h, hq, kws, bs, x, code_spine, code_moe, load
         o = inject(hy2, layer.mlp(xf), wi2)
         if b == 0:
             assert torch.equal(o, layer(hb, **kw)), "the layer's parts differ from its forward"
-        att_ref[rows(b)], mid_ref[rows(b)], ffn_ref[rows(b)] = (t.reshape(-1, t.shape[-1]) for t in (xa, mid, xf))
+        if spine_on:
+            att_ref[rows(b)] = xa.reshape(-1, xa.shape[-1])
+            mid_ref[rows(b)] = mid.reshape(-1, mid.shape[-1])
+        if need_ffn_ref:
+            ffn_ref[rows(b)].copy_(xf.reshape(-1, xf.shape[-1]), non_blocking=(ffn_ref.device.type == "cpu"))
         h[sl(b)] = o.to(h.device)
+    if ffn_ref is not None and ffn_ref.device.type == "cpu":
+        torch.cuda.synchronize()
     mark("ref")
 
-    tf32 = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = False   # attention and shared gate/up statistics in fp32
-    hqq = crq = 0
-    for b, kw in enumerate(kws):
-        xq = attn_in(layer, hq[sl(b)].to(dev), kw)[0].reshape(-1, hid).float()
-        hqq, crq = hqq + xq.T @ xq, crq + att_ref[rows(b)].float().T @ xq
-    for name in reads:
-        code_spine(name, input_map(mods[name].weight.float(), hqq / n, crq / n), hqq / n)
-    load(reads, False)
-    mark("reads")
+    if spine_on:
+        tf32 = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False   # attention and shared gate/up statistics in fp32
+        hqq = crq = 0
+        for b, kw in enumerate(kws):
+            xq = attn_in(layer, hq[sl(b)].to(dev), kw)[0].reshape(-1, hid).float()
+            hqq, crq = hqq + xq.T @ xq, crq + att_ref[rows(b)].float().T @ xq
+        for name in reads:
+            code_spine(name, input_map(mods[name].weight.float(), hqq / n, crq / n), hqq / n)
+        load(reads, False)
+        mark("reads")
 
-    z_in = []
-    hk = mods[out_name].register_forward_pre_hook(lambda m, a: z_in.append(a[0]))
-    hh = cc = 0
-    for b, kw in enumerate(kws):
-        xa, hy, wi = attn_in(layer, hq[sl(b)].to(dev), kw)
-        attn(layer, xa, kw)
-        z = z_in.pop().reshape(-1, mods[out_name].in_features).float()
-        t, c = stream_target(mid_ref[rows(b)].float() - hy.reshape(-1, hy.shape[-1]).float(), wi.reshape(-1, wi.shape[-1]))
-        hh, cc = hh + (z * c[:, None]).T @ z, cc + (z * c[:, None]).T @ t
-    hk.remove()
-    del mid_ref
-    code_spine(out_name, ridge_refit(mods[out_name].weight.float(), hh, cc), hh / n)
-    load([out_name], False)
-    mark("out")
+        z_in = []
+        hk = mods[out_name].register_forward_pre_hook(lambda m, a: z_in.append(a[0]))
+        hh = cc = 0
+        for b, kw in enumerate(kws):
+            xa, hy, wi = attn_in(layer, hq[sl(b)].to(dev), kw)
+            attn(layer, xa, kw)
+            z = z_in.pop().reshape(-1, mods[out_name].in_features).float()
+            t, c = stream_target(mid_ref[rows(b)].float() - hy.reshape(-1, hy.shape[-1]).float(), wi.reshape(-1, wi.shape[-1]))
+            hh, cc = hh + (z * c[:, None]).T @ z, cc + (z * c[:, None]).T @ t
+        hk.remove()
+        del mid_ref, att_ref
+        code_spine(out_name, ridge_refit(mods[out_name].weight.float(), hh, cc), hh / n)
+        load([out_name], False)
+        mark("out")
 
-    # FFN inputs of the converted stream; the shared expert's target: in the first half of the layers what the layer
-    # output needs (absorbing the error so far), from the half on the original FFN on the converted inputs
+    # FFN inputs of the converted stream
     hnn = cnn = 0
-    tgt = torch.empty(n, hid, dtype=torch.float32, device=dev)
-    tw = torch.empty(n, dtype=torch.float32, device=dev)
+    tgt = torch.empty(n, hid, dtype=torch.float32, device=dev) if spine_on else None
+    tw = torch.empty(n, dtype=torch.float32, device=dev) if spine_on else None
     for b, kw in enumerate(kws):
         xa, hy, wi = attn_in(layer, hq[sl(b)].to(dev), kw)
         xf, hy2, wi2 = layer.mlp_hyper_connection(inject(hy, attn(layer, xa, kw), wi))
         xq = xf.reshape(-1, hid)
-        x[rows(b)] = xq
-        xq = xq.float()
-        hnn, cnn = hnn + xq.T @ xq, cnn + ffn_ref[rows(b)].float().T @ xq
-        d = (h[sl(b)].to(dev).float() - hy2.float() if l < nl // 2 else
-             (layer.mlp(xf).float().unsqueeze(-2) * wi2.float().unsqueeze(-1)).flatten(-2))
-        tgt[rows(b)], tw[rows(b)] = stream_target(d.reshape(-1, d.shape[-1]), wi2.reshape(-1, wi2.shape[-1]))
+        x[rows(b)].copy_(xq, non_blocking=(x.device.type == "cpu"))
+        if spine_on:
+            xq_f = xq.float()
+            hnn, cnn = hnn + xq_f.T @ xq_f, cnn + ffn_ref[rows(b)].to(dev).float().T @ xq_f
+            d = (h[sl(b)].to(dev).float() - hy2.float() if l < nl // 2 else
+                 (layer.mlp(xf).float().unsqueeze(-2) * wi2.float().unsqueeze(-1)).flatten(-2))
+            tgt[rows(b)], tw[rows(b)] = stream_target(d.reshape(-1, d.shape[-1]), wi2.reshape(-1, wi2.shape[-1]))
+    if x.device.type == "cpu":
+        torch.cuda.synchronize()
+    if align_router is not None:
+        align_router(layer.mlp, ffn_ref, x)
+        mark("router")
     del ffn_ref
-    torch.backends.cuda.matmul.allow_tf32 = tf32
-    for name in ("mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"):
-        code_spine(name, input_map(mods[name].weight.float(), hnn / n, cnn / n), hnn / n)
+    if spine_on:
+        torch.backends.cuda.matmul.allow_tf32 = tf32
+        for name in ("mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"):
+            code_spine(name, input_map(mods[name].weight.float(), hnn / n, cnn / n), hnn / n)
     mark("ffn-in")
-    rec = code_moe(x, tw / tw.mean().clamp(min=1e-8))
+    rec = code_moe(x, tw / tw.mean().clamp(min=1e-8) if spine_on else None)
     mark("experts")
-    load(["mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"], True)
+    if spine_on:
+        load(["mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"], True)
+    else:
+        load([], True)
     mark("load")
 
-    # the shared expert's down refit after the coded routed experts: its output enters times the shared gate
-    moe, ha, ca = layer.mlp, 0, 0
-    for c0 in range(0, n, bs * h.shape[1]):
-        xc = x[c0 : c0 + bs * h.shape[1]]
-        _, wts, sel = moe.gate(xc)
-        rest = tgt[c0 : c0 + xc.shape[0]] - moe.experts(xc, sel, wts).float()
-        s = torch.sigmoid(moe.shared_expert_gate(xc)).float()
-        a = (sh.act_fn(sh.gate_proj(xc)) * sh.up_proj(xc)).float()
-        om = tw[c0 : c0 + xc.shape[0], None]
-        ha, ca = ha + (a * om * s * s).T @ a, ca + (a * om * s).T @ rest
-    del tgt, tw
-    code_spine("mlp.shared_expert.down_proj", ridge_refit(sh.down_proj.weight.float(), ha, ca), ha / n)
-    load(["mlp.shared_expert.down_proj"], False)
-    mark("down")
+    if spine_on:
+        # the shared expert's down refit after the coded routed experts: its output enters times the shared gate
+        moe, ha, ca = layer.mlp, 0, 0
+        for c0 in range(0, n, bs * h.shape[1]):
+            xc = x[c0 : c0 + bs * h.shape[1]]
+            _, wts, sel = moe.gate(xc)
+            rest = tgt[c0 : c0 + xc.shape[0]] - moe.experts(xc, sel, wts).float()
+            s = torch.sigmoid(moe.shared_expert_gate(xc)).float()
+            a = (sh.act_fn(sh.gate_proj(xc)) * sh.up_proj(xc)).float()
+            om = tw[c0 : c0 + xc.shape[0], None]
+            ha, ca = ha + (a * om * s * s).T @ a, ca + (a * om * s).T @ rest
+        del tgt, tw
+        code_spine("mlp.shared_expert.down_proj", ridge_refit(sh.down_proj.weight.float(), ha, ca), ha / n)
+        load(["mlp.shared_expert.down_proj"], False)
+        mark("down")
     run_layer(layer, hq, kws, bs, inplace=True)
     mark("advance")
     rec["times"] = tm
@@ -730,6 +749,10 @@ def main() -> None:
     p.add_argument("--cold-commit", type=int, default=8, help="Viterbi commit length for cold experts")
     p.add_argument("--max-vram-gib", type=float, default=22.0,
                    help="hard per-process VRAM cap in GiB to prevent WDDM paging (0: off)")
+    p.add_argument("--align-router", action="store_true",
+                   help="with --two-stream: align each layer's BF16 router to match BF16 routing on the quantized stream")
+    p.add_argument("--router-steps", type=int, default=80, help="AdamW steps for --align-router")
+    p.add_argument("--router-lr", type=float, default=1e-3, help="AdamW learning rate for --align-router")
     p.add_argument("--experts-only", action="store_true",
                    help="code the routed experts only: the spine, the head and the MTP drafter stay the base pack's")
     p.add_argument("--save-every", type=int, default=8,
@@ -739,8 +762,10 @@ def main() -> None:
         p.error("--reuse-layers needs --reuse-from")
     if args.two_stream and args.reuse_layers:
         p.error("--reuse-layers advances one stream only: not with --two-stream")
-    if args.experts_only and (args.two_stream or args.mtp_only):
-        p.error("--experts-only codes on the original stream: not with --two-stream or --mtp-only")
+    if args.experts_only and args.mtp_only:
+        p.error("--experts-only codes on the original stream: not with --mtp-only")
+    if args.align_router and not args.two_stream:
+        p.error("--align-router requires --two-stream")
     if args.mtp_only and (args.two_stream or args.reuse_layers or args.stop_after is not None):
         p.error("--mtp-only runs every original layer: not with --two-stream, --reuse-layers or --stop-after")
 
@@ -836,14 +861,42 @@ def main() -> None:
             mods = dict(layer.named_modules())
 
             def code_spine(name, w, hh):
+                if args.experts_only:
+                    return
                 gguf = f"blk.{l}.{SPINE[name]}"
                 w, hh = to_gguf_order(gguf, w, hh)
                 rows, signs, _ = code(w.unsqueeze(0), hh.unsqueeze(0), args.spine_k, lut, [l * 4096 + 3000 + len(gguf)])[0]
                 write_record(out, gguf, args.spine_k, w.shape[1], w.shape[0], rows, signs)
 
+            def align_router_fn(moe, x_ref, x_q):
+                with torch.no_grad():
+                    ref_logits = torch.cat([torch.nn.functional.linear(c.to(dev), moe.gate.weight).float().cpu()
+                                            for c in x_ref.split(65536)])
+                with torch.enable_grad():
+                    w_r = torch.nn.Parameter(moe.gate.weight.detach().float().clone())
+                    opt = torch.optim.AdamW([w_r], lr=args.router_lr, weight_decay=0.0)
+                    n_tok = x_q.shape[0]
+                    bs_r = min(65536, n_tok)
+                    for step in range(args.router_steps):
+                        i0 = (step * bs_r) % n_tok
+                        i1 = min(i0 + bs_r, n_tok)
+                        xq_b = x_q[i0:i1].to(dev).float()
+                        lp_ref = torch.log_softmax(ref_logits[i0:i1].to(dev), dim=-1)
+                        lp_q = torch.log_softmax(torch.nn.functional.linear(xq_b, w_r), dim=-1)
+                        loss = torch.nn.functional.kl_div(lp_q, lp_ref, log_target=True, reduction="batchmean")
+                        opt.zero_grad(set_to_none=True)
+                        loss.backward()
+                        opt.step()
+                with torch.no_grad():
+                    moe.gate.weight.copy_(w_r.to(moe.gate.weight.dtype))
+                rdir = out / "routers"
+                rdir.mkdir(parents=True, exist_ok=True)
+                raw = moe.gate.weight.detach().to(torch.bfloat16).contiguous().view(torch.int16).cpu().numpy().tobytes()
+                (rdir / f"blk.{l}.ffn_gate_inp.bf16").write_bytes(raw)
+
             def code_moe(xq, layer_tok_w=None):
                 with torch.no_grad():
-                    parts = [layer.mlp.gate(c)[1:] for c in xq.split(65536)]
+                    parts = [layer.mlp.gate(c.to(dev))[1:] for c in xq.split(65536)]
                     wts, idx = torch.cat([q[0] for q in parts]), torch.cat([q[1] for q in parts])
                 tw_use = layer_tok_w
                 if tok_w is not None:
@@ -851,9 +904,12 @@ def main() -> None:
                 return code_experts(layer.mlp, xq, idx, plan[l], lut, l, out / "experts",
                                     wts if args.hess_affinity else None, args.hess_tau, tw_use)
 
-            x = torch.empty(cal_ids.numel(), cfg.hidden_size, dtype=torch.bfloat16, device=dev)
-            rec = two_stream_layer(layer, l, nl, h, hq, kws, bs, x, code_spine, code_moe,
-                                   lambda names, ex: load_ms_layer(layer, l, out, lut, dev, names, ex))
+            x = torch.empty(cal_ids.numel(), cfg.hidden_size, dtype=torch.bfloat16,
+                            device="cpu" if host_h else dev, pin_memory=host_h)
+            rec = two_stream_layer(layer, l, nl, h, hq, kws, bs, x,
+                                   None if args.experts_only else code_spine, code_moe,
+                                   lambda names, ex: load_ms_layer(layer, l, out, lut, dev, names, ex),
+                                   align_router=align_router_fn if args.align_router else None)
             del layer, mods, x
             torch.cuda.empty_cache()
             torch.save({"next_layer": l + 1, "h": h, "hq": hq}, state)
