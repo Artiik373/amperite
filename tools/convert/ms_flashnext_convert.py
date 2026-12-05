@@ -862,13 +862,33 @@ def main() -> None:
     hq = None
     state = out / "state.pt"
     state_disk = out / "state_disk.json"
-    if args.two_stream:
-        if host_h:
-            hq = h
-            h = _DiskStream(out / "h_stream.bin", hq.shape, None if state_disk.exists() else hq)
-        else:
-            hq = h.clone()
     start = 0
+    if args.two_stream and host_h:
+        if state_disk.exists():
+            del h
+            sd = json.loads(state_disk.read_text())
+            start = sd["next_layer"]
+            h = _DiskStream(out / "h_stream.bin", sd["shape"])
+            hq = _DiskStream(out / "hq_stream.bin", sd["shape"])
+            print(f"resuming at layer {start} (disk stream)", flush=True)
+        elif state.exists():
+            shp = tuple(h.shape)
+            del h
+            st = torch.load(state, map_location="cpu", weights_only=True)
+            start = st["next_layer"]
+            h = _DiskStream(out / "h_stream.bin", shp, st["h"])
+            hq = _DiskStream(out / "hq_stream.bin", shp, st["hq"])
+            del st
+            state_disk.write_text(json.dumps({"next_layer": start, "shape": list(shp)}))
+            print(f"resuming at layer {start} (migrated state.pt to disk stream)", flush=True)
+        else:
+            shp = tuple(h.shape)
+            h_init = h
+            h = _DiskStream(out / "h_stream.bin", shp, h_init)
+            hq = _DiskStream(out / "hq_stream.bin", shp, h_init)
+            del h_init
+    elif args.two_stream:
+        hq = h.clone()
     if args.mtp_only:
         for l in range(nl):
             h = run_layer(load_layer(cfg, args.hf_dir, wmap, l, dev), h, kws, bs, inplace=True)
@@ -880,22 +900,11 @@ def main() -> None:
         print(f"mtp: projections MS_C{r['k_proj']}, experts MS_C{r['k_exp']} (zero-token {r['zero_token_experts']}), "
               f"dense {r['dense_bytes'] / 2**20:.1f} MiB: {time.time() - t0:.0f}s", flush=True)
         return
-    if state_disk.exists() and isinstance(h, _DiskStream):
-        sd = json.loads(state_disk.read_text())
-        start = sd["next_layer"]
-        hq = torch.load(out / "state_hq.pt", map_location="cpu", weights_only=True)
-        print(f"resuming at layer {start} (disk stream)", flush=True)
-    elif state.exists():
+    if not (args.two_stream and host_h) and state.exists():
         st = torch.load(state, map_location="cpu" if host_h else dev, weights_only=True)
-        start, h_st, hq_st = st["next_layer"], st["h"], st.get("hq")
-        assert (hq_st is not None) == args.two_stream, "the state was written with another --two-stream setting"
-        if isinstance(h, _DiskStream):
-            h = _DiskStream(out / "h_stream.bin", h_st.shape, h_st)
-        else:
-            h = h_st
-        if hq is not None and hq_st is not None:
-            hq.copy_(hq_st)
-        del st, h_st, hq_st
+        start, h, hq = st["next_layer"], st["h"], st.get("hq")
+        assert (hq is not None) == args.two_stream, "the state was written with another --two-stream setting"
+        del st
         print(f"resuming at layer {start}", flush=True)
     lut = ms.build_1mad_lut(dev)
     last = nl - 1 if args.stop_after is None else args.stop_after
@@ -996,8 +1005,7 @@ def main() -> None:
             del layer, mods, x
             torch.cuda.empty_cache()
             if isinstance(h, _DiskStream):
-                torch.save(hq, out / "state_hq.pt")
-                state_disk.write_text(json.dumps({"next_layer": l + 1}))
+                state_disk.write_text(json.dumps({"next_layer": l + 1, "shape": list(h.shape)}))
             else:
                 torch.save({"next_layer": l + 1, "h": h, "hq": hq}, state)
             print(f"layer {l:2d} {cfg.layer_types[l]:>17}: experts {k_label(plan[l])} (zero-token {rec['zero_token_experts']}) | "
