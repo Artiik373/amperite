@@ -609,6 +609,12 @@ __device__ __forceinline__ void dm_gu_row(const uint8_t* wr, int row, int e0, in
             return;
         }
     }
+    if constexpr (TG == 40) {
+        if (L.n_embd == 2048) {
+            dm_gu_row_kc<TG, STAGE_GRID, 128>(wr, row, e0, e1, ent_tok, xq, L, gate, up, s_grid, lane, blob);
+            return;
+        }
+    }
     dm_gu_row_kc<TG, STAGE_GRID, 0>(wr, row, e0, e1, ent_tok, xq, L, gate, up, s_grid, lane, blob);
 }
 
