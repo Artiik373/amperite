@@ -479,6 +479,42 @@ def ridge_refit(w, hh, c):
     return torch.linalg.solve(hh + (1e-4 + 0.05) * d * eye, c + 0.05 * d * w.T).T.contiguous()
 
 
+class _DiskStream:
+    """Sequential file-backed [N, ...] bfloat16 tensor so h does not consume 21+ GB of host RAM."""
+
+    def __init__(self, path: Path, shape: tuple[int, ...], init_tensor: torch.Tensor | None = None):
+        self.path = path
+        self.shape = tuple(shape)
+        self.device = torch.device("cpu")
+        self.dtype = torch.bfloat16
+        row_elems = 1
+        for d in self.shape[1:]:
+            row_elems *= d
+        self.row_bytes = row_elems * 2
+        if init_tensor is not None:
+            with open(self.path, "wb") as fh:
+                for i in range(0, init_tensor.shape[0], 64):
+                    fh.write(init_tensor[i : i + 64].contiguous().view(torch.int16).numpy().tobytes())
+        self.fh = open(self.path, "r+b")
+
+    def __len__(self) -> int:
+        return self.shape[0]
+
+    def __getitem__(self, sl: slice) -> torch.Tensor:
+        start, stop, step = sl.indices(self.shape[0])
+        assert step == 1
+        n = stop - start
+        self.fh.seek(start * self.row_bytes)
+        raw = self.fh.read(n * self.row_bytes)
+        return torch.frombuffer(bytearray(raw), dtype=torch.int16).view(torch.bfloat16).reshape(n, *self.shape[1:])
+
+    def __setitem__(self, sl: slice, val: torch.Tensor) -> None:
+        start, stop, step = sl.indices(self.shape[0])
+        assert step == 1
+        self.fh.seek(start * self.row_bytes)
+        self.fh.write(val.detach().cpu().contiguous().view(torch.int16).numpy().tobytes())
+
+
 @torch.no_grad()
 def two_stream_layer(layer, l, nl, h, hq, kws, bs, x, code_spine, code_moe, load, align_router=None):
     """One layer of the two-stream conversion (the MS method's section 6.3 on the hyper-connection layer). h, the
@@ -824,17 +860,14 @@ def main() -> None:
     host_h = cal_ids.numel() * cfg.hc_count * cfg.hidden_size * 2 > (4 << 30)
     h, kws = prelude(cfg, args.hf_dir, wmap, cal_ids, dev, bs, host=host_h)
     hq = None
+    state = out / "state.pt"
+    state_disk = out / "state_disk.json"
     if args.two_stream:
         if host_h:
-            # Back h with a file-mapped tensor on disk so h + hq (43 GB) does not thrash 64 GB RAM
-            h_mmap_path = out / "h_stream.bin"
-            h_mmap = torch.from_file(str(h_mmap_path), shared=True, size=h.numel(), dtype=torch.bfloat16).reshape_as(h)
-            h_mmap.copy_(h)
             hq = h
-            h = h_mmap
+            h = _DiskStream(out / "h_stream.bin", hq.shape, None if state_disk.exists() else hq)
         else:
             hq = h.clone()
-    state = out / "state.pt"
     start = 0
     if args.mtp_only:
         for l in range(nl):
@@ -847,12 +880,19 @@ def main() -> None:
         print(f"mtp: projections MS_C{r['k_proj']}, experts MS_C{r['k_exp']} (zero-token {r['zero_token_experts']}), "
               f"dense {r['dense_bytes'] / 2**20:.1f} MiB: {time.time() - t0:.0f}s", flush=True)
         return
-    if state.exists():
+    if state_disk.exists() and isinstance(h, _DiskStream):
+        sd = json.loads(state_disk.read_text())
+        start = sd["next_layer"]
+        hq = torch.load(out / "state_hq.pt", map_location="cpu", weights_only=True)
+        print(f"resuming at layer {start} (disk stream)", flush=True)
+    elif state.exists():
         st = torch.load(state, map_location="cpu" if host_h else dev, weights_only=True)
         start, h_st, hq_st = st["next_layer"], st["h"], st.get("hq")
         assert (hq_st is not None) == args.two_stream, "the state was written with another --two-stream setting"
-        if h.data_ptr() != h_st.data_ptr():
-            h.copy_(h_st)
+        if isinstance(h, _DiskStream):
+            h = _DiskStream(out / "h_stream.bin", h_st.shape, h_st)
+        else:
+            h = h_st
         if hq is not None and hq_st is not None:
             hq.copy_(hq_st)
         del st, h_st, hq_st
@@ -955,7 +995,11 @@ def main() -> None:
                                    align_router=align_router_fn if args.align_router else None)
             del layer, mods, x
             torch.cuda.empty_cache()
-            torch.save({"next_layer": l + 1, "h": h, "hq": hq}, state)
+            if isinstance(h, _DiskStream):
+                torch.save(hq, out / "state_hq.pt")
+                state_disk.write_text(json.dumps({"next_layer": l + 1}))
+            else:
+                torch.save({"next_layer": l + 1, "h": h, "hq": hq}, state)
             print(f"layer {l:2d} {cfg.layer_types[l]:>17}: experts {k_label(plan[l])} (zero-token {rec['zero_token_experts']}) | "
                   + " ".join(f"{k} {v:.0f}s" for k, v in rec["times"].items()) + f" total {time.time() - t0:.0f}s", flush=True)
             continue
