@@ -58,35 +58,39 @@ frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's
 
 ## Drafting
 
-On by default with the pack's MTP drafter (`--spec` default 8; `--spec 0` turns it off). Greedy output is bitwise the same
+On by default (`--spec` default 8; `--spec 0` turns it off): on one card with the pack's DFlash 2 block drafter when it has
+one (below), else and with several cards with its MTP drafter. Greedy output is bitwise the same
 with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
 lacks, instead of the whole 248,320-row head. A pack converted without it drafts over the whole head and is slower.
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
-0.8 GB of BF16) joins a pack as its `dflash2` section and runs with `--drafter dflash2` (`--drafter mtp` is the default):
+0.8 GB of BF16) joins a pack as its `dflash2` section and is then the default drafter on one card (`--drafter mtp` takes
+the MTP instead; with several cards the MTP is the default and `--drafter dflash2` asks for the block drafter, which runs
+without a layer split):
 
 ```sh
 python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35B-A3B.basalt --undo-dir UNDO
 ```
 
-It reads the stream mean of five completed target layers and drafts a causal block of 7 tokens in one pass, its
-selector picking the path through the target head's top 16 candidates. With thinking on it decodes a little faster than the
-MTP; on chat without thinking the MTP keeps more, so the MTP stays the default. It runs on one card
-(no layer split).
+It reads five target layers, each as the next layer's block input (the hyper-connection read's mixed rows), and drafts a
+causal block of 7 tokens in one pass, its selector picking the path through the target head's top 16 candidates. It is
+much faster than the MTP on structured output (97% of its drafts kept, 7.4 tokens a window), level on conversation and a
+little slower on prose. It runs on one card (no layer split).
 
 ## Speed
 
 RTX 5090 at 400 W, `--kv int8`, `--max-context 262144`, one request at a time (`bench.sh`, the second of two runs):
 
-| Test | MTP on (`--spec 8`) | MTP off (`--spec 0`) | DFlash 2 (`--drafter dflash2`) | Qwen3.6-35B-A3B, MTP on |
+| Test | MTP (`--drafter mtp`) | Drafter off (`--spec 0`) | DFlash 2 (the default on one card) | Qwen3.6-35B-A3B, MTP on |
 | --- | ---: | ---: | ---: | ---: |
-| Decode, conversation | 454 | 310 | 386 | 588 |
-| Decode, structured output | 663 | 319 | 398 | 1,058 |
-| Decode, prose | 396 | 309 | 309 | 553 |
+| Decode, conversation | 474 | 310 | 500 | 588 |
+| Decode, structured output | 666 | 319 | 1,028 | 1,058 |
+| Decode, prose | 394 | 309 | 363 | 553 |
 | Prompt read, 16K tokens | 16,390 | | | 25,645 |
 
-Draft acceptance with MTP on: 67% conversation (2.0 tokens a window), 69% structured output (3.7), 57% prose (1.6).
+Drafts kept: MTP 65% conversation (2.1 tokens a window), 74% structured output (3.5), 57% prose (1.6); DFlash 2 76% (2.7),
+97% (7.4), 62% (1.8).
 
 Concurrent greedy requests of 256 tokens, aggregate tok/s:
 

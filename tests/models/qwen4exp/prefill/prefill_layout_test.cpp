@@ -72,7 +72,16 @@ int main(int argc, char** argv) {
             Prefill::set_stream_all_min(stream_min);
             for (int ring : {9, 40, 256, 384}) {
                 Prefill::set_ring_depth(ring);
+                uint64_t prev_need = 0;
                 for (int64_t T : {1, 63, 256, 1023, 1024, 1025, 2048, 4096, 6143, 6144, 8192, 16384, 16385, 32768}) {
+                    const uint64_t need = Prefill::bytes_needed(g, ss, T);
+                    if (need < prev_need) {
+                        ++fails;
+                        std::printf("  FAIL non-monotone bytes_needed layout=%s kv_mode=%d stream_min=%lld ring=%d T=%lld: %llu < %llu\n",
+                                    mode.c_str(), kv_mode, (long long) stream_min, ring, (long long) T,
+                                    (unsigned long long) need, (unsigned long long) prev_need);
+                    }
+                    prev_need = need;
                     for (bool src : {true, false}) {
                         uint64_t used = 0, cap = 0;
                         const bool ok = Prefill::layout_fits(g, ss, T, src, &used, &cap);

@@ -92,6 +92,14 @@ metadata, independently of the removed execution API. Its inherited cost model
 and chunk thresholds have not been calibrated for integer MMQ on Ampere; neither
 split correctness nor its performance benefit has been established.
 
+## Upstream width-invariant prompt products
+
+Upstream pins one cuBLAS Lt algorithm per dense prompt product shape so a token's bits do not depend on the chunk
+width. On the RTX 3090 `prefill_width_test` finds rows that still differ between a 512-row run and narrower or wider
+runs for the 6144 x 2560 and 640 x 2560 shapes, in FP16 and BF16 (14 of 40 batches differ, worst |diff| 4.6e-4); the
+2560 x 6144 and 2560 x 2560 shapes match. Open: the cause per shape, and whether the Ampere heuristic
+offers no algorithm valid at every width.
+
 ## Required evidence
 
 The [contribution requirements](../../CONTRIBUTING.md) apply, in particular the

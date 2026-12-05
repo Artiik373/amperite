@@ -1053,7 +1053,7 @@ class FusedSplitTest(unittest.TestCase):
         self.assertEqual(arch.dropped_layers({"qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1}), [40])
         self.assertEqual(arch.dropped_layers({"qwen4exp.block_count": 48}), [])
         self.assertEqual(arch.default_name("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", {}), "Qwen4-35B-A3B UD-Q8_K_XL")
-        self.assertEqual(arch.license({"general.license": "apache-2.0"})["name"], "Apache-2.0")
+        self.assertEqual(arch.license({"general.license": "apache-2.0"})["name"], "Apache License 2.0")
 
     def test_float_spine_projections_become_q8_0(self):
         arch = convert.A.for_architecture("qwen4exp")
