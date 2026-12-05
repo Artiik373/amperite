@@ -68,6 +68,20 @@ __global__ void add_scaled_kernel(float* x, const float* y, const float* __restr
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] += scale ? y[i] * *scale : y[i];
 }
+__global__ void add_scaled_vec4_kernel(float4* x, const float4* y, const float* __restrict__ scale, int64_t n4) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    float4 xv = x[i];
+    const float4 yv = y[i];
+    const float s = scale ? *scale : 1.0f;
+    xv.x += scale ? yv.x * s : yv.x;
+    xv.y += scale ? yv.y * s : yv.y;
+    xv.z += scale ? yv.z * s : yv.z;
+    xv.w += scale ? yv.w * s : yv.w;
+    x[i] = xv;
+}
 
 __global__ void rms_norm_rows_bf16_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ w,
                                           float* __restrict__ out, int64_t cols, float eps) {
@@ -642,6 +656,32 @@ __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dy
     if (t > seg_first(segs, (int) t)) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
     out[i] = acc;
 }
+__global__ void dyn_conv2_vec4_kernel(const float4* x, const float* dyn, int64_t ld_dyn, const float4* __restrict__ base,
+                                      float4* out, int64_t H4, int group, WindowSegs segs) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t c4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c4 >= H4) return;
+    const int t = (int) blockIdx.y;
+    const int64_t g = (c4 * 4) / group;
+    const int64_t groups = (H4 * 4) / group;
+    const float* dr = dyn + (int64_t) t * ld_dyn;
+    const float d0 = dr[g];
+    const float4 b0 = base[c4];
+    const int64_t idx = (int64_t) t * H4 + c4;
+    const float4 xv = x[idx];
+    float4 acc = { (b0.x + d0) * xv.x, (b0.y + d0) * xv.y, (b0.z + d0) * xv.z, (b0.w + d0) * xv.w };
+    if (t > seg_first(segs, t)) {
+        const float d1 = dr[groups + g];
+        const float4 b1 = base[H4 + c4];
+        const float4 xp = x[idx - H4];
+        acc.x += (b1.x + d1) * xp.x;
+        acc.y += (b1.y + d1) * xp.y;
+        acc.z += (b1.z + d1) * xp.z;
+        acc.w += (b1.w + d1) * xp.w;
+    }
+    out[idx] = acc;
+}
 
 // One block of `rank` threads walks the positions: the predecessor's row times h into shared memory, then each warp
 // scores its candidates (a warp sum over the rank), then one thread picks.  Two barriers a position.
@@ -832,7 +872,13 @@ void rms_norm_rows(const float* x, const float* w, float* out, int64_t rows, int
 
 void add_scaled(float* x, const float* y, const float* scale, int64_t n, void* stream) {
     if (n <= 0) return;
-    launch_pdl(add_scaled_kernel, blocks_for(n), dim3(256), 0, (cudaStream_t) stream, x, y, scale, n);
+    if ((n & 3) == 0 && ((uintptr_t) x & 15) == 0 && ((uintptr_t) y & 15) == 0) {
+        const int64_t n4 = n >> 2;
+        launch_pdl(add_scaled_vec4_kernel, blocks_for(n4), dim3(256), 0, (cudaStream_t) stream,
+                   reinterpret_cast<float4*>(x), reinterpret_cast<const float4*>(y), scale, n4);
+    } else {
+        launch_pdl(add_scaled_kernel, blocks_for(n), dim3(256), 0, (cudaStream_t) stream, x, y, scale, n);
+    }
     check("add_scaled");
 }
 
@@ -1027,8 +1073,18 @@ void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint1
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
                int group, void* stream, const WindowSegs* segs) {
     if (T <= 0) return;
-    launch_pdl(dyn_conv2_kernel, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out, T, H, group,
-               segs ? *segs : WindowSegs{});
+    const WindowSegs ws = segs ? *segs : WindowSegs{};
+    if ((H & 3) == 0 && (group & 3) == 0 && T <= 65535 &&
+        ((uintptr_t) x & 15) == 0 && ((uintptr_t) base & 15) == 0 && ((uintptr_t) out & 15) == 0) {
+        const int64_t H4 = H >> 2;
+        const dim3 grid((unsigned) ((H4 + 255) / 256), (unsigned) T);
+        launch_pdl(dyn_conv2_vec4_kernel, grid, dim3(256), 0, (cudaStream_t) stream,
+                   reinterpret_cast<const float4*>(x), dyn, ld_dyn, reinterpret_cast<const float4*>(base),
+                   reinterpret_cast<float4*>(out), H4, group, ws);
+    } else {
+        launch_pdl(dyn_conv2_kernel, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out, T, H,
+                   group, ws);
+    }
     check("dyn_conv2");
 }
 
