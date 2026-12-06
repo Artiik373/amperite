@@ -100,3 +100,5 @@ Concurrent greedy requests of 256 tokens, aggregate tok/s:
 | Qwen3.6-35B-A3B | | 1,362 | 2,266 | 2,084 |
 
 On the RTX 5060 Ti alone: 124 tok/s conversation, 200 structured output, 130 prose.
+
+On one RTX A5000 (sm_86, 230 W, PCIe 3.0 x8) at 0e20f0b4, with the flags of the RTX 3090 measurement in [precision](../precision/qwen4-35b-a3b.md#ms-experts) (`--kv k8v5 --spec 8 --max-context 393216 --vram-reserve-mib 2600 --resident-experts`, mean of two runs): the MTP 187 tok/s conversation, 221 structured output, 163 prose; DFlash 2 (`--drafter dflash2`) 182, 336 and 147. Prompt read with `--kv int8 --max-context 66661`: 4,196 t/s at 16K and 4,480 at 64K; with the flags above, 3,508 and 3,698.
