@@ -1,6 +1,6 @@
 // tests/models/qwen4exp/prefill/gdn_heads_parity.cpp - the prompt GDN kernels at 32 value heads against the same kernels
 // at 48. Value heads are independent (head h reads key head h % 16), so a 32-head run must give, bit for bit, the first
-// 32 heads of a 48-head run on the same inputs: conv rows, gates, the recurrence's output norm and the final state.
+// 32 heads of a 48-head run on the same inputs: the conv history, gates, the recurrence's output norm and the final state.
 // Usage: gdn_heads_parity
 #include "basalt/kernels/gdn_prompt.hpp"
 
@@ -32,7 +32,7 @@ template <class X> std::vector<X> down(const X* d, size_t n) {
 }
 
 struct Out {
-    std::vector<float> h, gate, beta, state, hist;
+    std::vector<float> gate, beta, state, hist;
     std::vector<uint16_t> y16;
 };
 
@@ -40,24 +40,22 @@ Out run(int hv, const std::vector<float>& qkv, const std::vector<float>& hist, c
         const std::vector<float>& ab, const std::vector<float>& dt, const std::vector<float>& a,
         const std::vector<float>& z, const std::vector<float>& state, const std::vector<float>& gamma) {
     float *dq = up(qkv), *dhist = up(hist), *dw = up(w), *dab = up(ab), *ddt = up(dt), *da = up(a), *dz = up(z),
-          *dst = up(state), *dg = up(gamma), *dh, *dgate, *dbeta, *dy;
+          *dst = up(state), *dg = up(gamma), *dgate, *dbeta;
     uint16_t* dy16;
-    void* work;
-    cudaMalloc((void**) &dh, (size_t) T * C(hv) * 4);
+    void *work, *dy;
     cudaMalloc((void**) &dgate, (size_t) T * hv * 4);
     cudaMalloc((void**) &dbeta, (size_t) T * hv * 4);
-    cudaMalloc((void**) &dy, (size_t) T * hv * S * 4);
+    cudaMalloc(&dy, (size_t) T * hv * S * 2);
     cudaMalloc((void**) &dy16, (size_t) T * hv * S * 2);
     cudaMalloc(&work, basalt::kernels::gdn_work_bytes(T, hv));
     basalt::kernels::gdn_gates(dab, ddt, da, dgate, dbeta, T, nullptr, hv);
-    basalt::kernels::gdn_conv(dhist, dq, dw, dh, T, nullptr, hv);
-    basalt::kernels::gdn_recurrence(dst, dh, dgate, dbeta, dz, dg, EPS, work, dy, dy16, T, nullptr,
+    basalt::kernels::gdn_recurrence(dst, dhist, dq, dw, dgate, dbeta, dz, dg, EPS, work, dy, dy16, T, nullptr,
                                     basalt::kernels::GdnGate::Sigmoid, nullptr, nullptr, nullptr, hv);
     cudaDeviceSynchronize();
-    Out o{down(dh, (size_t) T * C(hv)), down(dgate, (size_t) T * hv), down(dbeta, (size_t) T * hv),
+    Out o{down(dgate, (size_t) T * hv), down(dbeta, (size_t) T * hv),
           down(dst, state.size()), down(dhist, hist.size()), down(dy16, (size_t) T * hv * S)};
     for (void* p : {(void*) dq, (void*) dhist, (void*) dw, (void*) dab, (void*) ddt, (void*) da, (void*) dz, (void*) dst,
-                    (void*) dg, (void*) dh, (void*) dgate, (void*) dbeta, (void*) dy, (void*) dy16, work})
+                    (void*) dg, (void*) dgate, (void*) dbeta, dy, (void*) dy16, work})
         cudaFree(p);
     return o;
 }
@@ -104,7 +102,6 @@ int main() {
                           std::vector<float>(w.begin(), w.begin() + (size_t) C(h) * 4), ab32,
                           std::vector<float>(dt.begin(), dt.begin() + h), std::vector<float>(a.begin(), a.begin() + h),
                           cols(z, T, (size_t) H * S, (size_t) h * S), cols(state, S, (size_t) H * S, (size_t) h * S), gamma);
-    same("conv rows", small.h, cols(big.h, T, C(H), C(h)));
     same("conv history", small.hist, std::vector<float>(big.hist.begin(), big.hist.begin() + (size_t) C(h) * 3));
     same("gates", small.gate, cols(big.gate, T, H, h));
     same("betas", small.beta, cols(big.beta, T, H, h));

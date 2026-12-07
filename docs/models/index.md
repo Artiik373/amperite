@@ -34,8 +34,6 @@ Ampere.
 
 GigaChat4-37B-A4B has its architecture and kernels in the tree but does not run yet ([status](gigachat4.md)).
 
-Qwen4-35B-A3B and transformers' other Qwen4-MoE widths run on the `qwen4exp` architecture; the [Qwen4-MoE page](qwen4-moe.md) says what is checked at each width.
-
 GLM-5.3-Flash (`glm5next`) is KDA blocks with sparse-MLA between them and an expert tier of its own; what it
 answers and what it does not is on its [page](glm-5-3-flash.md), in
 [Not measured](glm-5-3-flash.md#not-measured) - including its number in the [BF16 gate](../precision/quality.md) next to

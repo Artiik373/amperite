@@ -31,6 +31,7 @@ namespace {
 
 constexpr int HC = 4;                // streams
 constexpr int MAXT = 8;
+constexpr int kHcMaxWindow = 256;    // tokens of a window the read tiles
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int NRT = 81;              // router items: the experts split over this many CTAs
@@ -130,7 +131,7 @@ __device__ __forceinline__ bool up_q8_inline(const HcFusedArgs& a, int c0, int n
 
 // A read without a router that writes xq: per q8_1 block of a token row, the columns of the up slices done so far
 // (the slice that completes a block quantizes it for every token and zeroes its count)
-__device__ unsigned g_hc_q8cnt[4][MAX_N / 32];
+__device__ unsigned g_hc_q8cnt[kHcMaxWindow / MAXT][MAX_N / 32];   // per counter set (NSLOT)
 
 // The up slice's mixed columns are written: count them per q8_1 block, and the slice that completes a block writes its
 // q8_1 rows (on the stored values: the same bits as native_quantize_q8_1).
@@ -166,8 +167,9 @@ struct alignas(256) HcCtr {
 struct HcSync {
     HcCtr q, down, up, exit, epoch;
 };
-// consecutive reads take different counter sets: a read's CTAs claim work before the previous kernel is done
-constexpr int NSLOT = 4;
+// consecutive reads (and a wide window's tiles) take different counter sets: a read's CTAs claim work before the
+// previous kernel is done
+constexpr int NSLOT = kHcMaxWindow / MAXT;
 __device__ HcSync g_hc_sync[NSLOT];
 static_assert(sizeof(g_hc_q8cnt) / sizeof(g_hc_q8cnt[0]) == NSLOT, "a q8_1 count set per counter set");
 
@@ -177,7 +179,9 @@ struct HcLaunch {
     int slot;        // counter set
     int nu;          // up slices (0: every CTA past the down items)
     unsigned long long* dbg;   // bench only: per-CTA phase times [nb][16]
-    int early;       // 1: the next kernel let in at the start
+    int early;       // 1: the next kernel let in at the start; 2: once the previous kernel is done
+    int chain;       // a later tile of a wide window: no wait at the start (the first tile's wait covers the kernel
+                     // before the read), the previous tile awaited at the end instead
     float* cnp;      // [MAXT][CN_HS][CN_ROWS] the down items' dot products
     float* cns;      // [MAXT][CN_HS] the half-streams' sums of squares
     float* t10_dummy;                      // [NE] fixed logits for the top-10's dry run
@@ -328,7 +332,42 @@ __device__ __forceinline__ float warp_sum16(float (&v)[16], int lane) {
     return v[0] + __shfl_xor_sync(0xffffffffu, v[0], 1);
 }
 
-__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
+// the combine's operations as its fast-math build emits them (flush-to-zero, each rounded)
+__device__ __forceinline__ float cb_mul(float a, float b) { float d; asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b)); return d; }
+__device__ __forceinline__ float cb_fma(float a, float b, float c) { float d; asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(d) : "f"(a), "f"(b), "f"(c)); return d; }
+__device__ __forceinline__ float cb_add(float a, float b) { float d; asm("add.rn.ftz.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b)); return d; }
+// token k's previous write at element e (of n_embd): bo_prev, or the routed experts' combine formed here
+// (CB: a one-token read, the only one the combine is left to; a wider read's code carries no combine)
+template <bool CB, int N>
+__device__ __forceinline__ float bo_at(const HcFusedArgs& a, int k, int e) {
+    if (!CB || a.c_parts == nullptr) return a.bo_prev[(size_t) k * N + e];
+    const float* p = a.c_parts + (size_t) k * a.c_k * N + e;
+    const float* w = a.c_w + k * a.c_k;
+    float s = cb_mul(p[0], w[0]);
+    for (int j = 1; j < a.c_k; ++j) s = cb_fma(p[(size_t) j * N], w[j], s);
+    if (a.c_shared != nullptr) s = cb_add(s, a.c_shared[(size_t) k * N + e]);
+    return s;
+}
+template <bool CB, int N>
+__device__ __forceinline__ float4 bo_at4(const HcFusedArgs& a, int k, int e) {
+    if (!CB || a.c_parts == nullptr) return *reinterpret_cast<const float4*>(a.bo_prev + (size_t) k * N + e);
+    const float* p = a.c_parts + (size_t) k * a.c_k * N + e;
+    const float* w = a.c_w + k * a.c_k;
+    float4 v = *reinterpret_cast<const float4*>(p);
+    float w0 = w[0];
+    float4 s = make_float4(cb_mul(v.x, w0), cb_mul(v.y, w0), cb_mul(v.z, w0), cb_mul(v.w, w0));
+    for (int j = 1; j < a.c_k; ++j) {
+        v = *reinterpret_cast<const float4*>(p + (size_t) j * N);
+        const float wj = w[j];
+        s = make_float4(cb_fma(v.x, wj, s.x), cb_fma(v.y, wj, s.y), cb_fma(v.z, wj, s.z), cb_fma(v.w, wj, s.w));
+    }
+    if (a.c_shared != nullptr) {
+        v = *reinterpret_cast<const float4*>(a.c_shared + (size_t) k * N + e);
+        s = make_float4(cb_add(s.x, v.x), cb_add(s.y, v.y), cb_add(s.z, v.z), cb_add(s.w, v.w));
+    }
+    return s;
+}
 // 8-bit weights: int8 with one f16 scale per G8 consecutive values of a row
 __device__ __forceinline__ float h2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
 // four int8 as floats, exactly: q + 128 as the low byte of 2^23 + (q + 128), less 2^23 + 128
@@ -418,8 +457,7 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
 #pragma unroll
         for (int k = 0; k < T; ++k) {
             r[k][j] = in ? *reinterpret_cast<const float4*>(a.R + (size_t) k * Cfg::D + hs * Cfg::CN_W + e) : make_float4(0.f, 0.f, 0.f, 0.f);
-            bb[k][j] = in && a.apply ? *reinterpret_cast<const float4*>(a.bo_prev + (size_t) k * Cfg::N + (hs & 1) * Cfg::CN_W + e)
-                                     : make_float4(0.f, 0.f, 0.f, 0.f);
+            bb[k][j] = in && a.apply ? bo_at4<T == 1, Cfg::N>(a, k, (hs & 1) * Cfg::CN_W + e) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
     }
     float4* X = reinterpret_cast<float4*>(smem + Cfg::CN_XOFF);
@@ -614,7 +652,7 @@ __device__ void hc_up_pre(const HcFusedArgs& a, UpSlice sl, int tid, char* smem)
         const int k = idx / (HC * nc), rem = idx - k * HC * nc, c = rem / nc, dd = rem - c * nc;
         const int i = c * Cfg::N + sl.c0 + dd;
         float rv = a.R[(size_t) k * Cfg::D + i];
-        if (a.apply) rv = fmaf(a.bo_prev[(size_t) k * Cfg::N + sl.c0 + dd], 2.0f * sigmoidf_(a.inj_prev[k * HC + c] / (float) HC), rv);
+        if (a.apply) rv = fmaf(bo_at<T == 1, Cfg::N>(a, k, sl.c0 + dd), 2.0f * sigmoidf_(a.inj_prev[k * HC + c] / (float) HC), rv);
         u.rp[idx] = rv;
         u.px[idx] = rv * a.w_norm[i];
     }
@@ -975,8 +1013,9 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
         cn_issue<Cfg>(a, item, tid, smem);
         staged = true;
     }
-    if (L.early) pdl_launch_dependents();
-    pdl_wait();
+    if (L.early == 1) pdl_launch_dependents();
+    if (!L.chain) pdl_wait();
+    if (L.early == 2) pdl_launch_dependents();
     stamp<DBG>(dbg, b, 1, tid);
     while (item < it.end) {
         if (item < it.up) {
@@ -1104,6 +1143,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             if (hi16 > lo16) prefetch_l2((const char*) a.pf[r] + lo16 * 16, (hi16 - lo16) * 16);
         }
     }
+    if (L.chain) pdl_wait();   // done only once the tiles before it are (the read's end is its last tile's)
     stamp<DBG>(dbg, b, 7, tid);
     if (tid == 0) {
         __threadfence();
@@ -1399,14 +1439,15 @@ void hc_fused_init() { (void) dev_info(); }
 
 void hc_fused_set_debug(unsigned long long* dbg) { g_dbg = dbg; }
 
-void hc_fused_read(const HcFusedArgs& a, void* stream) {
+// chain: a later tile of a wide window (HcLaunch::chain); early_after: the next tile let in once this one waited
+static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = false, bool early_after = false) {
     const DevInfo& d = dev_info();
     if (!d.ok || !hc_fused_shape_ok(a.n_embd, a.hc_lr, a.n_expert, a.k) || a.T < 1 || a.T > MAXT || !a.R || !a.R_out ||
         !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs || !a.mixed || !a.xn || (a.w_inject && !a.inject_out) ||
         (a.apply && (!a.bo_prev || !a.inj_prev)) || (a.w_router && (!a.logits || !a.ids || !a.weights)) ||
         (a.apply && a.inj_prev == a.inject_out) || (a.pub_ctr && (!a.w_router || !a.xq)) ||
         (a.w_gate_sh && (!a.w_router || !a.gate_sh || (reinterpret_cast<uintptr_t>(a.w_gate_sh) & 15u) != 0)) ||
-        (a.xq_sh && !a.w_router)) {
+        (a.xq_sh && !a.w_router) || (a.c_parts && (a.T != 1 || !a.apply || !a.c_w || a.c_k < 1 || a.c_k > 16))) {
         basalt::log::error("basalt", "hc_fused_read: invalid arguments or unsupported device");
         std::exit(1);
     }
@@ -1419,7 +1460,8 @@ void hc_fused_read(const HcFusedArgs& a, void* stream) {
     L.dbg = g_dbg;
     L.t10_dummy = d.t10;
     L.t10_scratch = d.t10 + MAX_NE;
-    L.early = a.next_early ? 1 : 0;
+    L.early = early_after ? 2 : a.next_early ? 1 : 0;
+    L.chain = chain ? 1 : 0;
     // the 8-bit copies of the matrices; the prefetches then take the copies too
     {
         HcFusedArgs& h = L.a;
@@ -1453,6 +1495,49 @@ void hc_fused_read(const HcFusedArgs& a, void* stream) {
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "hc_fused_read: %s", cudaGetErrorString(e));
         std::exit(1);
+    }
+}
+
+void hc_fused_read(const HcFusedArgs& a, void* stream) {
+    if (a.i8_down != nullptr || a.i8_up != nullptr) {
+        basalt::log::error("basalt", "hc_fused_read: the int8-row form is not built here");
+        std::exit(1);
+    }
+    if (a.T <= MAXT) {
+        hc_fused_read_tile(a, stream);
+        return;
+    }
+    if (a.T > kHcMaxWindow || a.pub_ctr != nullptr || a.c_parts != nullptr) {
+        basalt::log::error("basalt", "hc_fused_read: a window of %d tokens%s", a.T, a.pub_ctr != nullptr ? " with published counts" : "");
+        std::exit(1);
+    }
+    const size_t N = (size_t) a.n_embd, D = HC * N, LR = (size_t) a.hc_lr, NE = (size_t) a.n_expert, KT = (size_t) a.k;
+    for (int t0 = 0; t0 < a.T; t0 += MAXT) {
+        const int m = std::min(MAXT, a.T - t0);
+        const bool last = t0 + m >= a.T;
+        HcFusedArgs b = a;
+        b.T = m;
+        auto at = [&](auto*& p, size_t per) { if (p != nullptr) p += (size_t) t0 * per; };
+        at(b.R, D);
+        at(b.R_out, D);
+        at(b.bo_prev, N);
+        at(b.inj_prev, (size_t) HC);
+        at(b.lo, LR);
+        at(b.rs, (size_t) HC);
+        at(b.inject_out, (size_t) HC);
+        at(b.mixed, N);
+        at(b.xn, D);
+        at(b.logits, NE);
+        at(b.ids, KT);
+        at(b.weights, KT);
+        at(b.gate_sh, (size_t) 1);
+        if (b.xq != nullptr) b.xq = (char*) b.xq + (size_t) t0 * (N / 32) * sizeof(HcQ81);
+        if (b.xq_sh != nullptr) b.xq_sh = (char*) b.xq_sh + (size_t) t0 * (N / 32) * sizeof(HcQ81);
+        // the tiles run side by side: each lets the next one in (the first once the kernel before the read is done)
+        b.next_early = last ? a.next_early : t0 > 0;
+        if (!last)
+            for (int r = 0; r < 4; ++r) { b.pf[r] = nullptr; b.pf_bytes[r] = 0; }
+        hc_fused_read_tile(b, stream, t0 > 0, t0 == 0);
     }
 }
 

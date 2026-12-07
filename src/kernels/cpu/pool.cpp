@@ -2,6 +2,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/window_clock.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -739,6 +740,8 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     pend_tasks_ = 0;
     batch_held_.store(true, std::memory_order_release);
     if (n > kMaxSplitMulti) {
+        // the whole layer runs here (no start/finish split), so this is where the host drains its share
+        core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
         run_split_multi_native_locked(f, jobs, n);
         batch_held_.store(false, std::memory_order_release);
         batch_gate_.release();
@@ -778,8 +781,10 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
 
 void ExpertPool::finish_split_multi_native() {
     // Only the driver whose start_split_multi_native returned true should call finish: pend_tasks_ is read under that
-    // hold, and batch_held_ guards against a stray unshared finish releasing nothing.
+    // hold, and batch_held_ guards against a stray unshared finish releasing nothing.  The timer sits below that
+    // check: a stray finish holds nothing and must time nothing.
     if (!batch_held_.load(std::memory_order_acquire)) return;
+    core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
     if (pend_tasks_ > 0) {
         drain(-1, pend_epoch_);
         wait_done(pend_tasks_);
@@ -796,6 +801,7 @@ void ExpertPool::finish_split_multi_native() {
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
+    core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
     batch_gate_.acquire();   // one batch at a time, whoever drives the pool
     run_split_multi_native_locked(f, jobs, n);
     batch_gate_.release();

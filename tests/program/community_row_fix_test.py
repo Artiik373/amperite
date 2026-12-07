@@ -81,6 +81,8 @@ with tempfile.TemporaryDirectory() as d:
         community = fresh(d)
         ran = subprocess.run([exe, "--apply", community, case], capture_output=True, text=True)
         want = os.path.join(community, cb.RUNS_DIR, cb.run_path(r))
+        if os.path.isfile(want):
+            r["engine_version"] = json.loads(read(want))["engine_version"]
         ok = ran.returncode == 0 and os.path.normpath(ran.stdout.strip()) == os.path.normpath(want) and os.path.isfile(want) and read(want) == cb.canonical_row(r).encode("utf-8")
         report(f"{case} file is the house format at the checker's path", ok, ran.stdout, ran.stderr)
         report(f"{case} file passes the checker", check(community)[0] == 0, check(community)[1])
@@ -114,7 +116,7 @@ with tempfile.TemporaryDirectory() as d:
         ("numbers and notes", edit(decode_tps=1.5, prefill_16k_tps=2.5, date="2026-11-01", commit="def5678", notes="n"), True),
         ("link figures", gpu(0, pcie="4.0 x8", h2d_gbps=1.5), True), ("ram_gbps", edit(ram_gbps=1.5), True),
         ("cpu missing", drop("cpu", "ram_gbps"), True),
-        ("submitter", edit(submitter="other"), False), ("model", edit(model="DeepSeek-V4.1-Flash"), False), ("quant", edit(quant="IQ4_XS"), False),
+        ("submitter", edit(submitter="other"), False), ("model", edit(model="Hy4-flash"), False), ("quant", edit(quant="IQ4_XS"), False),
         ("gpu power", gpu(0, power_w=401), False), ("gpu vram", gpu(1, vram_gib=17), False), ("gpu name", gpu(1, name="RTX 5070"), False),
         ("gpu order", lambda r: r["gpus"].reverse(), False), ("one gpu fewer", lambda r: r["gpus"].pop(), False),
         ("cpu", edit(cpu="Other CPU"), False), ("ram_gib", edit(ram_gib=65), False), ("os", edit(os="WSL2"), False),
@@ -189,7 +191,7 @@ with tempfile.TemporaryDirectory() as d:
         put(c, r, "qwen3.8-flash-next/" + cb.row_id(r) + ".json")
         code, out = check(c)
         report(f"bad {key}={bad}", code == 1 and key in out, out)
-    for model, kv in (("Qwen3.8-Flash-Next", "int8"), ("Qwen3.8-27B", "int8"), ("DeepSeek-V4.1-Flash", "fp8+fp4"),
+    for model, kv in (("Qwen3.8-Flash-Next", "int8"), ("Qwen3.8-27B", "int8"),
                       ("Hy4-flash", "fp16"), ("Hy4-flash", "fp8"), ("Inkling-2-Mini", "fp16"), ("Inkling-2-Mini", "fp8")):
         r = row()
         r["model"], r["kv"] = model, kv

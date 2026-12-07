@@ -9,11 +9,11 @@ show the load: `load.percent` and `load.gib`, the GiB placed so far in one figur
 
 ## Concurrent requests
 
-A model whose slots come from its KV pool (Qwen3.6-35B-A3B, Qwen3.8-27B on one card or with a peer, Inkling 2 Mini,
-DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next) serves several requests at once with no setting, vLLM-style: it makes up to its most slots (64; DeepSeek 8)
-while the pool still holds one conversation of the whole `--max-context`, on one card or several alike, and admits a request when the
-pool backs its prompt. `--max-running N` caps the requests that run at once (vLLM's `max_num_seqs`); further requests wait in arrival
-order. Such a model refuses `--parallel`. One long agent session can hold most of the pool while short requests run beside it, and a
+A model of several slots runs one request at a time unless `--max-running N` (config `"max-running"`) asks for more, up to its most
+slots (64): vLLM's `max_num_seqs`. It makes the N slots from its KV pool while the pool still holds one conversation of the whole
+`--max-context`, on one card or several alike, and admits a request when the pool backs its prompt; further requests wait in arrival
+order. A start pays for the N it is given: the batch windows and the slots' shared buffers are sized for N slots' rows, so 8 slots
+reserve less than 64 and one slot reserves least (the start log's expert cache or KV pool line is larger by what that leaves). One long agent session can hold most of the pool while short requests run beside it, and a
 lone request reaches the whole context as a single slot does; the start log's `KV pool` line states the pool's size and the positions
 it holds. When the pool runs short, idle conversations move to the conversation cache first (the longest idle first), then a new request
 waits for a running one to end, and a running slot that cannot grow is preempted (its cells go to RAM and come back as they were).
@@ -26,7 +26,9 @@ elastically and keeps secondary slots dormant until first used, parking and trim
 ([Hy4-flash parallel slots](models/hy4-flash.md#parallel-slots)). Every slot can reach the whole `--max-context`; a request longer than
 that is refused with a 400 that names the length.
 
-Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
+Each slot keeps three checkpoints (end of the system prompt, last two turns), so requests that share a long system prompt read it once,
+and a turn that follows a client's side request in the same slot (a guess at the next message, sent with the chat so far) resumes
+from the turn before it.
 
 The engine tokenizes every prompt and matches it against what each slot holds. A reply the client sends back unchanged continues the
 slot's own tokens even when the model wrote it in other pieces than the tokenizer cuts the same bytes into (not with images).
@@ -123,8 +125,9 @@ The engine's own figures, which the server asks for with `STATS` once the engine
 - `/metrics` `engine`: `commit` (the build's), and `expert_slots`, the experts every card holds now (fewer while asleep).
 - `/metrics` `hardware`: each card's `sm_clock` and `mem_clock` (MHz), `throttle` (what holds the clocks down, empty for nothing),
   `expert_slots` and `h2d_gbps` (the host-to-device link as the start measured it; Flash-Next measures it, the other models
-  leave it out); `cpu_ccd` (the load of each group of cores that share an L3 cache), `ram_parts` (`experts` the engine holds in
-  RAM, `page_cache`, `other`; Linux only) and `disk_hist` (the read rate's last 60 s).
+  leave it out); `cpu_ccd` (the load of each group of cores that share an L3 cache), `ram_parts` (Linux only) and `disk_hist`
+  (the read rate's last 60 s). In `ram_parts`, `experts` (the expert weights held in RAM) and `other` add up to `ram_used`.
+  The separate `page_cache` reading can include memory the OS counts as available.
 - A Flash-Next peer card's `hardware.gpus[].peer_slots` reports allocated, mapped, in-flight and loaned expert slots at the
   last request boundary. An eviction can still be mapped, and a refill can own a slot before its mapping is published.
   `unaccounted` subtracts the union of mapped and transferring slots and the loaned slots from the allocation. The cumulative
@@ -246,7 +249,7 @@ images a request may name: [image sources](configuration/image-sources.md). An i
 
 ## Video
 
-With image input on, Qwen3.8-Flash-Next and Qwen3.8-27B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, and ERNIE-5.5-Flash do not). A user message names a video as it names an image, from
+With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, and ERNIE-5.5-Flash do not). A user message names a video as it names an image, from
 the same [sources](configuration/image-sources.md):
 
 | API | Part |

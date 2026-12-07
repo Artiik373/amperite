@@ -35,13 +35,13 @@ public:
     // The slots are state slots while the K/V backs from the elastic KV (the expert cache's tail gives way to cells as a
     // conversation grows): every slot costs its recurrent state and its first cells, and the cache is sized for one
     // conversation of the whole context.  A start whose K/V is not elastic (a layer split, --kv-resident, --vram-elastic,
-    // or a context the elastic base covers) holds every slot's cells whole: one slot, --max-running N for more.
-    int pool_slots(const program::CommonOptions& o) const override {
+    // or a context the elastic base covers) holds every slot's cells whole.
+    bool pooled_slots(const program::CommonOptions& o) const override {
         const size_t gb = o.gpu_mode.find_first_not_of(" \t"), ge = o.gpu_mode.find_last_not_of(" \t");
         const bool split = gb != std::string::npos && o.gpu_mode.compare(gb, ge - gb + 1, "split") == 0;   // (--gpu-mode, as given)
         const bool elastic = !split && o.kv_resident == 0 && !static_cast<const Options&>(o).vram_elastic &&
                              o.max_context > core::kElasticKvBaseBatch;
-        return elastic ? kernels::kMaxBatchSlots : 1;
+        return elastic;
     }
     // the prompt path lends the expert cache's tail and the CPU pool, which the windows use: a read owns the card
     bool reads_beside(const program::CommonOptions&) const override { return false; }
@@ -54,18 +54,6 @@ public:
     int quality_window() const override { return 0; }
 
     // Qwen4-35B-A3B is the 2048-wide shape with routed experts
-    const char* model_name(const core::Json& kv) const override {
-        const core::Json* w = kv.get("qwen4exp.embedding_length");
-        return w != nullptr && w->i64() == 2048 && kv.get("qwen4exp.expert_count") != nullptr ? "Qwen4-35B-A3B" : "Qwen3.8-Flash-Next";
-    }
-
-    // Qwen4-35B-A3B packs round the routed experts to NVFP4 (converted from BF16, RadixArk's NVFP4 or Qwen's FP8) and are
-    // often named without a format word
-    const char* community_quant(const core::Json& meta) const override {
-        const core::Json* kv = meta.get("gguf_kv");
-        return kv != nullptr && std::string(model_name(*kv)) == "Qwen4-35B-A3B" ? "NVFP4" : "";
-    }
-
     std::vector<model::SideTableSpec> side_tables(const model::ModelDesc&) const override {
         return {{model::SideTableSpec::Kind::Ple, "per_layer_token_embd.weight", 0, 0}};
     }

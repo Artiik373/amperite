@@ -52,6 +52,10 @@ Flash-Next pack; what differs:
   `#experts gguf 8 8 BYTES`: the experts are a GGUF-layout blob per expert (gate rows, up rows, down rows, all Q8_0 from the
   block's BF16), `BYTES` = 3 x 512 x 2048 / 32 x 34 = 3,342,336 each. `meta.mtp.expert_format` is `q8_0`.
 
+## Qwen4-35B-A3B pack
+
+Sections, the calibrated experts and the int8 dense copy: [Qwen4-35B-A3B pack](model-file/qwen4-35b-a3b.md). The published pack: [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt); how to run it: [guide](models/qwen4-35b-a3b.md).
+
 ## Hy4-flash NVFP4 pack
 
 The NVFP4 pack: [Hy4-flash packs](model-file/hy4-flash.md#hy4-flash-nvfp4-pack). The test pack from a Q4_K_M GGUF is on the same page.

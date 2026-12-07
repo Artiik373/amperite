@@ -83,15 +83,15 @@ Supported: **Hy4-flash**, **Qwen3.8-Flash-Next**, **Inkling 2 Mini**, plus upstr
 
 - Linux x86-64 with AVX2 (AVX-512 is used when present), or Windows 10 1903+ x64 ([platforms](docs/platforms.md)).
 - An NVIDIA Ampere (compute capability 8.6) GPU with CUDA 13.
-- CMake 3.24 or newer, GCC 13 or newer (Linux), Python 3.10 or newer, and enough system RAM for the experts that do not fit in VRAM.
+- CMake 3.24 or newer and Ninja, GCC 13 or newer (Linux), Python 3.12 or newer, and enough system RAM for the experts that do not fit in VRAM.
 
 ## Quick start
 
 ```sh
 git clone https://github.com/Artiik373/amperite && cd amperite
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=all
-cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
-                                        # Windows: add -G Ninja to the first line, from an x64 VS 2022 prompt ([platforms](docs/platforms.md#building-on-windows))
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=all
+cmake --build build                     # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
+                                        # Windows: from an x64 VS 2022 prompt ([platforms](docs/platforms.md#building-on-windows))
                                         # -DBASALT_MODELS is required: all, or a list such as "qwen4exp;inkling2" (from qwen4exp, hy4flash,
                                         # hy4, inkling2, gigachat4, ernie55, glm5next; [building](docs/building.md#building-only-some-models))
 pip install -r requirements.txt
@@ -194,7 +194,7 @@ Code:
 - [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp): quantization formats, kernels, the GBNF grammar engine and
   the Qwen pre-tokenizer, extracted into `src/` (MIT).
 - [Infernix](https://github.com/Wallawalla47/Infernix): ideas and code for the int8 prompt-attention kernel (Apache-2.0).
-- [ninfer](https://github.com/Neroued/ninfer): ideas for the video input (Apache-2.0).
+- [ninfer](https://github.com/Neroued/ninfer): ideas for the video input, and the FP8, int8 and expert kernels adapted from it (Apache-2.0).
 - [stb_image](https://github.com/nothings/stb) for image decoding, and [FFmpeg](https://ffmpeg.org) declarations for video.
 
 The licenses and the parts each project covers: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).

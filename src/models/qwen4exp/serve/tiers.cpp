@@ -457,8 +457,12 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
     for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
     std::vector<size_t> peer_takes;
     if (peer.valid()) {   // the peer tiers take the next most-routed CPU misses (not the ones moving to CUDA0)
+        // r0 is CUDA0 after the round: its victims are gone, so a peer copy of one is no second copy to drop
         std::vector<int32_t> r0 = host_res;
-        for (const XSwap& x : xq) r0[(size_t) x.layer * g.n_expert + x.in] = x.slot;
+        for (const XSwap& x : xq) {
+            r0[(size_t) x.layer * g.n_expert + x.in] = x.slot;
+            r0[(size_t) x.lout * g.n_expert + x.out] = basalt::core::kNotResident;
+        }
         std::string perr;
         if (!adapt_peers(r0, perr)) {
             basalt::log::error("basalt serve", "%s", perr.c_str());
@@ -498,7 +502,10 @@ bool QfnEngine::xq_advance(bool wait) {
     if (xq_stage == 1) {
         for (size_t i = 0; i < xq.size(); ++i) {
             const XSwap& x = xq[i];
-            if (x.xchg && !src.spare_land(x.lout, x.out, x.off, x.cap)) {
+            // a peer tier that dropped its own copy of the victim this round may have landed it in RAM first: the
+            // victim is in RAM then, and the place taken for it goes back
+            if (x.xchg && src.has_resident(x.lout, x.out)) src.spare_return(x.off, x.cap);
+            else if (x.xchg && !src.spare_land(x.lout, x.out, x.off, x.cap)) {
                 basalt::log::error("basalt serve", "an evicted expert has no RAM place (layer %d, expert %d)",
                              (int) x.lout, (int) x.out);
                 for (size_t j = i; j < xq.size(); ++j)
@@ -531,7 +538,10 @@ bool QfnEngine::xq_advance(bool wait) {
         }
         if (p2p) cudaEventRecord(p2p_ev, adapt_stream);
         const uint32_t* pw = nullptr;   // this round's landed words and number
-        xq_words = xq_pin != nullptr && ver.landed_ok();
+        // the landed words let a window use a swapped-in expert on the GPU the moment its own copy lands, which
+        // rounds differently from the CPU's: off, a swap's experts are used only from the step that lands them
+        constexpr bool kLandedWords = false;
+        xq_words = kLandedWords && xq_pin != nullptr && ver.landed_ok();
         if (xq_words) {
             ++xq_no;
             uint32_t* w = xq_pin + (size_t) (xq_no % kXqPinRounds) * (size_t) (g.n_layers + 1);

@@ -14,6 +14,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include <vector>
+#include <string>
 #include <future>
 
 namespace basalt::prefill {
@@ -220,6 +221,12 @@ struct Prefill::Run::Chunk::Experts::Group {
     // (`flush`), so no more than a group's entries are ever held back from the issuer.
     const bool group_gather = stream_all && use_mmq && lay.native &&
                               MMQ_GROUP <= mmq::kGatherGroupMax;
+    // The staged and resident walk's MMQ groups read their experts in place, through a table of matrix pointers
+    // (mmq::point_group), where no product reads a byte past a matrix's last row; a slot of the staging ring is given
+    // back after the group's down product.
+    const bool in_place = use_mmq && !stream_all && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
+                          mmq::read_past_bytes(mmq_gt, N) == 0 && mmq::read_past_bytes(mmq_ut, N) == 0 &&
+                          mmq::read_past_bytes(mmq_dt, FF) == 0;
     mmq::GatherGroup gg;
     int gg_slots[MMQ_GROUP];
     uint16_t gg_k[MMQ_GROUP] = {};   // a mixed MS layer: the gathered experts' packed ms_pack_k3 K

@@ -77,6 +77,20 @@ What the merge changes on sm_86. Numerics change on the paths marked so; none of
 | Inkling 2 DFlash 2 drafter | Not carried: its products are FP4 block-scaled MMA. A pack with it is refused at load; DSpark packs run as before. | None. |
 | Flash-Next peer prompt share | No 767-row cap for NVFP4 packs: every card reads NVFP4 through MMQ, so a peer takes up to 2,559 rows. | None (placement of rows only). |
 
+## Upstream Basalt 0.7.1 merge
+
+What the merge changes on sm_86. None of it is measured on Ampere yet.
+
+| Path | Change | Numerics |
+|---|---|---|
+| Qwen4exp fused hyper-connection read (`hc_fused`) | The cp.async read stays; upstream's window tiling (up to 256 rows), its dependent-launch points and its combine of `c_parts` inside the read are ported. The int8-row and FP8 (`hc_fp8`) forms are not carried. | Changed: the sigmoid uses `expf`, and `c_parts` sums in the read's order. |
+| Qwen4exp `dense_tc` | Upstream's split of a projection into row tiles, staged with cp.async; the wide int8-row kernels stay off. | Intended exact (same tiles, same sums); no parity run on sm_86. |
+| Qwen4exp GDN prompt | Upstream's recurrence with the conv fused in, BF16 qkv and z rows. | Changed: BF16 activations into the recurrence. |
+| Qwen4exp DFlash 2 head | Upstream's int8 head top-k is added beside the local Q8_0 screen; the pack's head form selects it. | Drafts may differ; the target verifies every token. |
+| Qwen4exp `dense_i8`, `hc_fp8` packs | Refused at load: both need bulk tensor copies. | None. |
+| Qwen4exp staged expert share | Kept: upstream removed it. | None against the earlier build. |
+| Prompt FP4 experts and dense rows | Not carried (FP4 block-scaled MMA). | None against the earlier build. |
+
 ## Prompt memory and peer execution
 
 Integer MMQ sizes intermediate buffers for all routed rows. Large NVFP4 prompt

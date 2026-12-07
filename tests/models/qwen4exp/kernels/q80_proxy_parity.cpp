@@ -101,8 +101,8 @@ int main(int argc, char** argv) {
     ck(cudaMalloc(&wgp, (size_t) nsub * rb), "wgp");
     ck(cudaMemcpyAsync(wp, w, hw.size(), cudaMemcpyDeviceToDevice, s), "wp copy");
     ck(cudaMemcpyAsync(wgp, wg, (size_t) nsub * rb, cudaMemcpyDeviceToDevice, s), "wgp copy");
-    k::q80p_pack(wp, rows, s);
-    k::q80p_pack(wgp, nsub, s);
+    k::q80p_pack(wp, n_in, rows, s);
+    k::q80p_pack(wgp, n_in, nsub, s);
     float* x = nullptr;
     void* xq = nullptr;
     float *y0 = nullptr, *y1 = nullptr, *y2 = nullptr;
@@ -347,7 +347,7 @@ int main(int argc, char** argv) {
         ck(cudaMemcpy(dm2, m2.data(), m2.size() * 4, cudaMemcpyHostToDevice), "dm2 up");
         ck(cudaMemcpy(dgm2, gm2.data(), gm2.size() * 4, cudaMemcpyHostToDevice), "dgm2 up");
         k::gather_rows((const uint8_t*) w2, (int64_t) rb2, dgm2, ns2, (uint8_t*) wg2, s);
-        k::q80p_pack(w2, r2, s, nin2);
+        k::q80p_pack(w2, nin2, r2, s);
         std::vector<float> hx2((size_t) nin2);
         for (auto& v : hx2) v = nd(rng);
         ck(cudaMemcpy(x2, hx2.data(), hx2.size() * 4, cudaMemcpyHostToDevice), "x2 up");

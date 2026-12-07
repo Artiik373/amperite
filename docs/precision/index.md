@@ -12,6 +12,9 @@ Each model has one page for what it computes in and what each rounding costs. Th
 - [Qwen3.8-Flash-Next](qwen38-flash-next.md): stages, prefill, the measured costs, drafting and the lossy flags.
 - [Flash-Next EXL3 packs](exl3.md): the expert format, kernel parity, and measured quality and speed.
 - [Qwen4-35B-A3B](qwen4-35b-a3b.md) (Amperite): the pack's roundings, the kernels at its shape, KLD against llama.cpp.
+- [Calibrated NVFP4 packs](calibrated-nvfp4.md): routed experts rounded against their inputs' statistics (weighted scales, GPTQ error
+  feedback, on the GPU), how to build one, and what it buys Qwen4-35B-A3B.
+- [Qwen3.8-27B](qwen38-27b.md): the dense stack's roundings and quality against its BF16 reference.
 - [Hy4-flash](hy4-flash.md): weights, stages, the attention caches, drafting, quality against its BF16 reference and the lossy
   routing flags.
 - [Inkling 2 Mini](inkling2.md): weights, stages, the attention caches and quality against its reference (the release with

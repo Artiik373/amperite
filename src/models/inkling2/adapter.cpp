@@ -51,12 +51,10 @@ public:
     // peer: the second card holds and computes experts the main card cannot (model.hpp peer_held); split: it runs the later layers (card_of)
     int max_slots() const override { return basalt::kernels::kWindowSegsMax; }   // segments of one batch window
     // an idle slot on the KV pool costs its counters alone
-    int pool_slots(const program::CommonOptions& o) const override { return o.kv_pool ? max_slots() : 1; }
+    bool pooled_slots(const program::CommonOptions& o) const override { return o.kv_pool; }
     // on two cards (a gpu-mode) a prompt reads alone (Session::prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
     program::GpuModes gpu_modes() const override { return {2, 2, 0}; }
-    const char* model_name(const core::Json&) const override { return "Inkling-2-Mini"; }
-    const char* community_quant(const core::Json&) const override { return "NVFP4"; }   // NVFP4 experts, Q8_0 dense
 
     // --kv: attention caches as fp16 (default), fp8, scaled int8 or nvfp4; --qsa-*: the QSA indexer; --spec, --draft-log: drafter windows
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {

@@ -5,7 +5,7 @@
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/head_proxy.cuh"
-#include "q80p.cuh"
+#include "basalt/kernels/q80p.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -82,16 +82,16 @@ __device__ __forceinline__ int q80_kb(int lane, int c) {
 }
 template <int B>
 __device__ __forceinline__ void q80_row_load(const uint8_t* __restrict__ w, int lane,
-                                             q80p::Quarter (&r)[q80p::Layout<B>::kNch]) {
+                                             q80p::Quarter (&r)[(B / 8)]) {
 #pragma unroll
-    for (int c = 0; c < q80p::Layout<B>::kNch; ++c)
+    for (int c = 0; c < (B / 8); ++c)
         r[c] = q80p::load_quarter<true, B>(w, q80_kb<B>(lane, c), lane % 4);
 }
 // xe: per q8_1 block b and word pair p (0..3), {q[2p], q[2p + 1], the block's scale as float}
 template <int B>
-__device__ __forceinline__ float q80_row_dot(const q80p::Quarter (&r)[q80p::Layout<B>::kNch],
+__device__ __forceinline__ float q80_row_dot(const q80p::Quarter (&r)[(B / 8)],
                                              const int4* __restrict__ xe, int lane) {
-    constexpr int kNch = q80p::Layout<B>::kNch;
+    constexpr int kNch = (B / 8);
     const int p = lane % 4;
     float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
@@ -130,7 +130,7 @@ __global__ void __launch_bounds__(512) q80_proxy_final_kernel(const uint8_t* __r
                                                               const float2* __restrict__ cand,
                                                               const float2* __restrict__ part, int* __restrict__ out_id,
                                                               float* __restrict__ out_prob, int by_map) {
-    constexpr int kNch = q80p::Layout<BPR>::kNch;
+    constexpr int kNch = (BPR / 8);
     __shared__ __align__(16) int4 xe[BPR * 4];
     __shared__ px::Final f;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -163,7 +163,8 @@ __global__ void __launch_bounds__(kRowWarps * WARP) q80_rows_kernel(const uint8_
                                                                      const int32_t* __restrict__ rows,
                                                                      const Q81Block* __restrict__ x,
                                                                      float* __restrict__ y, int n_out) {
-    using L = q80p::Layout<B>;
+    constexpr int kNch = B / 8;
+    constexpr size_t kRowBytes = (size_t) q80p::row_bytes(B);
     __shared__ __align__(16) int4 xe[B * 4];
     const int lane = threadIdx.x & 31, r = (int) blockIdx.x * kRowWarps + (int) (threadIdx.x >> 5);
     pdl_wait();
@@ -171,8 +172,8 @@ __global__ void __launch_bounds__(kRowWarps * WARP) q80_rows_kernel(const uint8_
     __syncthreads();
     if (r >= n_out) return;
     const int32_t id = rows[r];
-    q80p::Quarter cur[L::kNch];
-    q80_row_load<B>(w + (size_t) (id < 0 ? 0 : id) * L::kRowBytes, lane, cur);
+    q80p::Quarter cur[kNch];
+    q80_row_load<B>(w + (size_t) (id < 0 ? 0 : id) * kRowBytes, lane, cur);
     const float v = q80_row_dot<B>(cur, xe, lane);
     if (lane == 0) y[r] = v;
 }
@@ -228,6 +229,36 @@ void q80_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1,
         launch_pdl(q80_rows_kernel<80>, grid, dim3(kRowWarps * WARP), 0, (cudaStream_t) stream,
                    (const uint8_t*) weights, rows, (const Q81Block*) x_q8_1, y, n_out);
     check("q80_mmvq_rows");
+}
+
+namespace {
+__global__ void q80_to_q40_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, long long n_blocks) {
+    const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= n_blocks) return;
+    const uint8_t* in = src + b * 34;
+    uint8_t* out = dst + b * 18;
+    const float d8 = __half2float(*(const __half*) in);
+    const int8_t* q = (const int8_t*) (in + 2);
+    float amax = 0.0f, mx = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        const float v = d8 * (float) q[j];
+        if (fabsf(v) > amax) { amax = fabsf(v); mx = v; }
+    }
+    const float d = mx / -8.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    *(__half*) out = __float2half(d);
+    for (int j = 0; j < 16; ++j) {
+        const int x0 = min(15, (int) (d8 * (float) q[j] * id + 8.5f));
+        const int x1 = min(15, (int) (d8 * (float) q[j + 16] * id + 8.5f));
+        out[2 + j] = (uint8_t) (x0 | (x1 << 4));
+    }
+}
+}  // namespace
+
+void q80_to_q40(const void* q80, void* q40, int64_t n_blocks, void* stream) {
+    if (n_blocks <= 0) return;
+    q80_to_q40_kernel<<<(unsigned) ((n_blocks + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        (const uint8_t*) q80, (uint8_t*) q40, (long long) n_blocks);
 }
 
 }  // namespace basalt::kernels
