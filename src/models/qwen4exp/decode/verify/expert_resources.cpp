@@ -20,6 +20,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/log.hpp"
+#include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -31,6 +32,14 @@ namespace basalt::core {
 
 bool Verifier::tile_layer(int64_t l) const {
     if (!ar_on() || g_ == nullptr || g_->dense() || l < 0) return false;
+    // the tile path's kernels (expert_tma.cuh) are built on TMA, which needs sm_90+: older cards keep the grouped path
+    static const bool tma = [] {
+        int dev = 0, major = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        return major >= 9;
+    }();
+    if (!tma) return false;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native || (size_t) l >= lay.fmt.size()) return false;
     const auto& f = lay.fmt[(size_t) l];
