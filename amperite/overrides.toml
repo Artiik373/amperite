@@ -193,3 +193,8 @@ path = "src/prefill/q8_gemm.cu"
 kind = "twin"
 twin = "amperite/sm86/prefill/q8_gemm.cu"
 ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/kernels/cuda/fp4_cvt.cuh"
+kind = "patch"
+ported_from = "03718b9a0"
