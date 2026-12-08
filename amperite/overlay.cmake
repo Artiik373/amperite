@@ -1,9 +1,8 @@
-# Amperite's build hook. CMakePresets.json sets CMAKE_PROJECT_basalt_INCLUDE to this file, so CMake runs it right after
-# project(basalt) without any edit to Basalt's CMakeLists.txt. It schedules amperite_apply() for the end of the top
+# Amperite's build hook, included from the root CMakeLists.txt right after cmake/target_arch.cmake (one line, listed in
+# amperite/overrides.toml). It schedules amperite_apply() for the end of the top
 # CMakeLists.txt, when every target exists, to swap Basalt kernel sources for their sm_86 twins in amperite/sm86/.
 #
 # amperite/twins.cmake lists the swaps as  <basalt path> <twin path under amperite/sm86>  pairs in AMPERITE_TWINS.
-# It is empty until a kernel moves out of its Basalt file (plan step 3), so today this hook changes nothing.
 set(AMPERITE_ROOT ${CMAKE_CURRENT_LIST_DIR})
 include(${AMPERITE_ROOT}/twins.cmake)
 
@@ -20,6 +19,9 @@ function(amperite_apply)
     list(GET AMPERITE_TWINS ${_j} _twin)
     set(_orig_abs ${CMAKE_SOURCE_DIR}/${_orig})
     set(_twin_abs ${AMPERITE_ROOT}/sm86/${_twin})
+    if(NOT EXISTS ${_orig_abs})
+      message(FATAL_ERROR "amperite: ${_orig} in amperite/twins.cmake is not a file of this tree")
+    endif()
     if(NOT EXISTS ${_twin_abs})
       message(FATAL_ERROR "amperite: twin ${_twin_abs} for ${_orig} does not exist")
     endif()
@@ -44,8 +46,9 @@ function(amperite_apply)
         set(_swapped TRUE)
       endif()
     endforeach()
+    # a model left out of BASALT_MODELS compiles none of its sources: nothing to swap, not an error
     if(NOT _swapped)
-      message(FATAL_ERROR "amperite: no target compiles ${_orig}; its twin ${_twin} cannot replace it")
+      message(VERBOSE "amperite: no target compiles ${_orig} in this build; twin ${_twin} unused")
     endif()
   endforeach()
 endfunction()

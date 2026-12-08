@@ -11,6 +11,8 @@ if(WIN32 AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
 endif()
 project(basalt VERSION 0.2.1 LANGUAGES C CXX CUDA)
 include(cmake/target_arch.cmake)
+# Amperite: swaps Basalt kernel sources for their sm_86 twins (amperite/README.md)
+include(amperite/overlay.cmake)
 # The version reaches the sources that print it as a header (on the include path of the targets that hold them), not
 # as a definition on every compile command: a new version recompiles those sources alone.
 file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/basalt_version.h
