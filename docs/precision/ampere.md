@@ -87,7 +87,9 @@ What the merge changes on sm_86. None of it is measured on Ampere yet.
 | Qwen4exp `dense_tc` | Upstream's split of a projection into row tiles, staged with cp.async; the wide int8-row kernels stay off. | Intended exact (same tiles, same sums); no parity run on sm_86. |
 | Qwen4exp GDN prompt | Upstream's recurrence with the conv fused in, BF16 qkv and z rows. | Changed: BF16 activations into the recurrence. |
 | Qwen4exp DFlash 2 head | Upstream's int8 head top-k is added beside the local Q8_0 screen; the pack's head form selects it. | Drafts may differ; the target verifies every token. |
-| Qwen4exp `dense_i8`, `hc_fp8` packs | Refused at load: both need bulk tensor copies. | None. |
+| Qwen4exp `dense_i8` prompt products (`prefill::i8`) | A producer warp fills the same 128-byte-swizzled tiles with zero-filled `cp.async` and `mbarrier.test_wait`; TMA is gone. | None intended: the int8 MMA, its K order and the epilogue are unchanged; `i8_gemm_epilogue_test` matches a CPU reference bit for bit. |
+| Qwen4exp `hc_fp8` read, decode and verify (`hc_fp8_mix`) | CUDA-core kernels (combine and norm; down and inject in 8 K chunks summed in order; up and mix) replace the TMA and FP8-MMA chain; a verify window is one read. The fused 8-bit read (`hc_fused`) is off for these packs. | Changed: FP32 activations in place of E4M3 codes; `hc_fp8_mix_parity` is within 2.5e-6 of a double CPU reference, and a token's bits do not depend on its window. |
+| Qwen4exp `hc_fp8` prompt products | The E4M3 m16n8k32 product runs as two m16n8k16 f16 products on exactly converted codes (`e4m3_mma.cuh`), in the up-mix kernel and in a new 64x64 tile `fp8_a8_gemm_*`. | Changed sum order only (fp32 sums of exact products); `fp8_a8_gemm_test` is within 4e-6 of the sum of the products' magnitudes. |
 | Qwen4exp staged expert share | Kept: upstream removed it. | None against the earlier build. |
 | Prompt FP4 experts and dense rows | Not carried (FP4 block-scaled MMA). | None against the earlier build. |
 

@@ -1,7 +1,7 @@
-// include/basalt/kernels/fp8_gemm.hpp - row-scaled E4M3 activations times row-scaled E4M3 weights on the FP8 tensor
-// cores (W8A8): NInfer's TMA GEMM (Apache-2.0), shared by every model.  The device templates are in
-// include/basalt/kernels/fp8_tma/fp8_gemm.cuh for callers that fuse their own epilogue; these entry points cover the plain
-// projection.
+// include/basalt/kernels/fp8_gemm.hpp - row-scaled E4M3 activations times row-scaled E4M3 weights (W8A8), shared by
+// every model.  The plain projection (fp8_a8_gemm_*) runs on the FP16 tensor cores, every E4M3 value exact in FP16; the
+// SwiGLU and shared-down forms are NInfer's TMA GEMM (Apache-2.0, include/basalt/kernels/fp8_tma/fp8_gemm.cuh), sm_90
+// only.
 //
 // Layouts: activations x [tokens][k] E4M3 codes with one FP32 scale per token (x = codes * scale); weights w [rows][k]
 // E4M3 codes with one BF16 scale per row; y[token][row] = (x[token] . w[row]) * x_scale[token] * w_scale[row].

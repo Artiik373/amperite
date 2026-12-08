@@ -47,11 +47,11 @@ static_assert(kShapeCount == 3, "each shape has its own copy of this file's code
 #include "fused_gr_body.inc"
 #undef Q4_NS
 #undef Q4_SHAPE
-// the 2048-wide shape's matrices are the pack's FP8 rows (read by hc_fp8, NInfer's FP8 mix chain, one token at a time)
-// or its 8-bit copies (the copy of the body above)
-static void a3b_fp8_read(const FusedGrArgs& a, void* stream) {
+// the 2048-wide shape's matrices are the pack's FP8 rows (read by hc_fp8_mix) or its 8-bit copies (the copy of the body
+// above).  The FP8 read takes n tokens in one call (its bits do not depend on the window).
+static void a3b_fp8_read(const FusedGrArgs& a, int n, void* stream) {
     HcFusedArgs h;
-    h.T = 1;
+    h.T = n;
     h.n_embd = 2048;
     h.R = a.R;
     h.R_out = a.R_out != nullptr ? a.R_out : const_cast<float*>(a.R);
@@ -71,13 +71,29 @@ static void a3b_fp8_read(const FusedGrArgs& a, void* stream) {
     }
 }
 static void a3b_read(const FusedGrArgs& a, void* stream) {
-    if (hc_fp8_mix_has(a.w_down)) a3b_fp8_read(a, stream);
+    if (hc_fp8_mix_has(a.w_down)) a3b_fp8_read(a, 1, stream);
     else q4_a3b::fused_gr_read(a, stream);
+}
+// token t's rows at t times the FP8 read's strides from token 0's, with the same matrices and modes
+static bool a3b_rows_packed(const FusedGrArgs* a, int n_tok) {
+    constexpr int H = 2048, S = 4;
+    const auto at = [](const auto* p0, const auto* p, int64_t off) { return p0 == nullptr ? p == nullptr : p == p0 + off; };
+    for (int t = 1; t < n_tok; ++t) {
+        const FusedGrArgs &x = a[0], &y = a[t];
+        if (y.apply != x.apply || y.w_norm != x.w_norm || y.w_down != x.w_down || y.w_up != x.w_up ||
+            y.w_inject != x.w_inject || y.eps != x.eps || !at(x.R, y.R, (int64_t) t * H * S) ||
+            !at(x.R_out, y.R_out, (int64_t) t * H * S) || !at(x.bo_prev, y.bo_prev, (int64_t) t * H) ||
+            !at(x.inj_prev, y.inj_prev, (int64_t) t * S) || !at(x.inject_out, y.inject_out, (int64_t) t * S) ||
+            !at(x.mixed, y.mixed, (int64_t) t * H))
+            return false;
+    }
+    return true;
 }
 static void a3b_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                            int stamp_i0) {
     if (n_tok <= 0 || !hc_fp8_mix_has(a[0].w_down)) return q4_a3b::fused_gr_read_multi(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
-    for (int t = 0; t < n_tok; ++t) a3b_fp8_read(a[t], stream);
+    if (a3b_rows_packed(a, n_tok)) return a3b_fp8_read(a[0], n_tok, stream);
+    for (int t = 0; t < n_tok; ++t) a3b_fp8_read(a[t], 1, stream);
 }
 
 // the entry points, to the active shape's copy

@@ -61,10 +61,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // 8-bit copies (hc8)
         if (!basalt::core::hc_fp8_read(model_file, merr)) return fatal_start_error(o.model + ": " + merr);
         const bool hc_fp8 = basalt::core::hc_fp8_loaded();
-        // the FP8 hc read and the int8-row prompt GEMM take bulk tensor copies, which this build's devices lack
-        if (hc_fp8) return fatal_start_error(o.model + ": hc_fp8 section not supported on this build; convert without --hc-fp8");
-        if (model_file.meta().get("dense_i8") != nullptr)
-            return fatal_start_error(o.model + ": dense_i8 section not supported on this build; convert without --dense-i8");
         if (srcs.dense.empty() || srcs.dense_index.empty() || (!hc_fp8 && srcs.hc8.empty()) ||
             (!dense_pack && (srcs.experts.empty() || srcs.experts_layout.empty()))) {
             return fatal_start_error(o.model + (dense_pack ? " lacks the dense, dense.index or hc8 section"

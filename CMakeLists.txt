@@ -1707,6 +1707,10 @@ add_executable(hc_fused_parity tests/models/qwen4exp/kernels/hc_fused_parity.cpp
 target_include_directories(hc_fused_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(hc_fused_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME hc_fused_parity COMMAND hc_fused_parity 20 1 8 --check-only --stress 200)
+add_executable(hc_fp8_mix_parity tests/models/qwen4exp/kernels/hc_fp8_mix_parity.cpp)
+target_include_directories(hc_fp8_mix_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(hc_fp8_mix_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME hc_fp8_mix_parity COMMAND hc_fp8_mix_parity)
 add_executable(qsa_mid_parity tests/models/qwen4exp/kernels/qsa_mid_parity.cpp)
 target_include_directories(qsa_mid_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_mid_parity PRIVATE model_qwen4exp_kernels ggml_quants ${_gpu_runtime_target})
@@ -2500,16 +2504,29 @@ target_compile_options(model_qwen4exp_moe_fused PRIVATE $<$<COMPILE_LANGUAGE:CUD
 target_link_libraries(model_qwen4exp_moe_fused PUBLIC mmq ${_gpu_runtime_target})
 target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_moe_fused)
 endif()
-# a prompt chunk's products against int8 planes (per-128 block scales) on the int8 tensor cores (W8A8); the TMA GEMM
-# traps below sm_90 and its callers refuse first (a pack with dense_i8); quantize and the few-token product run here
+# a prompt chunk's products against int8 planes on the int8 tensor cores (W8A8), tiles loaded with cp.async
 add_library(prefill_i8 STATIC src/prefill/i8_gemm.cu)
 target_include_directories(prefill_i8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_i8 PUBLIC core ${_gpu_runtime_target})
-# NInfer's row-scaled E4M3 W8A8 GEMM (TMA and FP8 MMA: traps below sm_90); the device templates are
-# include/basalt/kernels/fp8_tma/*.cuh, used by the FP8 hyper-connection read (a pack with hc_fp8, refused first)
+if(BUILD_TESTING)
+  # every path the token count picks against each other and a CPU reference
+  add_executable(i8_gemm_epilogue_test tests/kernels/i8_gemm_epilogue_test.cpp)
+  target_link_libraries(i8_gemm_epilogue_test PRIVATE prefill_i8 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME i8_gemm_epilogue_test COMMAND i8_gemm_epilogue_test)
+  set_tests_properties(i8_gemm_epilogue_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+endif()
+# row-scaled E4M3 W8A8 products: the plain projection on the FP16 tensor cores (the prompt's hc down product); the
+# SwiGLU and shared-down forms are NInfer's TMA GEMM (include/basalt/kernels/fp8_tma/*.cuh), which traps below sm_90
 add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm.cu)
 target_include_directories(fp8_tma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(fp8_tma PUBLIC ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  # the plain projection against a CPU reference
+  add_executable(fp8_a8_gemm_test tests/kernels/fp8_a8_gemm_test.cpp)
+  target_link_libraries(fp8_a8_gemm_test PRIVATE fp8_tma ${_gpu_runtime_target})
+  basalt_gpu_test(NAME fp8_a8_gemm_test COMMAND fp8_a8_gemm_test)
+  set_tests_properties(fp8_a8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
 if(BUILD_TESTING)
   if(BASALT_MODEL_QWEN4EXP)
   # the fused int8 experts against a double-precision reference and the MMQ path (exit 77 without int8 tensor cores)

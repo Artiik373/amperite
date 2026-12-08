@@ -1,5 +1,6 @@
 #pragma once
 
+#include "basalt/core/model_file.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -55,8 +56,10 @@ struct Verifier::WindowRecorder {
     const bool dm = v_.tail_on() && (!v_.batch_rec_ || (v_.batch_dm_ && T <= v_.dm_rows_));   // the device-planned tail (one group; a batch window of more rows than it holds plans on the host)
     // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
     // L2 at its end
-    // the fused read: the widths hc_fused builds (Flash-Next's and the 2048-wide shape's)
-    const bool dec_hc = kernels::hc_fused_supported() && !g.dense() && kernels::hc_fused_shape_ok(g.n_embd, g.hc_lr, g.n_expert, ss.k);
+    // the fused read: the widths hc_fused builds (Flash-Next's and the 2048-wide shape's), on 8-bit copies; FP8 rows
+    // (hc_fp8) take fused_gr_read_multi's FP8 read
+    const bool dec_hc = kernels::hc_fused_supported() && !g.dense() && !basalt::core::hc_fp8_loaded() &&
+                        kernels::hc_fused_shape_ok(g.n_embd, g.hc_lr, g.n_expert, ss.k);
     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
     // is one of them or another plain kernel; never with the profile's stamps.
     const bool pdl = v_.pdl_rec_ && !v_.prof_on_;
