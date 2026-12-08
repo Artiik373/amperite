@@ -395,7 +395,7 @@ void grouped_ks(int k, float limit, const unsigned long long* grp_ptr, const int
 }  // namespace
 
 bool ms_expert_supported(int type, int64_t n_embd, int64_t n_ff) noexcept {
-    // grouped_k's geometries: Flash-Next's and Qwen4-35B-A3B's
+    // grouped_k's geometries: the two expert shapes the MS pack format is instantiated for
     return basalt::ms_expert_type((uint32_t) type) &&
            ((n_embd == 2560 && n_ff == 640) || (n_embd == 2048 && n_ff == 512));
 }
