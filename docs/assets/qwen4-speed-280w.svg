@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1012 518" style="background:#ffffff;font-family:Segoe UI,system-ui,-apple-system,sans-serif">
+  <text x="24" y="32" fill="#0f172a" font-size="18" font-weight="700">Qwen4-35B-A3B: Speed on RTX 3090 @ 280 W</text>
+  <text x="24" y="52" fill="#475569" font-size="12">basalt-bench --kv k8v5 --drafter dflash2 --spec 8 --seed 1 (bold = best in panel)</text>
+  <rect x="24" y="64" width="11" height="11" rx="2" fill="#64748b"/>
+  <text x="40" y="74" fill="#334155" font-size="11.5" font-weight="500">NVFP4 (280 W)</text>
+  <rect x="146.39999999999998" y="64" width="11" height="11" rx="2" fill="#0284c7"/>
+  <text x="162.39999999999998" y="74" fill="#334155" font-size="11.5" font-weight="500">MSv4 (280 W)</text>
+  <rect x="262.0" y="64" width="11" height="11" rx="2" fill="#7c3aed"/>
+  <text x="278.0" y="74" fill="#334155" font-size="11.5" font-weight="500">EXL3-24GB (280 W)</text>
+  <rect x="411.6" y="64" width="11" height="11" rx="2" fill="#059669"/>
+  <text x="427.6" y="74" fill="#334155" font-size="11.5" font-weight="500">EXL3-4.17bpw (280 W)</text>
+  <rect x="581.6" y="64" width="11" height="11" rx="2" fill="#d97706"/>
+  <text x="597.6" y="74" fill="#334155" font-size="11.5" font-weight="500">SAGE-REXL3 (280 W)</text>
+  <rect x="24" y="86" width="470" height="194" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="38" y="108" fill="#0f172a" font-size="12.5" font-weight="600">Decode: Conversation (tok/s, higher is better)</text>
+  <line x1="172.0" y1="118" x2="172.0" y2="258" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <line x1="228.5" y1="118" x2="228.5" y2="258" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <line x1="285.0" y1="118" x2="285.0" y2="258" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <line x1="341.5" y1="118" x2="341.5" y2="258" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <line x1="398.0" y1="118" x2="398.0" y2="258" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <text x="164" y="137" fill="#334155" font-size="11" text-anchor="end">NVFP4</text>
+  <rect x="172" y="125" width="193.3" height="17" rx="3" fill="#64748b"/>
+  <text x="372.3" y="137" fill="#0f172a" font-size="11" font-weight="700">158.2 t/s</text>
+  <text x="164" y="165" fill="#334155" font-size="11" text-anchor="end">MSv4</text>
+  <rect x="172" y="153" width="155.9" height="17" rx="3" fill="#0284c7"/>
+  <text x="334.9" y="165" fill="#475569" font-size="11" font-weight="500">127.6 t/s</text>
+  <text x="164" y="193" fill="#334155" font-size="11" text-anchor="end">EXL3-24GB</text>
+  <rect x="172" y="181" width="149.2" height="17" rx="3" fill="#7c3aed"/>
+  <text x="328.2" y="193" fill="#475569" font-size="11" font-weight="500">122.1 t/s</text>
+  <text x="164" y="221" fill="#334155" font-size="11" text-anchor="end">EXL3-4.17bpw</text>
+  <rect x="172" y="209" width="174.2" height="17" rx="3" fill="#059669"/>
+  <text x="353.2" y="221" fill="#475569" font-size="11" font-weight="500">142.6 t/s</text>
+  <text x="164" y="249" fill="#334155" font-size="11" text-anchor="end">SAGE-REXL3</text>
+  <rect x="172" y="237" width="166.8" height="17" rx="3" fill="#d97706"/>
+  <text x="345.8" y="249" fill="#475569" font-size="11" font-weight="500">136.5 t/s</text>
+  <rect x="518" y="86" width="470" height="194" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="532" y="108" fill="#0f172a" font-size="12.5" font-weight="600">Decode: Prose (tok/s, higher is better)</text>
+  <line x1="666.0" y1="118" x2="666.0" y2="258" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <line x1="722.5" y1="118" x2="722.5" y2="258" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <line x1="779.0" y1="118" x2="779.0" y2="258" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <line x1="835.5" y1="118" x2="835.5" y2="258" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <line x1="892.0" y1="118" x2="892.0" y2="258" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <text x="658" y="137" fill="#334155" font-size="11" text-anchor="end">NVFP4</text>
+  <rect x="666" y="125" width="172.1" height="17" rx="3" fill="#64748b"/>
+  <text x="845.1" y="137" fill="#475569" font-size="11" font-weight="500">118.0 t/s</text>
+  <text x="658" y="165" fill="#334155" font-size="11" text-anchor="end">MSv4</text>
+  <rect x="666" y="153" width="170.2" height="17" rx="3" fill="#0284c7"/>
+  <text x="843.2" y="165" fill="#475569" font-size="11" font-weight="500">116.7 t/s</text>
+  <text x="658" y="193" fill="#334155" font-size="11" text-anchor="end">EXL3-24GB</text>
+  <rect x="666" y="181" width="154.7" height="17" rx="3" fill="#7c3aed"/>
+  <text x="827.7" y="193" fill="#475569" font-size="11" font-weight="500">106.1 t/s</text>
+  <text x="658" y="221" fill="#334155" font-size="11" text-anchor="end">EXL3-4.17bpw</text>
+  <rect x="666" y="209" width="188.8" height="17" rx="3" fill="#059669"/>
+  <text x="861.8" y="221" fill="#0f172a" font-size="11" font-weight="700">129.5 t/s</text>
+  <text x="658" y="249" fill="#334155" font-size="11" text-anchor="end">SAGE-REXL3</text>
+  <rect x="666" y="237" width="171.9" height="17" rx="3" fill="#d97706"/>
+  <text x="844.9" y="249" fill="#475569" font-size="11" font-weight="500">117.9 t/s</text>
+  <rect x="24" y="300" width="470" height="194" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="38" y="322" fill="#0f172a" font-size="12.5" font-weight="600">Decode: Structured Output (tok/s, higher is better)</text>
+  <line x1="172.0" y1="332" x2="172.0" y2="472" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <line x1="228.5" y1="332" x2="228.5" y2="472" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <line x1="285.0" y1="332" x2="285.0" y2="472" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <line x1="341.5" y1="332" x2="341.5" y2="472" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <line x1="398.0" y1="332" x2="398.0" y2="472" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <text x="164" y="351" fill="#334155" font-size="11" text-anchor="end">NVFP4</text>
+  <rect x="172" y="339" width="191.7" height="17" rx="3" fill="#64748b"/>
+  <text x="370.7" y="351" fill="#0f172a" font-size="11" font-weight="700">292.6 t/s</text>
+  <text x="164" y="379" fill="#334155" font-size="11" text-anchor="end">MSv4</text>
+  <rect x="172" y="367" width="70.6" height="17" rx="3" fill="#0284c7"/>
+  <text x="249.6" y="379" fill="#475569" font-size="11" font-weight="500">107.7 t/s (8k cap)</text>
+  <text x="164" y="407" fill="#334155" font-size="11" text-anchor="end">EXL3-24GB</text>
+  <rect x="172" y="395" width="161.8" height="17" rx="3" fill="#7c3aed"/>
+  <text x="340.8" y="407" fill="#475569" font-size="11" font-weight="500">247.0 t/s</text>
+  <text x="164" y="435" fill="#334155" font-size="11" text-anchor="end">EXL3-4.17bpw</text>
+  <rect x="172" y="423" width="184.5" height="17" rx="3" fill="#059669"/>
+  <text x="363.5" y="435" fill="#475569" font-size="11" font-weight="500">281.6 t/s</text>
+  <text x="164" y="463" fill="#334155" font-size="11" text-anchor="end">SAGE-REXL3</text>
+  <rect x="172" y="451" width="168.2" height="17" rx="3" fill="#d97706"/>
+  <text x="347.2" y="463" fill="#475569" font-size="11" font-weight="500">256.7 t/s</text>
+  <rect x="518" y="300" width="470" height="194" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="532" y="322" fill="#0f172a" font-size="12.5" font-weight="600">Prefill: 16K Prompt (tok/s, higher is better)</text>
+  <line x1="666.0" y1="332" x2="666.0" y2="472" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <line x1="722.5" y1="332" x2="722.5" y2="472" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <line x1="779.0" y1="332" x2="779.0" y2="472" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <line x1="835.5" y1="332" x2="835.5" y2="472" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <line x1="892.0" y1="332" x2="892.0" y2="472" stroke="#e2e8f0" stroke-dasharray="2,2"/>
+  <text x="658" y="351" fill="#334155" font-size="11" text-anchor="end">NVFP4</text>
+  <rect x="666" y="339" width="197.0" height="17" rx="3" fill="#64748b"/>
+  <text x="870.0" y="351" fill="#0f172a" font-size="11" font-weight="700">3,007 t/s</text>
+  <text x="658" y="379" fill="#334155" font-size="11" text-anchor="end">MSv4</text>
+  <rect x="666" y="367" width="193.3" height="17" rx="3" fill="#0284c7"/>
+  <text x="866.3" y="379" fill="#475569" font-size="11" font-weight="500">2,951 t/s</text>
+  <text x="658" y="407" fill="#334155" font-size="11" text-anchor="end">EXL3-24GB</text>
+  <rect x="666" y="395" width="167.1" height="17" rx="3" fill="#7c3aed"/>
+  <text x="840.1" y="407" fill="#475569" font-size="11" font-weight="500">2,551 t/s</text>
+  <text x="658" y="435" fill="#334155" font-size="11" text-anchor="end">EXL3-4.17bpw</text>
+  <rect x="666" y="423" width="180.7" height="17" rx="3" fill="#059669"/>
+  <text x="853.7" y="435" fill="#475569" font-size="11" font-weight="500">2,759 t/s</text>
+  <text x="658" y="463" fill="#334155" font-size="11" text-anchor="end">SAGE-REXL3</text>
+  <rect x="666" y="451" width="170.0" height="17" rx="3" fill="#d97706"/>
+  <text x="843.0" y="463" fill="#475569" font-size="11" font-weight="500">2,595 t/s</text>
+</svg>

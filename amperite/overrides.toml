@@ -107,7 +107,7 @@ ported_from = "0a0f07ae"
 path = "src/models/qwen4exp/kernels/hc_fp8_mix.cu"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/kernels/hc_fp8_mix.cu"
-ported_from = "0a0f07ae"
+ported_from = "03718b9a0"
 
 [[file]]
 path = "src/models/qwen4exp/kernels/hc_fused.cu"
@@ -146,7 +146,7 @@ ported_from = "0a0f07ae"
 path = "src/prefill/i8_gemm.cu"
 kind = "twin"
 twin = "amperite/sm86/prefill/i8_gemm.cu"
-ported_from = "0a0f07ae"
+ported_from = "03718b9a0"
 
 [[file]]
 path = "src/prefill/mmq/mmq_common.cuh"
@@ -207,4 +207,10 @@ ported_from = "03718b9a0"
 [[file]]
 path = "src/platform/file.cpp"
 kind = "patch"   # upstream's absolute_path keeps "." in the result ("/dir/."), which fails its own path_utf8_test on Linux; fold "." and ".." lexically
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/kernels/cuda/fp8_gemm.cu"
+kind = "twin"
+twin = "amperite/sm86/kernels/cuda/fp8_gemm.cu"
 ported_from = "03718b9a0"

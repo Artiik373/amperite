@@ -59,3 +59,31 @@ Paired against the local BF16 reference (`--kv int8`, `--vram-reserve-mib 3000`,
 On one RTX 3090 at 350 W (`--kv k8v5 --spec 8 --drafter dflash2 --max-context 393216 --vram-reserve-mib 2600 --resident-experts`,
 best of 3): MS keeps all 40 expert layers in VRAM (NVFP4 swaps experts per token) and measures `3,609` vs `3,642` t/s on
 `pp16384`, `166.0` vs `173.8` t/s on `tg conv`, `312.3` vs `331.2` t/s on `tg struct`, and `144.9` vs `139.5` t/s on `tg prose`.
+
+## EXL3 packs
+
+Converted with `tools/convert/convert.py --exl3` on top of the NVFP4 pack's spine, drafters, and vision (`EXL3-24GB` uses `mcg` 4.00 bpw experts and the base `Q8_0` n-gram table; `EXL3-4.17bpw-h5-ng8` uses `mul1` experts and its 8-bpw `EXL3R_8` n-gram table). Paired against the local BF16 reference (`--kv int8 --vram-reserve-mib 3000`, `T=3`, RTX 3090):
+
+| Pack | Wiki2 (100 ch) KLD | Wiki2 top-1 | Wiki2 PPL | Chat (64 ch) KLD | Chat top-1 | Chat PPL | CJK (64 ch) KLD | CJK top-1 | CJK PPL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| NVFP4 (BF16 route) | 0.07315 | 89.11% | 7.5819 | 0.22988 | 88.33% | 8.8459 | 0.08105 | 90.88% | 5.1540 |
+| MSv4 | 0.05269 | 90.73% | 7.5327 | 0.20047 | 89.64% | 9.0031 | 0.06356 | 92.29% | 5.2476 |
+| EXL3-24GB (`mcg`) | 0.05492 | 90.69% | 7.5631 | 0.19955 | 89.22% | 9.0164 | 0.06334 | 92.15% | 5.2176 |
+| EXL3-4.17bpw-h5-ng8 (`mul1`) | 0.05657 | 90.05% | 7.5963 | 0.20251 | 89.13% | 9.0055 | 0.06625 | 92.03% | 5.1964 |
+| SAGE-REXL3-3.89bpw (`EXL3_MIX`) | 0.07072 | 89.16% | 7.5722 | 0.21524 | 88.69% | 9.0226 | 0.07714 | 91.01% | 5.1985 |
+
+Speed on one RTX 3090 at **280 W** (`basalt-bench -t conv,struct,prose -p 16384 --kv k8v5 --vram-reserve-mib 2600 --drafter dflash2 --spec 8 --seed 1`, single run):
+
+| Pack | `pp16384` (t/s) | `tg conv` (t/s) | `tg struct` (t/s) | `tg prose` (t/s) |
+| --- | ---: | ---: | ---: | ---: |
+| NVFP4 (BF16 route) | 3,007 | 158.2 | 292.6 | 118.0 |
+| MSv4 | 2,951 | 127.6 | 107.7 (hit 8192 cap) | 116.7 |
+| EXL3-24GB (`mcg`) | 2,551 | 122.1 | 247.0 | 106.1 |
+| EXL3-4.17bpw-h5-ng8 (`mul1`) | 2,759 | 142.6 | 281.6 | 129.5 |
+| SAGE-REXL3-3.89bpw (`EXL3_MIX`) | 2,595 | 136.5 | 256.7 | 117.9 |
+
+![Qwen4-35B-A3B quality vs BF16](../assets/qwen4-kld-quality.svg)
+
+![Qwen4-35B-A3B speed at 280 W](../assets/qwen4-speed-280w.svg)
+
+Regenerate or revise both charts from `tools/plot_qwen4_benchmarks.py`.

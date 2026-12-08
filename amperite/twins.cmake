@@ -7,6 +7,7 @@ set(AMPERITE_TWINS
   src/models/inkling2/kernels/ops.cu  models/inkling2/kernels/ops.cu
   src/models/inkling2/dspark.cpp  models/inkling2/dspark.cpp
   src/prefill/i8_gemm.cu  prefill/i8_gemm.cu
+  src/kernels/cuda/fp8_gemm.cu  kernels/cuda/fp8_gemm.cu
   src/prefill/fp4_dense.cu  prefill/fp4_dense.cu
   src/kernels/cuda/gdn_prompt.cu  kernels/cuda/gdn_prompt.cu
   src/models/qwen4exp/kernels/dec_moe_vram.cu  models/qwen4exp/kernels/dec_moe_vram.cu

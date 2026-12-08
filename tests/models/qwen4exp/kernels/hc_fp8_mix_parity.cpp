@@ -1,13 +1,16 @@
 // tests/models/qwen4exp/kernels/hc_fp8_mix_parity.cpp - the FP8 hyper-connection read (hc_fp8_mix_read) at its 2048-wide
 // shape on random E4M3 copies: every token's outputs (R_out, mixed, inject_out) have the same bits at every window
-// width 1..8 as in a window of its own, with the block output given as a row and as the routed experts' parts.  Prints
-// a checksum of all outputs, so two builds compare by it.
+// width 1..20 as in a window of its own, with the block output given as a row and as the routed experts' parts.  Prints
+// a checksum of all outputs, so two builds compare by it.  The widest window is also checked against a double-precision
+// CPU reference.
 //
 //     build/hc_fp8_mix_parity
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -17,7 +20,7 @@
 namespace K = basalt::kernels;
 
 namespace {
-constexpr int H = 2048, S = 4, KT = H * S, R = 256, TM = 8, CK = 3;
+constexpr int H = 2048, S = 4, KT = H * S, R = 256, TM = 20, CK = 3;   // TM: more than one 8-token tile
 
 template <class V>
 V* upload(const std::vector<V>& v) {
@@ -36,6 +39,19 @@ uint16_t bf16(float x) {
 struct Out {
     std::vector<float> r, mixed, inj;
 };
+
+double e4m3(uint8_t c) {
+    const int e = (c >> 3) & 15, m = c & 7;
+    const double v = e == 0 ? m * std::ldexp(1.0, -9) : (8 + m) * std::ldexp(1.0, e - 10);
+    return c & 0x80 ? -v : v;
+}
+float bff(uint16_t h) {
+    const uint32_t u = (uint32_t) h << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+double sig(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 }  // namespace
 
 int main() {
@@ -125,10 +141,77 @@ int main() {
             sum = (sum ^ u) * 1099511628211ull;
         }
     };
+    // the CPU reference in double: hc_fused.hpp's operations on the decoded copies
+    auto reference = [&](int mode, bool inject) {
+        Out o;
+        o.r.resize((size_t) TM * KT);
+        o.mixed.resize((size_t) TM * H);
+        o.inj.resize((size_t) TM * S);
+        std::vector<double> xn(KT), lo(R);
+        for (int t = 0; t < TM; ++t) {
+            for (int c = 0; c < S; ++c) {
+                const double gate = mode ? 2.0 * sig(inj[(size_t) t * S + c] / 4.0) : 0.0;
+                double ss = 0;
+                for (int d = 0; d < H; ++d) {
+                    double b = 0;
+                    if (mode == 1) b = bo[(size_t) t * H + d];
+                    if (mode == 2) {
+                        for (int j = 0; j < CK; ++j) b += (double) parts[((size_t) t * CK + j) * H + d] * cw[(size_t) t * CK + j];
+                        b += sh[(size_t) t * H + d];
+                    }
+                    const double x = Rin[(size_t) t * KT + c * H + d] + b * gate;
+                    o.r[(size_t) t * KT + c * H + d] = (float) x;
+                    xn[(size_t) c * H + d] = x;
+                    ss += x * x;
+                }
+                const double rs = 1.0 / std::sqrt(ss / H + 1e-6);
+                for (int d = 0; d < H; ++d) xn[(size_t) c * H + d] *= rs * gain[(size_t) c * H + d];
+            }
+            for (int k = 0; k < R; ++k) {
+                double s = 0;
+                for (int j = 0; j < KT; ++j) s += e4m3(dc[(size_t) k * KT + j]) * xn[j];
+                const double x = s * bff(ds[k]) / 4.0;
+                lo[k] = x * sig(x);
+            }
+            for (int c = 0; inject && c < S; ++c) {
+                double s = 0;
+                for (int j = 0; j < KT; ++j) s += (double) bff(wi[(size_t) c * KT + j]) * xn[j];
+                o.inj[(size_t) t * S + c] = (float) s;
+            }
+            for (int d = 0; d < H; ++d) {
+                double m = 0;
+                for (int c = 0; c < S; ++c) {
+                    const size_t row = (size_t) c * H + d;
+                    double s = 0;
+                    for (int k = 0; k < R; ++k) s += e4m3(uc[row * R + k]) * lo[k];
+                    m += xn[row] * sig(s * bff(us[row]));
+                }
+                o.mixed[(size_t) t * H + d] = (float) (m / S);
+            }
+        }
+        return o;
+    };
+    // the largest error relative to the largest reference value
+    auto rel = [](const std::vector<float>& got, const std::vector<float>& want) {
+        double e = 0, m = 0;
+        for (size_t i = 0; i < want.size(); ++i) {
+            e = std::max(e, (double) std::fabs(got[i] - want[i]));
+            m = std::max(m, (double) std::fabs(want[i]));
+        }
+        return m > 0 ? e / m : e;
+    };
     int bad = 0;
     for (int mode = 0; mode < 3; ++mode)
         for (int inject = 0; inject < 2; ++inject) {
             const Out wide = run(TM, mode, inject != 0);
+            {
+                const Out ref = reference(mode, inject != 0);
+                const double er = rel(wide.r, ref.r), em = rel(wide.mixed, ref.mixed), ei = inject ? rel(wide.inj, ref.inj) : 0.0;
+                const bool ok = er < 1e-6 && em < 1e-5 && ei < 1e-5;
+                bad += !ok;
+                std::printf("%s mode %d inject %d vs CPU: R %.2e mixed %.2e inject %.2e\n", ok ? "ok  " : "FAIL", mode, inject, er,
+                            em, ei);
+            }
             for (int T = 1; T <= TM; ++T) {
                 const Out o = run(T, mode, inject != 0);
                 mix(o.r, (size_t) T * KT);

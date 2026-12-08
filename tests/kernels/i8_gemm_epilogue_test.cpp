@@ -473,7 +473,27 @@ int main(int argc, char** argv) {
                     CK(cudaMemcpy(ha.data(), ya, ha.size() * 4, cudaMemcpyDeviceToHost));
                     CK(cudaMemcpy(hb.data(), yb, hb.size() * 2, cudaMemcpyDeviceToHost));
                     const int64_t cols = nseg == 2 ? ld : rows;
-                    if (!split && nseg == 1) ref = hs;
+                    if (!split && nseg == 1) {
+                        ref = hs;
+                        // the CPU reference on sampled tokens: the exact int32 dot, then (float) sum * s_token * s_row
+                        std::vector<int8_t> wq((size_t) rows * K), aq((size_t) T * K);
+                        std::vector<float> wsc(rows), asc(T);
+                        CK(cudaMemcpy(wq.data(), w, wq.size(), cudaMemcpyDeviceToHost));
+                        CK(cudaMemcpy(aq.data(), act, aq.size(), cudaMemcpyDeviceToHost));
+                        CK(cudaMemcpy(wsc.data(), i8::plane_scales(w, rows, K), rows * 4, cudaMemcpyDeviceToHost));
+                        CK(cudaMemcpy(asc.data(), i8::plane_scales(act, T, K), T * 4, cudaMemcpyDeviceToHost));
+                        int64_t diff_c = 0;
+                        for (int64_t t = 0; t < T; t += t + 97 < T ? 97 : std::max<int64_t>(T - 1 - t, 1))
+                            for (int64_t r = 0; r < rows; ++r) {
+                                int32_t s = 0;
+                                for (int64_t k = 0; k < K; ++k) s += (int32_t) wq[(size_t) (r * K + k)] * aq[(size_t) (t * K + k)];
+                                const float v = ((float) s * asc[(size_t) t]) * wsc[(size_t) r];
+                                diff_c += hs[(size_t) (t * ld + r)] != v;
+                            }
+                        if (diff_c) ++bad;
+                        std::printf("%s   rows %lld K %lld T %lld: %lld differ from the CPU reference\n", diff_c ? "FAIL" : "ok",
+                                    (long long) rows, (long long) K, (long long) T, (long long) diff_c);
+                    }
                     int64_t diff_b = 0, diff_a = 0, zero = 0, diff_w = 0;
                     for (int64_t t = 0; t < T; ++t)
                         for (int64_t r = 0; r < cols; ++r) {
