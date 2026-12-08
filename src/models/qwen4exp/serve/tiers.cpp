@@ -191,7 +191,7 @@ bool QfnEngine::adapt() {
     rank_swaps(false, cap, cap, 0);
     auto& swaps = ranked_swaps_;
     std::vector<int> staged_on;   // the devices whose adapt streams hold copies back (-1: CUDA0)
-    const auto copy_back = [&](int32_t layer, int32_t expert, int32_t slot, uint8_t* dst) -> bool {
+    const auto copy_back = [&](int32_t layer, int32_t /*expert*/, int32_t slot, uint8_t* dst) -> bool {
         const int stn = multi_gpu ? stage_of(layer) : 0;
         GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
         const basalt::core::OnDevice on(gs ? gs->dev : -1);
