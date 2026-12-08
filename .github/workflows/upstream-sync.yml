@@ -53,10 +53,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # The report is always in the run summary; the issue is a convenience and must not fail the run.
+          cat sync-out/report.md >> "$GITHUB_STEP_SUMMARY"
           title="Upstream sync has conflicts"
-          n=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
-          if [ -n "$n" ]; then
-            gh issue edit "$n" --body-file sync-out/report.md
-          else
-            gh issue create --title "$title" --body-file sync-out/report.md
-          fi
+          {
+            n=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+            if [ -n "$n" ]; then
+              gh issue edit "$n" --body-file sync-out/report.md
+            else
+              gh issue create --title "$title" --body-file sync-out/report.md
+            fi
+          } || echo "::warning::Could not open an issue (token lacks issues write); the conflict report is in the run summary."
