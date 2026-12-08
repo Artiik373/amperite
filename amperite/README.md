@@ -7,7 +7,8 @@ to Basalt files are listed, tracked against upstream, and (over time) moved out 
 | --- | --- |
 | `overrides.toml` | Basalt files Amperite changes, each with the Basalt commit it was last reconciled with |
 | `drift.py` | After a sync, lists listed files whose upstream copy changed since then; `--diff` shows what to port |
-| `overlay.cmake`, `twins.cmake` | Build hook: swaps a Basalt source for its sm_86 twin in `amperite/sm86/` (no swaps yet) |
+| `overlay.cmake`, `twins.cmake` | Build hook (included from the root `CMakeLists.txt`): swaps a Basalt source for its sm_86 twin in `amperite/sm86/` |
+| `sm86/` | The twins. `src/prefill/q8_gemm.cu` is the first: upstream's file stays untouched in `src/`, Amperite's is built instead |
 | `setup.sh` | One-time per clone: `upstream` remote, `merge=ours` driver for `README.md`, `rerere` |
 
 Build: `cmake --preset amperite && cmake --build --preset amperite` (needs CUDA 13 and an sm_86 card to run).

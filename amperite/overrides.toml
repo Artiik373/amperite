@@ -1,6 +1,8 @@
 # Basalt files that Amperite changes for sm_86, and the upstream Basalt commit each one was last reconciled with.
 # amperite/drift.py reads this: a file whose upstream copy changed after `ported_from` needs a look after each sync.
 #   patch          a small edit inside the Basalt file (a gate or an #else fallback); stays in place.
+#   twin           replaced at build time by amperite/sm86/<twin> (amperite/twins.cmake); the Basalt file stays as upstream
+#                  has it and is not compiled.
 #   twin-candidate a kernel Amperite rewrote; it should move to amperite/sm86/ as a replacement file (plan, step 3).
 
 [[file]]
@@ -171,4 +173,10 @@ ported_from = "0a0f07ae"
 [[file]]
 path = "tests/program/gpu_select_test.cpp"
 kind = "patch"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/prefill/q8_gemm.cu"
+kind = "twin"
+twin = "amperite/sm86/prefill/q8_gemm.cu"
 ported_from = "0a0f07ae"
