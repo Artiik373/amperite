@@ -330,7 +330,10 @@ bool absolute_path(const std::string& path, std::string& out) {
     std::error_code ec;
     const std::filesystem::path full = std::filesystem::absolute(std::filesystem::path(path), ec);
     if (ec) return false;
-    out = full.string();
+    // "." and ".." are folded away lexically (still no link followed), and no trailing separator is left behind
+    std::filesystem::path norm = full.lexically_normal();
+    if (!norm.has_filename() && norm.has_parent_path() && norm != norm.root_path()) norm = norm.parent_path();
+    out = norm.string();
     return !out.empty();
 }
 

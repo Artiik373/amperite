@@ -203,3 +203,8 @@ ported_from = "03718b9a0"
 path = "tests/core/loader_test.cpp"
 kind = "patch"   # upstream's cards_first test still expects the old "stages cuda0 ram" line; the loader prints "cuda0, ram"
 ported_from = "03718b9a0"
+
+[[file]]
+path = "src/platform/file.cpp"
+kind = "patch"   # upstream's absolute_path keeps "." in the result ("/dir/."), which fails its own path_utf8_test on Linux; fold "." and ".." lexically
+ported_from = "03718b9a0"
