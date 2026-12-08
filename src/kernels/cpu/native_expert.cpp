@@ -637,7 +637,6 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         ms_down_rows(f, blob, hq, nt, out, r0, r1);
         return;
     }
-    if (exl3_supported(f.d_type)) {
     if (exl3_supported(f.d_type) || stq_pair_supported(f.d_type)) {
         if (stq_pair_supported(f.d_type)) stq_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
         else exl3_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);

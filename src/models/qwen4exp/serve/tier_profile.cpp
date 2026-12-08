@@ -164,7 +164,7 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
         }
     };
     pair_up(want_main, host_res, holder, todo, fits_in(xcache));
-    struct Mv { int32_t slot, in, out; uint64_t off, cap; bool xchg; };
+    struct Mv { int32_t slot, in, out; uint64_t off; bool xchg; };
     std::vector<Mv> mv;
     int64_t moved = 0, kept = 0;
     for (int pass = 0; pass < 2 && !todo.empty(); ++pass) {   // an expert still resident somewhere waits a pass
@@ -174,7 +174,7 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
             mv.clear();
             auto return_spares = [&](size_t from) {
                 for (size_t idx = from; idx < mv.size(); ++idx)
-                    if (mv[idx].xchg) src.spare_return(mv[idx].off, mv[idx].cap);
+                    if (mv[idx].xchg) src.spare_return(mv[idx].out / g.n_expert, mv[idx].off);
             };
             for (; at < todo.size(); ++at) {
                 const auto [slot, in] = todo[at];
@@ -183,23 +183,23 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
                 const int64_t li = in / g.n_expert, ei = in % g.n_expert;
                 const bool xchg = out >= 0 && src.complement_ready() && src.has_resident(li, ei) &&
                                   !src.has_resident(out / g.n_expert, out % g.n_expert);
-                uint64_t off = 0, cap = 0;
+                uint64_t off = 0;
                 if (xchg) {
-                    uint8_t* dst = src.spare_take(out / g.n_expert, out % g.n_expert, off, cap);
+                    uint8_t* dst = src.spare_take(out / g.n_expert, off);
                     if (dst == nullptr) {
                         if (mv.empty()) { e = "PROBE adapt: no free RAM place for an evicted expert"; return false; }
                         break;
                     }
-                    if (cudaMemcpyAsync(dst, xcache.device_slot(slot), (size_t) src.blob_size(out / g.n_expert, out % g.n_expert),
+                    if (cudaMemcpyAsync(dst, xcache.device_slot(slot), (size_t) basalt::kernels::cpu::expert_layout().blob_size(out / g.n_expert, out % g.n_expert),
                                         cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
                         e = std::string("PROBE adapt: an eviction copy failed: ") + cudaGetErrorString(cudaGetLastError());
                         (void) cudaStreamSynchronize(adapt_stream);
-                        src.spare_return(off, cap);
+                        src.spare_return(out / g.n_expert, off);
                         return_spares(0);
                         return false;
                     }
                 }
-                mv.push_back({slot, in, out, off, cap, xchg});
+                mv.push_back({slot, in, out, off, xchg});
             }
             if (mv.empty()) break;
             if (cudaStreamSynchronize(adapt_stream) != cudaSuccess) {
@@ -211,7 +211,7 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
                 const Mv& m = mv[mi];
                 if (m.out < 0) continue;
                 const int64_t lo = m.out / g.n_expert, eo = m.out % g.n_expert;
-                if (m.xchg && !src.spare_land(lo, eo, m.off, m.cap)) {
+                if (m.xchg && !src.spare_land(lo, eo, m.off)) {
                     return_spares(mi);
                     e = "PROBE adapt: an evicted expert has no RAM place";
                     return false;
@@ -223,7 +223,7 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
             for (const Mv& m : mv) {
                 const int64_t li = m.in / g.n_expert;
                 const uint8_t* b = srcp->blob(li, m.in % g.n_expert);
-                if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(m.slot), b, (size_t) lay.expert_bytes(li, m.in % g.n_expert),
+                if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(m.slot), b, (size_t) lay.blob_size(li, m.in % g.n_expert),
                                                     cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
                     (void) cudaStreamSynchronize(adapt_stream);
                     res_upload();

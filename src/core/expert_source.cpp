@@ -7,6 +7,7 @@
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -301,7 +302,7 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
     }
     platform::MapOptions mo;
     mo.offset = experts.offset;
-    mo.bytes = want;
+    mo.bytes = have;
     mo.shared = true;
     std::string map_err;
     auto view_map = platform::MappedFile::open_ro(path, &map_err, mo);
@@ -317,7 +318,7 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
     blobs_ = (int64_t) blob_count;
     n_layers_ = n_layers;
     n_expert_ = n_expert;
-    mapped_bytes_ = want;
+    mapped_bytes_ = have;
     layer_offsets_ = std::move(layer_offsets);
     layer_blob_bytes_ = std::move(layer_blob_bytes);
     expert_bytes_ = std::move(expert_bytes);
@@ -371,6 +372,8 @@ void FileExpertSource::close() {
     staged_.clear();
     exchanges_ = 0;
     spare_free_.clear();
+    ram_pieces_.clear();
+    ram_piece_bytes_ = 0;
     file_reads_.store(0);
     complement_arena_ = nullptr;
     complement_host_ = nullptr;
@@ -379,6 +382,7 @@ void FileExpertSource::close() {
     complement_slice_dev_.clear();
     complement_bytes_ = 0;
     complement_offsets_.clear();
+    ++places_gen_;
     complement_pinned_ = false;
     unpinned_ = false;
     pin_units_.clear();
@@ -772,7 +776,21 @@ bool FileExpertSource::plan_cache_complement(
     }
 
     const uint64_t spare_at = bytes;
-    if (bytes == 0 || bytes + spare_bytes > budget) {   // no room: an evicted expert has nowhere to go
+    if (bytes > 0 && bytes < budget && bytes + spare_bytes > budget) {   // fewer places, as many as the room holds
+        const uint64_t room = budget - bytes;
+        uint64_t kept = 0;
+        for (auto& [b, n] : spare_sizes) {
+            n = (int64_t) ((uint64_t) n * room / spare_bytes);
+            kept += (uint64_t) n * b;
+        }
+        spare_sizes.erase(std::remove_if(spare_sizes.begin(), spare_sizes.end(), [](const auto& x) { return x.second <= 0; }),
+                          spare_sizes.end());
+        if (!spare_sizes.empty())
+            basalt::log::info("basalt", "FileExpertSource: %.2f of the %.2f GiB of places for the adaptive swaps fit the RAM budget",
+                              (double) kept / 1073741824.0, (double) spare_bytes / 1073741824.0);
+        spare_bytes = kept;
+    }
+    if (bytes == 0 || spare_sizes.empty() || bytes + spare_bytes > budget) {   // no room: an evicted expert has nowhere to go
         if (spares_want_ > 0 && bytes > 0)
             basalt::log::warn("basalt", "FileExpertSource: the adaptive swaps have no free place: the %.2f GiB of experts "
                                         "leave no room in the RAM budget for the %.2f GiB of places",
@@ -880,6 +898,7 @@ bool FileExpertSource::plan_cache_complement(
     complement_slice_dev_.clear();
     complement_bytes_ = bytes;
     complement_offsets_ = std::move(offsets);
+    ++places_gen_;
     complement_pinned_ = false;
     complement_pin_limit_ = 0;
     complement_partial_ = false;
@@ -896,6 +915,12 @@ bool FileExpertSource::plan_cache_complement(
                          (long long) spare_free_.size(), spare_sizes.size(), (double) (at - spare_at) / 1048576.0);
     }
     complement_ready_ = true;
+    ram_pieces_.clear();
+    ram_piece_bytes_ = 0;
+    if (complement_allocation_.allocation_pinned() && complement_host_ == complement_allocation_.data()) {
+        ram_piece_bytes_ = vmm::host_piece_bytes();
+        ram_pieces_.resize((size_t) ((complement_allocation_.capacity() + ram_piece_bytes_ - 1) / ram_piece_bytes_));
+    }
     return true;
 }
 
@@ -1097,6 +1122,7 @@ void FileExpertSource::homes_commit() {
     for (const auto& [i, off] : homes_pending_)
         if (i < complement_offsets_.size()) complement_offsets_[i] = off;
     homes_pending_.clear();
+    ++places_gen_;
 }
 
 void FileExpertSource::homes_abort() {
@@ -1111,6 +1137,7 @@ bool FileExpertSource::home_release(int64_t layer, int64_t expert) {
         return false;
     spare_free_.emplace_back(complement_offsets_[i], layer_blob_bytes_[(size_t) layer]);
     complement_offsets_[i] = kNoComplement;
+    ++places_gen_;
     return true;
 }
 
@@ -1178,6 +1205,93 @@ uint64_t FileExpertSource::homes_bytes() const {
     return n;
 }
 
+bool FileExpertSource::ram_can_give_back() const {
+    return complement_ready_ && !ram_pieces_.empty() && !ram_pieces_.front().out && staged_.empty() &&
+           homes_pending_.empty() && !exchange_live();
+}
+
+uint64_t FileExpertSource::ram_given_back() const {
+    uint64_t n = 0;
+    for (size_t k = 0; k < ram_pieces_.size(); ++k)
+        if (ram_pieces_[k].out) n += std::min(ram_piece_bytes_, complement_allocation_.capacity() - k * ram_piece_bytes_);
+    return n;
+}
+
+uint64_t FileExpertSource::ram_give_back(uint64_t want) {
+    uint64_t freed = 0;
+    uint8_t* base = complement_allocation_.data();
+    while (freed < want && ram_can_give_back()) {
+        size_t k = ram_pieces_.size();
+        while (k > 0 && ram_pieces_[k - 1].out) --k;   // the highest piece still held
+        if (k == 0) break;
+        --k;
+        RamPiece& piece = ram_pieces_[k];
+        const uint64_t lo = k * ram_piece_bytes_, bytes = std::min(ram_piece_bytes_, complement_allocation_.capacity() - lo),
+                       hi = lo + bytes;
+        // every expert touching the piece leaves for the file; one spanning the piece below is recorded here, and the
+        // bottom-up take-back maps that piece first
+        for (size_t i = 0; i < complement_offsets_.size(); ++i) {
+            const uint64_t off = complement_offsets_[i];
+            if (off >= complement_bytes_) continue;   // the top-up and homes regions are separate allocations
+            if (off < hi && off + layer_blob_bytes_[i / (size_t) n_expert_] > lo) {
+                piece.experts.emplace_back(i, off);
+                complement_offsets_[i] = kNoComplement;
+            }
+        }
+        for (size_t j = spare_free_.size(); j-- > 0;)
+            if (spare_free_[j].first < hi && spare_free_[j].first + spare_free_[j].second > lo &&
+                spare_free_[j].first < complement_bytes_) {
+                piece.spares.push_back(spare_free_[j]);
+                spare_free_[j] = spare_free_.back();
+                spare_free_.pop_back();
+            }
+        ++places_gen_;
+        if (!vmm::unmap_host_piece(base, lo, bytes)) {
+            // still mapped: the experts stay valid where they are
+            for (const auto& [i, off] : piece.experts) complement_offsets_[i] = off;
+            spare_free_.insert(spare_free_.end(), piece.spares.begin(), piece.spares.end());
+            piece.experts.clear();
+            piece.spares.clear();
+            basalt::log::warn("basalt", "RAM give-back: unmapping %.0f MiB at %.2f GiB failed", bytes / 1048576.0,
+                              lo / 1073741824.0);
+            break;
+        }
+        piece.out = true;
+        freed += bytes;
+    }
+    return freed;
+}
+
+uint64_t FileExpertSource::ram_take_back(uint64_t budget) {
+    if (!complement_ready_ || !staged_.empty() || exchange_live()) return 0;
+    size_t k = 0;
+    while (k < ram_pieces_.size() && !ram_pieces_[k].out) ++k;
+    if (k == ram_pieces_.size()) return 0;
+    RamPiece& piece = ram_pieces_[k];
+    uint8_t* base = complement_allocation_.data();
+    const uint64_t lo = k * ram_piece_bytes_, bytes = std::min(ram_piece_bytes_, complement_allocation_.capacity() - lo);
+    if (bytes > budget || !vmm::map_host_piece(base, lo, bytes)) return 0;
+    std::vector<std::pair<int32_t, int32_t>> ahead;
+    ahead.reserve(piece.experts.size());
+    for (const auto& [i, off] : piece.experts)
+        ahead.emplace_back((int32_t) (i / (size_t) n_expert_), (int32_t) (i % (size_t) n_expert_));
+    (void) advise_pairs(ahead.data(), (int64_t) ahead.size());
+    for (const auto& [i, off] : piece.experts) {
+        const int64_t layer = (int64_t) (i / (size_t) n_expert_), expert = (int64_t) (i % (size_t) n_expert_);
+        // shortcut: an expert the cache moved into a slot meanwhile keeps that slot and gets its RAM copy back too
+        if (complement_offsets_[i] == kNoComplement && copy_from_files(layer, expert, base + off))
+            complement_offsets_[i] = off;
+        else
+            spare_free_.emplace_back(off, layer_blob_bytes_[(size_t) layer]);   // the place stays usable for swaps
+    }
+    spare_free_.insert(spare_free_.end(), piece.spares.begin(), piece.spares.end());
+    piece.experts.clear();
+    piece.spares.clear();
+    piece.out = false;
+    ++places_gen_;
+    return bytes;
+}
+
 uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>& rank,
                                   const std::function<bool(int32_t, int32_t)>& skip, bool pin, int64_t& count) {
     count = 0;
@@ -1243,8 +1357,7 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     for (size_t k = 0; k < pick.size(); ++k) {
         LoadItem it;
         it.file = top_file;
-        it.off = file_off_ + layer_offsets_[(size_t) pick[k].first] +
-                 (uint64_t) pick[k].second * layer_blob_bytes_[(size_t) pick[k].first];
+        it.off = file_off_ + blob_off_at(pick[k].first, pick[k].second);
         it.bytes = layer_blob_bytes_[(size_t) pick[k].first];
         it.host = (uint8_t*) arena + (size_t) at[k];
         it.count = 0;
@@ -1267,6 +1380,7 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     top_pinned_ = pinned_ok;
     for (size_t k = 0; k < pick.size(); ++k)
         complement_offsets_[(size_t) pick[k].first * (size_t) n_expert_ + (size_t) pick[k].second] = complement_bytes_ + at[k];
+    ++places_gen_;
     count = (int64_t) pick.size();
     return total;
 }
@@ -1340,6 +1454,7 @@ bool FileExpertSource::spare_land(int64_t layer, int64_t out, uint64_t off) {
         host_at(off, layer_blob_bytes_[(size_t) layer]) == nullptr) return false;
     complement_offsets_[i] = off;
     ++exchanges_;
+    ++places_gen_;
     return true;
 }
 
@@ -1349,6 +1464,7 @@ bool FileExpertSource::spare_release(int64_t layer, int64_t in) {
     if (i >= complement_offsets_.size() || complement_offsets_[i] == kNoComplement) return false;
     spare_free_.emplace_back(complement_offsets_[i], layer_blob_bytes_[(size_t) layer]);
     complement_offsets_[i] = kNoComplement;
+    ++places_gen_;
     return true;
 }
 
@@ -1415,6 +1531,7 @@ int64_t FileExpertSource::commit_exchanges() {
         }
         override_[x.out] = nullptr;
     }
+    if (!staged_.empty()) ++places_gen_;
     staged_.clear();
     exchanges_ += n;
     return n;
@@ -1766,7 +1883,7 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
     for (int64_t l = 0; l < n_layers; ++l) {
         bounds.push_back(lay.layer_offset(l));
         loff.push_back(lay.layer_offset(l));
-        lbytes.push_back(lay.blob_bytes(l) * (uint64_t) n_expert);
+        lbytes.push_back(lay.layer_total_bytes(l));
     }
     bounds.push_back(want);
     PinnedArena* a = new PinnedArena(want + (uint64_t) blob, bounds, shared_arena_file,
@@ -1870,7 +1987,7 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
     if (slice_bytes_ == 0) return dev_slice_[0] + lay.blob_offset(layer, expert);
     // one registration slice per layer
     if ((size_t) layer >= dev_slice_.size()) return nullptr;
-    return dev_slice_[(size_t) layer] + (uint64_t) expert * lay.blob_bytes(layer);
+    return dev_slice_[(size_t) layer] + (lay.blob_offset(layer, expert) - lay.layer_offset(layer));
 }
 
 const uint8_t* ArenaExpertSource::resident_blob(int64_t layer, int64_t expert) const {

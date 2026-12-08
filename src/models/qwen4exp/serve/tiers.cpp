@@ -54,7 +54,7 @@ bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector
                           std::vector<std::pair<int32_t, int32_t>>& released) {
     if (!src.complement_ready() || swaps.empty()) return true;
     const size_t rel0 = released.size();
-    struct Home { int32_t layer, out; uint64_t off, cap; };
+    struct Home { int32_t layer, out; uint64_t off; };
     std::vector<Home> homes;
     std::vector<Swap> kept;
     kept.reserve(swaps.size());
@@ -62,19 +62,19 @@ bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector
         if (!src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) { kept.push_back(s); continue; }
         const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
         if (slot < 0) continue;
-        uint64_t off = 0, cap = 0;
-        uint8_t* dst = src.spare_take(s.layer, s.out, off, cap);
+        uint64_t off = 0;
+        uint8_t* dst = src.spare_take(s.layer, off);
         if (dst == nullptr) continue;
         if (!copy_back(s.layer, s.out, slot, dst)) {
             basalt::log::error("basalt serve", "adaptive spare copy failed at layer %d slot %d (%s)",
                                (int) s.layer, (int) slot, cudaGetErrorString(cudaPeekAtLastError()));
             (void) wait();
-            src.spare_return(off, cap);
-            for (const Home& h : homes) src.spare_return(h.off, h.cap);
+            src.spare_return(s.layer, off);
+            for (const Home& h : homes) src.spare_return(h.layer, h.off);
             released.resize(rel0);
             return false;
         }
-        homes.push_back({s.layer, s.out, off, cap});
+        homes.push_back({s.layer, s.out, off});
         released.emplace_back(s.layer, s.in);
         kept.push_back(s);
     }
@@ -82,16 +82,16 @@ bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector
         if (!wait()) {
             basalt::log::error("basalt serve", "adaptive spare wait failed (%s)",
                                cudaGetErrorString(cudaPeekAtLastError()));
-            for (const Home& h : homes) src.spare_return(h.off, h.cap);
+            for (const Home& h : homes) src.spare_return(h.layer, h.off);
             released.resize(rel0);
             return false;
         }
         for (size_t hi = 0; hi < homes.size(); ++hi) {
             const Home& h = homes[hi];
-            if (!src.spare_land(h.layer, h.out, h.off, h.cap)) {
+            if (!src.spare_land(h.layer, h.out, h.off)) {
                 basalt::log::error("basalt serve", "adaptive spare land failed at layer %d expert %d",
                                    (int) h.layer, (int) h.out);
-                for (size_t hj = hi; hj < homes.size(); ++hj) src.spare_return(homes[hj].off, homes[hj].cap);
+                for (size_t hj = hi; hj < homes.size(); ++hj) src.spare_return(homes[hj].layer, homes[hj].off);
                 released.resize(rel0);
                 return false;
             }
@@ -182,14 +182,6 @@ bool QfnEngine::rank_swaps(bool across, size_t base, size_t cap, size_t saturati
                               loan_return_.state.protected_experts};
     if (across) return swap_ranker_.across(input, base, cap, saturation, ranked_swaps_);
     return swap_ranker_.by_layer(input, promote_load, cap, saturation, ranked_swaps_);
-}
-
-bool QfnEngine::slot_fits(int32_t lout, int32_t out, int32_t layer, int32_t in) const {
-    const int32_t slot = host_res[(size_t) lout * g.n_expert + out];
-    if (slot < 0) return false;
-    const int stn = multi_gpu ? stage_of(lout) : 0;
-    const basalt::core::ExpertCache& c = stn > 0 ? stages[(size_t) stn - 1]->cache : xcache;
-    return basalt::kernels::cpu::expert_layout().expert_bytes(layer, in) <= c.slot_cap(slot);
 }
 
 bool QfnEngine::adapt() {
@@ -325,9 +317,9 @@ bool QfnEngine::xq_round() {
         if (slot < 0) return true;
         const bool xchg = src.complement_ready() && (p2p || src.has_resident(s.layer, s.in)) &&
                           !src.has_resident(s.lout, s.out);
-        uint64_t off = 0, cap = 0;
+        uint64_t off = 0;
         if (xchg) {
-            uint8_t* dst = src.spare_take(s.lout, s.out, off, cap);
+            uint8_t* dst = src.spare_take(s.lout, off);
             if (dst == nullptr) { ++n_noplace; return true; }   // no free place: a later round
             const size_t bytes = (size_t) lay.blob_bytes(s.lout);
             if (cudaMemcpyAsync(dst, xcache.device_slot(slot), bytes,
@@ -335,13 +327,13 @@ bool QfnEngine::xq_round() {
                 basalt::log::error("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
                              (int) s.lout, (int) slot, cudaGetErrorString(cudaGetLastError()));
                 (void) cudaStreamSynchronize(adapt_stream);
-                src.spare_return(off, cap);
+                src.spare_return(s.lout, off);
                 return false;
             }
             if (timing) adapt_out_bytes.fetch_add(bytes, std::memory_order_relaxed);
         }
         if (p2p) peer.hold(s.layer, s.in);
-        xq.push_back({s.layer, s.in, s.out, s.lout, slot, off, cap, xchg,
+        xq.push_back({s.layer, s.in, s.out, s.lout, slot, off, xchg,
                       peer.valid() && peer.has(s.layer, s.in), p2p});
         return true;
     };
@@ -349,7 +341,7 @@ bool QfnEngine::xq_round() {
         if (xq.empty()) return;
         (void) cudaStreamSynchronize(adapt_stream);
         for (const XSwap& x : xq)
-            if (x.xchg) src.spare_return(x.off, x.cap);
+            if (x.xchg) src.spare_return(x.lout, x.off);
         xq.clear();
     };
     const size_t n_base = std::min(swaps.size(), base);
@@ -406,12 +398,12 @@ bool QfnEngine::xq_advance(bool wait) {
             const XSwap& x = xq[i];
             // a peer tier that dropped its own copy of the victim this round may have landed it in RAM first: the
             // victim is in RAM then, and the place taken for it goes back
-            if (x.xchg && src.has_resident(x.lout, x.out)) src.spare_return(x.off, x.cap);
-            else if (x.xchg && !src.spare_land(x.lout, x.out, x.off, x.cap)) {
+            if (x.xchg && src.has_resident(x.lout, x.out)) src.spare_return(x.lout, x.off);
+            else if (x.xchg && !src.spare_land(x.lout, x.out, x.off)) {
                 basalt::log::error("basalt serve", "an evicted expert has no RAM place (layer %d, expert %d)",
                              (int) x.lout, (int) x.out);
                 for (size_t j = i; j < xq.size(); ++j)
-                    if (xq[j].xchg) src.spare_return(xq[j].off, xq[j].cap);
+                    if (xq[j].xchg) src.spare_return(xq[j].lout, xq[j].off);
                 res_upload();
                 xq.clear();
                 xq_stage = 0;

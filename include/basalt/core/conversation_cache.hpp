@@ -249,7 +249,7 @@ struct ConversationCheckpoint {
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;
     /// The model's running state, its parts as the model names them.
-    CheckpointBytes state_a, state_b, state_c, state_d, state_e;
+    CheckpointBytes state_a, state_b, state_c, state_d, state_e, state_f;
     uint64_t used = 0; // upstream root-pinned/LRU checkpoint retention
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.
@@ -257,7 +257,7 @@ struct ConversationCheckpoint {
 
     size_t bytes() const {
         size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
-               state_a.capacity() + state_b.capacity() + state_c.capacity() + state_d.capacity() + state_e.capacity() +
+               state_a.capacity() + state_b.capacity() + state_c.capacity() + state_d.capacity() + state_e.capacity() + state_f.capacity() +
                stage_parts.capacity() * sizeof(ConversationCheckpoint);
         for (const auto& part : stage_parts) n += part.bytes();
         return n;
@@ -604,7 +604,9 @@ public:
     /// distinct conversations within `budget_` so serial multi-session workflows (e.g. planner/worker hand-offs with
     /// `max-running=1`) keep waiting conversations parked; the longest parked leaves first (to disk when spilling).
     void put_slot(SavedConversation&& image, size_t keep, size_t recycle_limit = 0) {
-        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, recycle_limit);
+        // a chain that would drop a richer parked copy (the root the siblings borrow) parks without dropping
+        if (!supersedes_richer(image.live.ids, image.live.imgs, image.checkpoints, image.cvec))
+            drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, recycle_limit);
         const size_t limit = keep == 0 ? 0 : (enabled() ? std::max(keep, slots_) : keep);
         const size_t n = image.bytes();
         while (slot_count_ > 0 &&
@@ -685,6 +687,30 @@ public:
         }
         superseded_ += dropped;
         return dropped;
+    }
+    // A batch slot's chain holds the one checkpoint its admission copied in, while the main session's parked copy of
+    // the same conversation keeps the whole chain - the root checkpoint among it, the one the sibling conversations
+    // borrow. Parking the slot would drop that copy as superseded (the slot's chain holds its deepest checkpoint) and
+    // the root with it, and every sibling would read the shared prefix again. True when drop_superseded(ids, images,
+    // checkpoints, cvec) would drop an entry holding a checkpoint this chain does not. Nothing is changed.
+    bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+        auto held = [&](const ConversationCheckpoint& c) {
+            if (c.ids == ids && c.imgs == images) return true;
+            for (const auto& k : checkpoints)
+                if (k.ids == c.ids && k.imgs == c.imgs) return true;
+            return false;
+        };
+        for (const auto& e : entries_) {
+            const ConversationCheckpoint* deepest = nullptr;
+            for (const auto& c : e.checkpoints)
+                if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+            if (e.cvec != cvec || !deepest || deepest->ids.empty() || !held(*deepest))
+                continue;
+            for (const auto& c : e.checkpoints)
+                if (!held(c)) return true;
+        }
+        return false;
     }
     size_t superseded() const { return superseded_; }
 

@@ -10,6 +10,7 @@
 #include "loan_moves.hpp"
 #include "tier_rank.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
+#include "basalt/program/pcie_balance.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/core/logit_bias.hpp"
@@ -51,6 +52,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
@@ -142,7 +144,7 @@ inline constexpr double kPairFull = 0.70;   ///< the share of windows accepted w
 ConvStateSizes conv_state_sizes(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ss);
 bool checkpoint_save(ConvCheckpoint& c, const basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g);
 bool checkpoint_restore(const ConvCheckpoint& c, basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g);
-uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g);
+uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g, uint64_t drafter_identity);
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
                             const std::vector<int32_t>& host_res, const std::vector<uint8_t>& loan_experts,
                             int64_t n_expert, const basalt::core::PeerExperts& peer);
@@ -241,8 +243,8 @@ private:
     // else allocates meanwhile.
     static constexpr uint64_t kOwnHeadroom = 1ull << 30;
     // A read of at most this many tokens runs alone even while slots decode: they wait for it (a few seconds at
-    // most) and it lends and reads as on an idle engine.  A longer read goes beside them, within the limits above,
-    // and so does the rest of one that gave way to a shorter request (in its chunk).
+    // most) and it lends and reads as on an idle engine.  A longer read goes beside them, within the loan limit
+    // above, and so does the rest of one that gave way to a shorter request (in its chunk).
     static constexpr int64_t kReadAlone = 16384;
     // A read beside the slots whose loan holds fewer tokens than this streams a chunk's experts again for too few
     // tokens, slower than the slots' own windows: it runs alone instead, in the full ring, and they wait for the
@@ -295,6 +297,11 @@ private:
     // --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays empty
     // and nothing below runs).  It needs the adaptive tier's counts and the residency table.
     std::vector<double> heat{};
+    std::vector<basalt::program::PcieBalance> pcie_bal_layer{};   // the PCIe share of each layer, fitted on its own
+    std::vector<double> pcie_bal_ms{};                            // the pool's time per layer, cumulative
+    std::vector<int64_t> pcie_bal_jobs{};                         // the CPU entries per layer, cumulative
+    std::vector<int> pcie_num_layer{};                            // the share the window's plan reads, per layer
+    bool pcie_bal_init{};
     Clock::time_point profile_saved_at{};
     cudaStream_t adapt_stream{};
     // swaps in flight - (residency index, slot) admitted when adapt_ev has completed
@@ -484,7 +491,13 @@ private:
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
     int32_t loan_plan(int64_t live, int64_t& chunk);
     void relend();
-    bool home_given_up(int64_t live, std::string& e);
+    bool home_given_up(int64_t live, const char* why, std::string& e);
+    size_t release_loan_homes(const char* why);
+    bool ram_idle_point();
+    bool ram_can_give_back() { return src.ram_can_give_back(); }
+    uint64_t ram_give_back(uint64_t want) { return ram_idle_point() ? src.ram_give_back(want) : 0; }
+    uint64_t ram_take_back(uint64_t budget) { return ram_idle_point() ? src.ram_take_back(budget) : 0; }
+    uint64_t ram_given_back() { return src.ram_given_back(); }
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr);
     int64_t cache_floor_slots();
     basalt::program::KvCeiling kv_ceiling_fit();

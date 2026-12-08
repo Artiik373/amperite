@@ -294,7 +294,7 @@ bool Verifier::dm_init(std::string& err) {
         d->stage_blob = blob;
         d->stage_slots = stage_slots;
         std::vector<uint32_t> len((size_t) LE);
-        for (int64_t i = 0; i < LE; ++i) len[(size_t) i] = (uint32_t) lay.expert_bytes(i / g.n_expert, i % g.n_expert);
+        for (int64_t i = 0; i < LE; ++i) len[(size_t) i] = (uint32_t) lay.blob_size(i / g.n_expert, i % g.n_expert);
         int st_least = 0, st_greatest = 0;   // the copy's blocks go first as the FFN read's leave the SMs
         bool sok = cudaMalloc((void**) &d->stage_src, (size_t) LE * 8) == cudaSuccess &&
                    cudaMemset(d->stage_src, 0, (size_t) LE * 8) == cudaSuccess &&
