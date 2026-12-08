@@ -1,0 +1,64 @@
+name: upstream sync
+
+# Daily: merge upstream Basalt (jesdga95/basalt main) into a sync/upstream branch and open or update a pull request with
+# a drift report (amperite/drift.py). A conflicting merge opens or updates an issue instead. The logic is in
+# amperite/sync.sh, which can be run by hand.
+#
+# CI does not run on a pull request or push made with the default GITHUB_TOKEN. To have CI check the sync branch, add a
+# repository secret SYNC_TOKEN (a personal access token with contents and pull-requests write) and it is used instead.
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: upstream-sync
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    if: github.repository == 'Artiik373/amperite'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+      - name: Merge upstream
+        env:
+          OWNER: ${{ github.repository_owner }}
+          OWNER_ID: ${{ github.repository_owner_id }}
+        run: |
+          git config user.name "$OWNER"
+          git config user.email "$OWNER_ID+$OWNER@users.noreply.github.com"
+          amperite/sync.sh main sync-out
+          echo "status=$(cat sync-out/status)" | tee -a "$GITHUB_ENV"
+      - name: Push the sync branch and open or update its pull request
+        if: env.status == 'clean'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+        run: |
+          git push --force origin sync/upstream
+          n=$(gh pr list --head sync/upstream --state open --json number --jq '.[0].number // empty')
+          if [ -n "$n" ]; then
+            gh pr edit "$n" --body-file sync-out/report.md
+          else
+            gh pr create --base main --head sync/upstream --title "Merge upstream Basalt" --body-file sync-out/report.md
+          fi
+      - name: Open or update the conflict issue
+        if: env.status == 'conflict'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Upstream sync has conflicts"
+          n=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$n" ]; then
+            gh issue edit "$n" --body-file sync-out/report.md
+          else
+            gh issue create --title "$title" --body-file sync-out/report.md
+          fi
