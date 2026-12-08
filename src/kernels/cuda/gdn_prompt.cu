@@ -293,7 +293,7 @@ __device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) {
     asm volatile("{\n"
                  ".reg .pred done;\n"
                  "wait_%=:\n"
-                 "mbarrier.test_wait.parity.shared::cta.b64 done, [%0], %1;\n"   // try_wait needs sm_90
+                 "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1;\n"
                  "@!done bra wait_%=;\n"
                  "}" ::"r"(smem_addr(b)),
                  "r"(parity)
@@ -488,8 +488,9 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
             mbar_init(&sm.full[i], 32);   // the producer's cp.async arrivals
             mbar_init(&sm.empty[i], NC);
         }
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
-    __syncthreads();   // the barriers' init seen by the block (no cluster fence below sm_90)
+    __syncthreads();
     if (warp == NC) produce<In, HV, DV>(sm, qkv, qk, ctl, head, vstart, chunks, T, lane);
     else consume<In, HV, DV>(sm, state, hist, conv_w, y, head, vstart, chunks, T, warp, lane);
 }
