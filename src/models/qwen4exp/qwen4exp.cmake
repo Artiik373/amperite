@@ -44,11 +44,11 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/q6k_head.cu
   src/models/qwen4exp/kernels/q80_proxy.cu
   src/models/qwen4exp/kernels/q80_vhead.cu
-  src/models/qwen4exp/kernels/qsa_prompt_attn.cu
   src/models/qwen4exp/kernels/qsa_prompt_union.cu
   src/models/qwen4exp/kernels/qsa_topk_part.cu
   src/models/qwen4exp/kernels/fused_gdn.cu
   src/models/qwen4exp/kernels/qsa_select.cu
+  src/models/qwen4exp/kernels/qsa_prompt_attn.cu
   src/models/qwen4exp/kernels/qsa_select_wide.cu
   src/models/qwen4exp/kernels/verify_kernels.cu
   src/models/qwen4exp/kernels/dense_tc.cu
@@ -63,6 +63,8 @@ add_library(model_qwen4exp_hc_fp8_mix STATIC src/models/qwen4exp/kernels/hc_fp8_
 target_include_directories(model_qwen4exp_hc_fp8_mix PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model_qwen4exp_hc_fp8_mix PUBLIC fp8_tma $<LINK_ONLY:kernels>)   # native_quantize_q8_1 (not its compile flags)
 target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu model_qwen4exp_hc_fp8_mix prefill_i8)
+# qsa_prompt_attn.cu includes kernels/cuda/fp4_cvt.cuh (upstream moved that header out of expert_tile.cuh)
+target_include_directories(model_qwen4exp_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 # The composed layer: layer and session, the verify windows, the MTP drafter, the conversation state.
 add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp src/models/qwen4exp/decode/expert_dispatch.cpp

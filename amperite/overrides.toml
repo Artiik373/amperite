@@ -193,3 +193,18 @@ path = "src/prefill/q8_gemm.cu"
 kind = "twin"
 twin = "amperite/sm86/prefill/q8_gemm.cu"
 ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/kernels/cuda/fp4_cvt.cuh"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "tests/core/loader_test.cpp"
+kind = "patch"   # upstream's cards_first test still expects the old "stages cuda0 ram" line; the loader prints "cuda0, ram"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/platform/file.cpp"
+kind = "patch"   # upstream's absolute_path keeps "." in the result ("/dir/."), which fails its own path_utf8_test on Linux; fold "." and ".." lexically
+ported_from = "03718b9a0"

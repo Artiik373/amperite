@@ -323,10 +323,18 @@ void close_fd(int fd) {
 }
 
 bool absolute_path(const std::string& path, std::string& out) {
-    char real[4096];
-    if (::realpath(path.c_str(), real) == nullptr) return false;
-    out = real;
-    return true;
+    // Spelled out against the working directory, with no link followed: the server resolves the config file's own
+    // relative paths against this path's directory, so following the file's symlink would move that directory into a
+    // cache's blob store (a Hugging Face snapshot's config.json is a link into `blobs/`).
+    if (path.empty()) return false;
+    std::error_code ec;
+    const std::filesystem::path full = std::filesystem::absolute(std::filesystem::path(path), ec);
+    if (ec) return false;
+    // "." and ".." are folded away lexically (still no link followed), and no trailing separator is left behind
+    std::filesystem::path norm = full.lexically_normal();
+    if (!norm.has_filename() && norm.has_parent_path() && norm != norm.root_path()) norm = norm.parent_path();
+    out = norm.string();
+    return !out.empty();
 }
 
 int set_working_dir(const std::string& path) {

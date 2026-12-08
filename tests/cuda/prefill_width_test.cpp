@@ -68,7 +68,7 @@ void check_width(basalt::prefill::Gemm& gemm, bool bf16, const Geometry& g, int6
     }
     cudaMemcpy(x, host_x.data(), host_x.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
     cudaMemset(y, 0, (size_t) ldy * batch_rows * sizeof(float));
-    if (bf16) gemm.bf16(x, w, y, batch_rows, N, K, ldy, 0.0f);
+    if (bf16) gemm.bf16(x, w, y, batch_rows, N, K, ldy, 0.0f);   // the weights on the device (a host pointer reads only under HMM)
     else gemm.f16(x, w, y, batch_rows, N, K, ldy, 0.0f);
     cudaDeviceSynchronize();
 
