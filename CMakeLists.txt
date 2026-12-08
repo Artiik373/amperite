@@ -158,7 +158,8 @@ target_link_libraries(artifact INTERFACE platform warnings)
 add_library(model STATIC src/model/registry.cpp src/model/rope_flags.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(model PUBLIC artifact warnings)
+# model/start.cpp uses core::Loader; a model library lists core before model, so model names it for the link order
+target_link_libraries(model PUBLIC artifact warnings core)
 
 if(BASALT_MODEL_QWEN4EXP)
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp
@@ -752,7 +753,9 @@ if(BUILD_TESTING)
     set_property(TEST model_layering APPEND PROPERTY LABELS cpu)
     # no load before a programmatic dependent's grid dependency wait reads more than the audited data: the shared
     # and Qwen4 kernels' SASS against tools/pdl_order.allow (no GPU)
-    if(BASALT_MODEL_QWEN4EXP)
+    # sm_86 has no programmatic dependent launch: griddepcontrol assembles to nothing there, so its SASS holds no
+    # ACQBULK for the check to find
+    if(BASALT_MODEL_QWEN4EXP AND BASALT_CUDA_CC GREATER_EQUAL 90)
       add_test(NAME pdl_order COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
                --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump
                $<TARGET_OBJECTS:kernels> $<TARGET_OBJECTS:kernels_tile> $<TARGET_OBJECTS:model_qwen4exp_kernels>
@@ -920,11 +923,13 @@ if(BUILD_TESTING)
   basalt_embed_manifest(host_registration_test)
   basalt_gpu_test(NAME host_registration_test COMMAND host_registration_test)
   set_tests_properties(host_registration_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
-  add_executable(file_expert_give_back_test tests/core/file_expert_give_back_test.cpp)
-  target_link_libraries(file_expert_give_back_test PRIVATE model_qwen4exp_engine)
-  basalt_embed_manifest(file_expert_give_back_test)
-  basalt_gpu_test(NAME file_expert_give_back_test COMMAND file_expert_give_back_test)
-  set_tests_properties(file_expert_give_back_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  if(BASALT_MODEL_QWEN4EXP)
+    add_executable(file_expert_give_back_test tests/core/file_expert_give_back_test.cpp)
+    target_link_libraries(file_expert_give_back_test PRIVATE model_qwen4exp_engine)
+    basalt_embed_manifest(file_expert_give_back_test)
+    basalt_gpu_test(NAME file_expert_give_back_test COMMAND file_expert_give_back_test)
+    set_tests_properties(file_expert_give_back_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
 endif()
 if(BASALT_MODEL_QWEN4EXP)
 # the learned expert profile (--expert-profile-save): its order and file format (CPU only)

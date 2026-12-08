@@ -88,6 +88,12 @@ WIDTH_OK = {
     "include/basalt/prefill/moe_mmq.hpp": "the Q2_0 blob layout of that format's instance",
     "include/basalt/kernels/cpu/expert.hpp": "the capacity of the Q8_1 activation block, not a model width",
     "src/kernels/cpu/kq_avx2.cpp": "a loop bound in a comment",
+    # Amperite's MS (trellis) kernels: they hold the expert shapes they are instantiated for. They move under
+    # src/models/ in step 3 of the overlay plan (amperite/README.md); remove these four lines then.
+    "include/basalt/kernels/cpu/native_expert.hpp": "TEMPORARY (overlay step 3): the largest native activation, sized for the MS expert shape",
+    "include/basalt/kernels/ms_kernels.hpp": "TEMPORARY (overlay step 3): the MS expert shape in a comment",
+    "src/kernels/cuda/ms_experts.cu": "TEMPORARY (overlay step 3): the MS expert shapes the grouped kernel is instantiated for",
+    "src/kernels/cuda/ms_mmvq.cu": "TEMPORARY (overlay step 3): the MS expert shape of the GEMV instance",
 }
 hits = []
 for f in tracked:

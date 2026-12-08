@@ -401,7 +401,7 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
     if (xq_across && swaps.size() < base) rank_once(swaps, std::min(base - swaps.size(), kOnceSwaps));
     xq.clear();
     size_t n_noplace = 0;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    [[maybe_unused]] const auto& lay = basalt::kernels::cpu::expert_layout();
     std::set<size_t> taken;   // the round's victims
     for (const Swap& s : swaps) taken.insert((size_t) s.lout * g.n_expert + s.out);
     auto plan = [&](Swap s) -> bool {
