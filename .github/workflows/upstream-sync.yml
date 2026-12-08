@@ -1,6 +1,6 @@
 name: upstream sync
 
-# Daily: merge upstream Basalt (jesdga95/basalt main) into a sync/upstream branch and open or update a pull request with
+# Manual only (Actions tab, Run workflow): merge upstream Basalt (jesdga95/basalt main) into a sync/upstream branch and open or update a pull request with
 # a drift report (amperite/drift.py). A conflicting merge opens or updates an issue instead. The logic is in
 # amperite/sync.sh, which can be run by hand.
 #
@@ -8,8 +8,6 @@ name: upstream sync
 # repository secret SYNC_TOKEN (a personal access token with contents and pull-requests write) and it is used instead.
 
 on:
-  schedule:
-    - cron: "17 4 * * *"
   workflow_dispatch:
 
 permissions:

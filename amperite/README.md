@@ -9,7 +9,7 @@ to Basalt files are listed, tracked against upstream, and (over time) moved out 
 | `drift.py` | After a sync, lists listed files whose upstream copy changed since then; `--diff` shows what to port |
 | `overlay.cmake`, `twins.cmake` | Build hook (included from the root `CMakeLists.txt`): swaps a Basalt source for its sm_86 twin in `amperite/sm86/` |
 | `sm86/` | The twins. `src/prefill/q8_gemm.cu` is the first: upstream's file stays untouched in `src/`, Amperite's is built instead |
-| `sync.sh`, `.github/workflows/upstream-sync.yml` | The daily sync: merges Basalt into `sync/upstream`, opens a PR with the drift report (or an issue when the merge conflicts) |
+| `sync.sh`, `.github/workflows/upstream-sync.yml` | The upstream sync, started by hand: merges Basalt into `sync/upstream`, opens a PR with the drift report (or an issue when the merge conflicts) |
 | `setup.sh` | One-time per clone: `upstream` remote, `merge=ours` driver for `README.md`, `rerere` |
 
 Build: `cmake --preset amperite && cmake --build --preset amperite` (needs CUDA 13 and an sm_86 card to run).
@@ -27,6 +27,6 @@ Rule for new changes: do not edit or delete Basalt files unless the change is a 
 in `overrides.toml`); a rewritten kernel goes in `amperite/sm86/` with a `twins.cmake` entry; models and kernels that
 exist only in Amperite stay in their own directories.
 
-The daily sync runs at 04:17 UTC (and on demand from the Actions tab). CI does not run on a pull request opened with the
+The sync never runs on its own: start it from the Actions tab (Run workflow) or run `amperite/sync.sh` locally. CI does not run on a pull request opened with the
 default token; add a repository secret `SYNC_TOKEN` (a personal access token with contents and pull-requests write) so
 the sync branch is built and tested before you merge it.
