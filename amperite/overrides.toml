@@ -62,22 +62,26 @@ ported_from = "0a0f07ae"
 
 [[file]]
 path = "src/models/inkling2/dspark.cpp"
-kind = "twin-candidate"
+kind = "twin"
+twin = "amperite/sm86/models/inkling2/dspark.cpp"
 ported_from = "0a0f07ae"
 
 [[file]]
 path = "src/models/inkling2/kernels/attn.cu"
-kind = "twin-candidate"
+kind = "twin"
+twin = "amperite/sm86/models/inkling2/kernels/attn.cu"
 ported_from = "0a0f07ae"
 
 [[file]]
 path = "src/models/inkling2/kernels/glue.cu"
-kind = "twin-candidate"
+kind = "twin"
+twin = "amperite/sm86/models/inkling2/kernels/glue.cu"
 ported_from = "0a0f07ae"
 
 [[file]]
 path = "src/models/inkling2/kernels/ops.cu"
-kind = "twin-candidate"
+kind = "twin"
+twin = "amperite/sm86/models/inkling2/kernels/ops.cu"
 ported_from = "0a0f07ae"
 
 [[file]]

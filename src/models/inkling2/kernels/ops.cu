@@ -10,7 +10,6 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
-#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -530,9 +529,10 @@ __global__ void __launch_bounds__(kMergeThreads) moe_cpu_merge_kernel(const int3
 constexpr int kAheadBlocks = 32;
 constexpr uint64_t kAheadStep = 128 << 10;
 // Block b requests steps b, b + blocks, ... of the blobs' first `bytes` laid end to end, 32 KiB at a time, then reads the
-// step's last 16 bytes, so each block keeps one step in flight. The warp's lanes request the 128-byte lines.
+// step's last 16 bytes, so each block keeps one step in flight.
 __global__ void __launch_bounds__(32) expert_read_ahead_kernel(const unsigned long long* __restrict__ blobs, const int32_t* __restrict__ n,
                                                                uint64_t bytes) {
+    if (threadIdx.x != 0) return;
     const uint64_t total = (uint64_t) *n * bytes;
     uint32_t acc = 0;
     for (uint64_t o0 = (uint64_t) blockIdx.x * kAheadStep; o0 < total; o0 += (uint64_t) gridDim.x * kAheadStep) {
@@ -542,15 +542,12 @@ __global__ void __launch_bounds__(32) expert_read_ahead_kernel(const unsigned lo
             const uint64_t i = o / bytes, ro = o - i * bytes;
             const uint64_t take = min(min(o1 - o, bytes - ro), (uint64_t) 32768);
             const char* src = (const char*) blobs[i] + ro;
-            for (uint64_t k = threadIdx.x * 128; k < take; k += 32 * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(src + k));
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) take) : "memory");
             last = src + take - 16;
             o += take;
         }
-        __syncwarp();
-        if (threadIdx.x == 0) {
-            const uint4 w = __ldcg((const uint4*) last);
-            acc ^= w.x ^ w.y ^ w.z ^ w.w;
-        }
+        const uint4 w = __ldcg((const uint4*) last);
+        acc ^= w.x ^ w.y ^ w.z ^ w.w;
     }
     if (acc == 0x9e3779b9u && total == 1) asm volatile("" ::"r"(acc));   // keeps the reads
 }
@@ -605,76 +602,6 @@ __global__ void softcap_kernel(float* __restrict__ x, int n, int64_t ld, float c
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
         float& v = x[(size_t) r * ld + i];
         v = cap * tanhf(v * inv);
-    }
-}
-
-__global__ void loopcd_kernel(float* __restrict__ a, const float* __restrict__ fa, float* __restrict__ b,
-                              const float* __restrict__ fb, int64_t n, float omega) {
-    bk::pdl_wait();
-    bk::pdl_launch_dependents();
-    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
-        const float x = a[i], y = b[i];
-        a[i] = x + omega * (x - fa[i]);
-        b[i] = y + omega * (y - fb[i]);
-    }
-}
-
-// One row a block: z += w * (z - z1). Adaptive: w = w_max * (1 - (p1 - p2)), p1 and p2 the two largest of softmax(z).
-// One row a block: z += w * (z - z1) over the plausible tokens (p >= kPlausible * p_max of softmax(z)), every other token
-// out of the draw. Adaptive: w = w_max * (1 - (p1 - p2)), p1 and p2 the two largest of softmax(z).
-constexpr float kLogPlausible = -2.302585093f;   // ln 0.1
-
-__device__ __forceinline__ void top2_merge(float& a, float& b, float oa, float ob) {
-    const float hi = fmaxf(a, oa), lo = fmaxf(fminf(a, oa), fmaxf(b, ob));
-    a = hi;
-    b = lo;
-}
-
-__global__ void __launch_bounds__(1024) loopcd_logits_kernel(float* __restrict__ z, const float* __restrict__ z1, int n,
-                                                              int64_t ld, float w, bool adaptive) {
-    bk::pdl_wait();
-    bk::pdl_launch_dependents();
-    float* zr = z + (size_t) blockIdx.x * ld;
-    const float* wr = z1 + (size_t) blockIdx.x * ld;
-    __shared__ float sa[32], sb[32], ss[32];
-    __shared__ float m1s, m2s;
-    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
-    float a = -INFINITY, b = -INFINITY;   // the thread's two largest
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float x = zr[i];
-        if (x > a) {
-            b = a;
-            a = x;
-        } else if (x > b) {
-            b = x;
-        }
-    }
-    for (int o = 16; o > 0; o >>= 1) top2_merge(a, b, __shfl_xor_sync(0xffffffffu, a, o), __shfl_xor_sync(0xffffffffu, b, o));
-    if (lane == 0) sa[wid] = a, sb[wid] = b;
-    __syncthreads();
-    if (wid == 0) {
-        a = lane < nw ? sa[lane] : -INFINITY;
-        b = lane < nw ? sb[lane] : -INFINITY;
-        for (int o = 16; o > 0; o >>= 1) top2_merge(a, b, __shfl_xor_sync(0xffffffffu, a, o), __shfl_xor_sync(0xffffffffu, b, o));
-        if (lane == 0) m1s = a, m2s = b;
-    }
-    __syncthreads();
-    const float m1 = m1s;
-    if (adaptive) {
-        float t = 0.f;
-        for (int i = threadIdx.x; i < n; i += blockDim.x) t += __expf(zr[i] - m1);
-        for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
-        if (lane == 0) ss[wid] = t;
-        __syncthreads();
-        float sum = 0.f;
-        for (int i = 0; i < nw; ++i) sum += ss[i];
-        const float p1 = 1.f / sum, p2 = __expf(m2s - m1) / sum;
-        w *= 1.f - (p1 - p2);
-    }
-    const float floor = m1 + kLogPlausible;   // p >= 0.1 p_max: z >= z_max + ln 0.1
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float x = zr[i];
-        zr[i] = x >= floor ? x + w * (x - wr[i]) : -1e30f;
     }
 }
 
@@ -1077,19 +1004,6 @@ void softcap(float* x, int rows, int n, int64_t ld, float cap, void* stream) {
     if (rows <= 0 || n <= 0 || cap <= 0.f) return;
     bk::launch_pdl(softcap_kernel, dim3(256, (unsigned) rows), dim3(256), 0, (cudaStream_t) stream, x, n, ld, cap);
     check("softcap");
-}
-
-void loopcd(float* a, const float* fa, float* b, const float* fb, int64_t n, float omega, void* stream) {
-    if (n <= 0) return;
-    const unsigned blocks = (unsigned) std::min<int64_t>((n + 255) / 256, 1024);
-    bk::launch_pdl(loopcd_kernel, dim3(blocks), dim3(256), 0, (cudaStream_t) stream, a, fa, b, fb, n, omega);
-    check("loopcd");
-}
-
-void loopcd_logits(float* z, const float* z1, int rows, int n, int64_t ld, float w, bool adaptive, void* stream) {
-    if (rows <= 0 || n <= 0) return;
-    bk::launch_pdl(loopcd_logits_kernel, dim3((unsigned) rows), dim3(1024), 0, (cudaStream_t) stream, z, z1, n, ld, w, adaptive);
-    check("loopcd_logits");
 }
 
 }  // namespace basalt::models::inkling2

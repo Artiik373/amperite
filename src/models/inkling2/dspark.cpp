@@ -128,9 +128,6 @@ void* DsparkWeights::dev(size_t bytes, bool& ok) {
 
 model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DsparkWeights>& out) {
     out.reset();
-    // the DFlash 2 drafter's products are FP4 block-scaled MMA, which sm_86 does not have
-    if (pack.dflash2.present)
-        return model::Result{model::Status::Error, "inkling2: the DFlash 2 drafter needs FP4 MMA (sm_120); use a DSpark pack"};
     if (pack.dflash2.present) {
         std::unique_ptr<Dflash2Weights> df2;
         if (model::Result r = dflash2_plan(pack, reads, file, device, df2); !r.ok()) return r;
@@ -154,10 +151,10 @@ model::Result dspark_plan(const Pack& pack, core::LoadPlan& reads, int file, int
         return fail("a DSpark layout this engine does not run (3 layers of 24 query and 8 key/value heads of 128, a block of 8, "
                     "a rank-256 Markov head, 4 target features)");
     for (int k = 0; k + 1 < kDsTargets; ++k)
-        if (d.targets[(size_t) k] < 0 || d.targets[(size_t) k] >= g.strong_visits() ||
+        if (d.targets[(size_t) k] < 0 || d.targets[(size_t) k] >= (int) g.visits.size() ||
             (k > 0 && d.targets[(size_t) k] <= d.targets[(size_t) k - 1]))
             return fail("its target visits are not in order within the target's visits");
-    if (d.targets.back() != g.strong_visits()) return fail("its last target is not the target's final normed state");
+    if (d.targets.back() != (int) g.visits.size()) return fail("its last target is not the target's final normed state");
 
     auto w = std::make_unique<DsparkWeights>();
     w->geo = d;
@@ -1500,6 +1497,8 @@ model::Result DsparkBatch::draft(DsparkHook* const* hooks, const int32_t* anchor
                                        w1_row_ + (size_t) b0 * kDsRank, st, h_eff_q_);
             }
         }
+        cudaMemcpyAsync(ids_h_, ids_d_, (size_t) B * kDsBlock * 4, cudaMemcpyDeviceToHost, st);
+        cudaMemcpyAsync(conf_h_, conf_d_, (size_t) B * kDsBlock * 4, cudaMemcpyDeviceToHost, st);
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("inkling2: the drafter: ") + e.what()};
     }
