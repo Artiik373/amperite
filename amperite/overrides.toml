@@ -37,7 +37,8 @@ ported_from = "0a0f07ae"
 
 [[file]]
 path = "src/kernels/cuda/gdn_prompt.cu"
-kind = "twin-candidate"
+kind = "twin"
+twin = "amperite/sm86/kernels/cuda/gdn_prompt.cu"
 ported_from = "0a0f07ae"
 
 [[file]]
@@ -52,12 +53,14 @@ ported_from = "0a0f07ae"
 
 [[file]]
 path = "src/models/ernie55/kernels/ops.cu"
-kind = "twin-candidate"
+kind = "twin"
+twin = "amperite/sm86/models/ernie55/kernels/ops.cu"
 ported_from = "0a0f07ae"
 
 [[file]]
 path = "src/models/hy4flash/kernels/ops.cu"
-kind = "twin-candidate"
+kind = "twin"
+twin = "amperite/sm86/models/hy4flash/kernels/ops.cu"
 ported_from = "0a0f07ae"
 
 [[file]]
@@ -91,7 +94,8 @@ ported_from = "0a0f07ae"
 
 [[file]]
 path = "src/models/qwen4exp/kernels/dec_moe_vram.cu"
-kind = "twin-candidate"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/kernels/dec_moe_vram.cu"
 ported_from = "0a0f07ae"
 
 [[file]]
@@ -101,7 +105,8 @@ ported_from = "0a0f07ae"
 
 [[file]]
 path = "src/models/qwen4exp/kernels/hc_fp8_mix.cu"
-kind = "twin-candidate"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/kernels/hc_fp8_mix.cu"
 ported_from = "0a0f07ae"
 
 [[file]]
@@ -111,12 +116,14 @@ ported_from = "0a0f07ae"
 
 [[file]]
 path = "src/models/qwen4exp/kernels/qsa_mid.cu"
-kind = "twin-candidate"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/kernels/qsa_mid.cu"
 ported_from = "0a0f07ae"
 
 [[file]]
 path = "src/models/qwen4exp/kernels/verify_kernels.cu"
-kind = "twin-candidate"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/kernels/verify_kernels.cu"
 ported_from = "0a0f07ae"
 
 [[file]]
@@ -131,12 +138,14 @@ ported_from = "0a0f07ae"
 
 [[file]]
 path = "src/prefill/fp4_dense.cu"
-kind = "twin-candidate"
+kind = "twin"
+twin = "amperite/sm86/prefill/fp4_dense.cu"
 ported_from = "0a0f07ae"
 
 [[file]]
 path = "src/prefill/i8_gemm.cu"
-kind = "twin-candidate"
+kind = "twin"
+twin = "amperite/sm86/prefill/i8_gemm.cu"
 ported_from = "0a0f07ae"
 
 [[file]]
