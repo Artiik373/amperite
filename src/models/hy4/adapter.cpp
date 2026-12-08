@@ -447,7 +447,11 @@ public:
         return d > 0 ? d + 1 : 0;
     }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.json", "hy4"}; }
-    model::TokenNames token_names() const override { return {{"<\xef\xbd\x9chy_end:opensource\xef\xbd\x9c>"}, {}, {}}; }
+    model::TokenNames token_names() const override {
+        model::TokenNames n;
+        n.eos = {"<\xef\xbd\x9chy_end:opensource\xef\xbd\x9c>"};
+        return n;
+    }
     PreTokenizer pretokenizer() const override { return {}; }
     program::grammar::ToolForm tool_form() const override { return {}; }
 };

@@ -350,7 +350,7 @@ public:
 
     int max_slots() const override { return 1; }   // one slot: no slot flags
     program::GpuModes gpu_modes() const override { return {1, 0, 0}; }
-    model::TokenNames token_names() const override { return {{"<|message_sep|>\n\n", "</s>"}, "<|role_sep|>\n", "", "", ""}; }
+    model::TokenNames token_names() const override { return {{"<|message_sep|>\n\n", "</s>"}, "<|role_sep|>\n", "", "", "", ""}; }
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
         if (a == "--kv") {

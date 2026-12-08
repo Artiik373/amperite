@@ -2971,7 +2971,7 @@ private:
 
     void issue_engram_layer(size_t e) {
         const EngramInfo& en = m_.pack().engram;
-        const int n_cols = en.n_cols(), W = en.row_values;
+        const int n_cols = en.n_cols();
         Prefetch& p = pf_[e];
         p.valid.assign((size_t) pf_R_, 1.f);
         p.at.assign((size_t) pf_R_, -1);
@@ -2994,7 +2994,7 @@ private:
     void prefetch_next_chunk_engram() {
         const EngramInfo& en = m_.pack().engram;
         if (en.layers.empty() || next_chunk_R_ <= 0 || !next_chunk_toks_) return;
-        const int n_cols = en.n_cols(), W = en.row_values, R = next_chunk_R_;
+        const int n_cols = en.n_cols(), R = next_chunk_R_;
         const int64_t pos0 = next_chunk_pos0_;
         const int32_t* toks = next_chunk_toks_;
         Prefetch& p = next_pf_;
