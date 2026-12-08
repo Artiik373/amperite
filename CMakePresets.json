@@ -1,0 +1,21 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "amperite",
+      "displayName": "Amperite (sm_86, Amperite's model set)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "86",
+        "BASALT_MODELS": "qwen4exp;hy4flash;hy4;inkling2;gigachat4;ernie55;glm5next",
+        "CMAKE_PROJECT_basalt_INCLUDE": "${sourceDir}/amperite/overlay.cmake"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "amperite", "configurePreset": "amperite" }
+  ]
+}

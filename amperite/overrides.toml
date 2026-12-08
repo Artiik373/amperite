@@ -1,0 +1,174 @@
+# Basalt files that Amperite changes for sm_86, and the upstream Basalt commit each one was last reconciled with.
+# amperite/drift.py reads this: a file whose upstream copy changed after `ported_from` needs a look after each sync.
+#   patch          a small edit inside the Basalt file (a gate or an #else fallback); stays in place.
+#   twin-candidate a kernel Amperite rewrote; it should move to amperite/sm86/ as a replacement file (plan, step 3).
+
+[[file]]
+path = "CMakeLists.txt"
+kind = "patch"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "cmake/target_arch.cmake"
+kind = "patch"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "include/basalt/core/cuda_cc.hpp"
+kind = "patch"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "include/basalt/kernels/fp8_tma/fp8_gemm.cuh"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "include/basalt/kernels/narrow_bf16.cuh"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/kernels/cuda/expert_tile.cuh"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/kernels/cuda/gdn_prompt.cu"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/kernels/cuda/gdn_window.cu"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/kernels/cuda/gu2.cuh"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/models/ernie55/kernels/ops.cu"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/models/hy4flash/kernels/ops.cu"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/models/inkling2/dspark.cpp"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/models/inkling2/kernels/attn.cu"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/models/inkling2/kernels/glue.cu"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/models/inkling2/kernels/ops.cu"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/models/qwen4exp/kernels/dec_moe.cuh"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/models/qwen4exp/kernels/dec_moe_vram.cu"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/models/qwen4exp/kernels/dense_tc.cu"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/models/qwen4exp/kernels/hc_fp8_mix.cu"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/models/qwen4exp/kernels/hc_fused.cu"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/models/qwen4exp/kernels/qsa_mid.cu"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/models/qwen4exp/kernels/verify_kernels.cu"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/models/qwen4exp/prefill/kernels_body.inc"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/models/qwen4exp/qwen4exp.cmake"
+kind = "patch"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/prefill/fp4_dense.cu"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/prefill/i8_gemm.cu"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/prefill/mmq/mmq_common.cuh"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/prefill/q8_gemm.cu"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "src/program/gpu_select.cpp"
+kind = "patch"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "tests/models/qwen4exp/kernels/dec_gdn_parity.cpp"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "tests/models/qwen4exp/kernels/dense_tc_parity.cpp"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "tests/models/qwen4exp/kernels/gdn_head_split_parity.cpp"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "tests/models/qwen4exp/kernels/qsa_mid_parity.cpp"
+kind = "twin-candidate"
+ported_from = "0a0f07ae"
+
+[[file]]
+path = "tests/program/gpu_select_test.cpp"
+kind = "patch"
+ported_from = "0a0f07ae"
