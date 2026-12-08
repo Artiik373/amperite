@@ -260,7 +260,7 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
     return c;
 }
 
-std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const GpuModes& m, const std::vector<GpuCard>& visible) {
+std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const GpuModes& m, [[maybe_unused]] const std::vector<GpuCard>& visible) {
     if (c.mode == GpuMode::One) return {};
     const char* name = gpu_mode_name(c.mode);
     const int most = c.mode == GpuMode::Peer ? m.peer : c.mode == GpuMode::Split ? m.split : m.tensor;

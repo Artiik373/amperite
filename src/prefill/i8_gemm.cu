@@ -85,10 +85,10 @@ struct Cfg {
     static constexpr int BT = BT_, BR = BR_, WT = WT_, WR = WR_, ST = ST_;
     static constexpr int NT = WT * WR * 32 + 32;
     static constexpr int WTOK = BT / WT, WROW = BR / WR;
-    [[maybe_unused]] static constexpr int MT = WTOK / 16, MR = WROW / 8;
+    static constexpr int MT = WTOK / 16, MR = WROW / 8;
     static constexpr int ACT = ST * BT * BK, WGT = ST * BR * BK;
     static constexpr int SMEM = ACT + WGT + 2 * ST * 8;
-    static_assert(WTOK % 16 == 0 && WROW % 8 == 0 && BR <= 256 && BT <= 256 && SMEM <= 99 * 1024);
+    static_assert(MT > 0 && MR > 0 && WTOK % 16 == 0 && WROW % 8 == 0 && BR <= 256 && BT <= 256 && SMEM <= 99 * 1024);
 };
 using Big = Cfg<128, 256, 2, 4, 2>;     // NInfer's 128x256x128, warps 2x4, two stages
 using Mid = Cfg<128, 128, 4, 2, 2>;     // 128x128x128, warps 4x2
