@@ -198,3 +198,8 @@ ported_from = "0a0f07ae"
 path = "src/kernels/cuda/fp4_cvt.cuh"
 kind = "patch"
 ported_from = "03718b9a0"
+
+[[file]]
+path = "tests/core/loader_test.cpp"
+kind = "patch"   # upstream's cards_first test still expects the old "stages cuda0 ram" line; the loader prints "cuda0, ram"
+ported_from = "03718b9a0"
