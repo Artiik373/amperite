@@ -17,6 +17,9 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+_twins = Path(__file__).resolve().parents[2] / "amperite" / "sm86" / "tools" / "convert"   # the sm_86 converter twins win, as in the build
+if _twins.is_dir():
+    sys.path.insert(0, str(_twins))
 import convert  # noqa: E402
 import ggufq  # noqa: E402
 import hc8 as H  # noqa: E402
