@@ -2848,7 +2848,7 @@ class UsageAndStatus(unittest.TestCase):
                          len(self.engine.last_prompt))
         self.assertGreater(u["output_tokens"], 0)
         self.assertEqual(t["cache_n"], ClockedEngine.REUSED)
-        self.assertEqual(t["prompt_n"] + t["cache_n"], u["input_tokens"] + u["cache_read_input_tokens"])
+        self.assertEqual(t["prompt_n"] + t["cache_n"], u["input_tokens"] + u["cache_creation_input_tokens"] + u["cache_read_input_tokens"])
         self.assertEqual(t["predicted_n"], u["output_tokens"])
         self.assertAlmostEqual(t["predicted_per_second"], 50.0, delta=0.1)            # 20 ms a token
 
