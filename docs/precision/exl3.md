@@ -42,9 +42,6 @@ Both decode paths treat a transformed block of 128 inputs with `amax < 2^-100` a
 | N-gram table | With `ngram_embedding.safetensors` in the checkpoint: its EXL3 rows and head biases, as stored ([below](#n-gram-table)). Otherwise, or with `--ngram-from-base`, the base pack's. |
 | Tokenizer, drafter, vision | Copied from the base pack. |
 
-`--as-stored` takes no base pack and keeps a BF16-cored checkpoint's tensors as stored
-([Qwen4-35B-A3B RedShift](qwen4-35b-a3b.md#redshift-6bpw-as-stored)).
-
 ## N-gram table
 
 A checkpoint's `ngram_embedding.safetensors` holds the table as EXL3 ring rows: an fp16 scale and 160 steps of K bits

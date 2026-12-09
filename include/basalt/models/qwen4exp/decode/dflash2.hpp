@@ -198,7 +198,7 @@ private:
     cudaStream_t early_ = nullptr;   // commit_after's
     cudaEvent_t early_done_ = nullptr;
     void* act_ = nullptr;
-    void head_logits(const float* xn, int rows, cudaStream_t s);
+    void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
     float *x_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *tmp_ = nullptr;
     float *g_ = nullptr, *u_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;

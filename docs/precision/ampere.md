@@ -96,8 +96,27 @@ What the merge changes on sm_86. None of it is measured on Ampere yet.
 
 ## Qwen4exp packs kept as stored
 
-The paths a pack from `convert.py --exl3 DIR --as-stored` needs ([its formats](qwen4-35b-a3b.md#redshift-6bpw-as-stored)).
-They are new to Amperite. The kernel tests below pass on sm_86; the pack's KLD against BF16 is not measured yet.
+`python amperite/sm86/tools/convert/convert.py --exl3 DIR --as-stored --out PACK` packs a BF16-cored EXL3 checkpoint
+(`Qwen4-35B-A3B-RedShift-6bpw`) from its own files alone, every tensor in the form it stores it. The code is Amperite's
+own (twins in `amperite/sm86/`, tests in `amperite/tests/`). The kernel tests below pass on sm_86; the pack's KLD
+against BF16 is not measured yet.
+
+| Stage | Format |
+| --- | --- |
+| Routed experts | EXL3 mul1 as stored: gate and up K 5, down K 5 (K 6 on layers 22, 23, 26, 31, 38 and 39) |
+| Dense projections, router, hyper-connections, GDN, QSA, indexer, shared expert, PLE key/value | BF16 as stored |
+| Hyper-connections in decode | int8 copy (`hc8`) of the BF16 matrices, as for every pack |
+| Norms, GDN state tensors | F32: the BF16 values widened; norms with the "+1" folded in, GDN A as -exp(A_log) in double rounded to F32 |
+| PLE conv taps | BF16 as stored |
+| n-gram table (PLE) | FP8 E4M3 codes as stored, one scale (BF16, widened to F32) |
+| Output head, token embedding | BF16 as stored |
+| MTP drafter | BF16 as stored; experts' E4M3 codes as stored in F8_B128 blocks with their FP32 block scale |
+| Vision tower | BF16 matrices as stored; biases, norms and embeddings widened to F32 |
+| DFlash 2 drafter | None in the checkpoint; `convert.py --drafter DIR --into PACK` adds one (Q8_0 projections); the drafter reads the BF16 head |
+| Draft vocabulary | None (the checkpoint has none) |
+| KV cache | fp16 (default) or int8 |
+
+The GPU paths these formats take:
 
 | Path | Implementation | Numerics |
 |---|---|---|

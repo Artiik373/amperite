@@ -19,7 +19,6 @@
     python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from BASE.basalt --exl3 DIR --out MODEL.basalt [--dense-q8-0] [--ngram-from-base] \\
         [--name NAME] [--workers N] [--force]
-    python3 tools/convert/convert.py --exl3 DIR --as-stored --out MODEL.basalt [--name NAME] [--workers N] [--force]
 
 Inputs
   --gguf FILE        the model's GGUF: shard 1 of a split model (the others are found beside it) or --gguf per shard
@@ -111,11 +110,6 @@ From an EXL3 checkpoint (--sections-from with --exl3)
                      are BASE's, so BASE must be a pack of the same model (its vocabulary must be DIR's tokenizer's).
   --dense-q8-0       Q8_0 projections and shared experts whatever the source bitrate
   --ngram-from-base  BASE's n-gram table even when DIR holds ngram_embedding.safetensors
-  --as-stored        without --sections-from: the whole pack from DIR alone, each tensor as DIR stores it. The BF16 dense
-                     tensors, head, embedding and conv taps stay BF16 (norms widened to F32 with the "+1" folded in, the
-                     GDN A as -exp(A_log) in F32, GDN rows and heads in the engine's order); the FP8 n-gram table keeps
-                     its codes and its one scale; the drafter keeps its BF16 tensors and its block-FP8 experts as F8_B128
-                     rows; the vision tower, metadata and tokenizer come from DIR. No draft vocabulary.
 
 Dense requantization
     python3 tools/convert/convert.py --requant-dense-q6k PACK.basalt [--checkpoint DIR] --out MODEL.basalt [--workers N] [--force]
@@ -1257,23 +1251,13 @@ def from_checkpoint(a) -> None:
     base = ModelFile(str(src)) if src is not None else None
     base_meta = json.loads(base.read("meta")) if base is not None else {}
     q6k = not a.dense_q8_0
-    as_stored = bool(getattr(a, "as_stored", False))
     try:
-        if as_stored:
-            import exl3_checkpoint as E
-            from arch.qwen4exp import Qwen4ExpAsStored
-            ck = E.Exl3Checkpoint(a.exl3)
-        else:
-            ck = C.Checkpoint(a.checkpoint)
+        ck = C.Checkpoint(a.checkpoint)
         is_dense = ck.text.get("model_type") in Q4.DENSE_TYPES      # the dense architecture: a gated MLP, no routed experts
         if is_dense and base is not None:
             die("a dense qwen4 checkpoint takes no BASE: it has no drafter or vision sections to copy")
-        if as_stored:
-            experts = E.Exl3Experts(ck)
-            dense_src = E.Exl3Dense(ck, as_stored=True)
-        else:
-            experts = None if is_dense else C.CheckpointExperts(ck, a.expert_stats, a.expert_device, a.expert_batch)
-            dense_src = C.CheckpointDense(ck, q6k)
+        experts = None if is_dense else C.CheckpointExperts(ck, a.expert_stats, a.expert_device, a.expert_batch)
+        dense_src = C.CheckpointDense(ck, q6k)
         dense_i8 = C.DenseInt8(dense_src, a.dense_i8_scale) if a.dense_i8 else None
         # --dense-i8 only: the int8 copy is the only one; the projections it stands in for leave gguf
         dropped = set(dense_i8.replaced) if a.dense_i8 == "only" else set()
@@ -1281,14 +1265,11 @@ def from_checkpoint(a) -> None:
         # a Qwen4-MoE config may have no per-layer embeddings, or several layers with one n-gram table each
         ple_layers = sorted({int(m.group(1)) for k in ck.t for m in [re.match(r"model\.language_model\.layers\.(\d+)\.ple\.key_proj\.weight$", k)] if m})
         ple_dim = S.PLE_DIM if base is not None else Q4.Spec.from_text_config(ck.text).ple_head_dim
-        ples = [C.ple_table(ck, ple_dim, quant="f8_e4m3" if as_stored else a.ple_q or "q8_0",
-                            layer=l if len(ple_layers) > 1 else None) for l in ple_layers]
+        ples = [C.ple_table(ck, ple_dim, quant=a.ple_q or "q8_0", layer=l if len(ple_layers) > 1 else None) for l in ple_layers]
         if len(ples) > 1 and base is not None:
             die("a BASE has one n-gram table")
-        if as_stored and any(p.type_name != "F8_E4M3" for p in ples):
-            die("--as-stored keeps an n-gram table only as FP8 codes with one scale")
-        kv = C.model_kv(ck, 32 if as_stored else 18 if q6k else 7, a.name)
-        dense = S.Dense(dense_src, False, Qwen4ExpAsStored() if as_stored else S.QWEN)
+        kv = C.model_kv(ck, 18 if q6k else 7, a.name)
+        dense = S.Dense(dense_src, False)
     except (S.ConvertError, Q4.SpecError) as e:
         die(str(e))
     if base is not None:
@@ -1306,10 +1287,10 @@ def from_checkpoint(a) -> None:
     ck_mtp = None
     if base is None and not is_dense and any(n.startswith("mtp.") for n in ck.t):
         try:
-            ck_mtp = C.CheckpointMtp(ck, as_stored=as_stored)
+            ck_mtp = C.CheckpointMtp(ck)
         except S.ConvertError as e:
             die(str(e))
-    draft_vocab = qwen4_draft_vocab(len(kv["tokenizer.ggml.tokens"])) if ck_mtp is not None and not as_stored else None
+    draft_vocab = qwen4_draft_vocab(len(kv["tokenizer.ggml.tokens"])) if ck_mtp is not None else None
     if vision:
         import checkpoint_qwen35 as Q35
         if not (ck.dir / "preprocessor_config.json").is_file():
@@ -1340,9 +1321,6 @@ def from_checkpoint(a) -> None:
                     parts.append(dense_src.bytes(n).tobytes())
             for ple in ples:
                 parts.append(Stream(ple.nbytes, ple.chunks(pool)))
-            f8_scale = len(ples) == 1 and ples[0].type_name == "F8_E4M3"
-            if f8_scale:   # the F8 table's one scale, beside it
-                parts.append(ples[0].scale_f32)
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             if dense_i8 is not None:
@@ -1393,8 +1371,6 @@ def from_checkpoint(a) -> None:
             for pn, ple in zip(ple_names, ples):
                 tens[pn] = {"type": ple.type_name, "type_id": ple.type_id, "shape": [ple.dim, ple.rows],
                             "bytes": ple.nbytes, "offset": tensor_offsets[pn]}
-            if f8_scale:
-                tens[S.PLE_SCALE_NAME] = {"type": "F32", "type_id": 0, "shape": [1], "bytes": 4, "offset": offs[-1]}
             ck_files = sorted(set(ck.shards) | {p for ple in ples for p in ple.paths})
             meta = {
                 "format": "basalt", "version": 2, "name": a.name or base_meta.get("name") or ck.dir.name,
@@ -1414,14 +1390,14 @@ def from_checkpoint(a) -> None:
             if vision:
                 meta["vision"] = vision_meta
             if ck_mtp is not None:
-                meta["mtp"] = {"source_sha256": ck_mtp.source_sha256(), "expert_format": "f8_b128" if as_stored else "q2_0",
+                meta["mtp"] = {"source_sha256": ck_mtp.source_sha256(), "expert_format": "q2_0",
                                "draft_vocab": draft_vocab is not None,
                                "dense": {"tuning": None}, "from": "checkpoint mtp.*"}
             if tuned_sha:
                 meta["mtp"] = {**meta["mtp"], "dense": {"tuning": "self_distilled", "sha256": tuned_sha}}
             used = sorted({t.how for t in dense_src.tensors.values()})
             srcs = list(dense_src.sources.values())
-            meta["checkpoint"] = None if as_stored else {
+            meta["checkpoint"] = {
                 "dir": Path(a.checkpoint).name, "config_sha256": hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest(),
                 "experts": None if experts is None else {
                             "format": "nvfp4",
@@ -1441,20 +1417,6 @@ def from_checkpoint(a) -> None:
                     "path": src.name, "size": src.stat().st_size,
                     "fingerprint_sha256_first_last_64mib_and_size": fingerprint(src),
                     "copied": [n for n in base.names() if n.startswith(("mtp/", "vision/"))]}}
-            if as_stored:
-                del meta["checkpoint"]
-                meta["exl3"] = {
-                    "dir": ck.dir.name, "config_sha256": hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest(),
-                    "quantization_config": {k: v for k, v in ck.quant.items() if not isinstance(v, (dict, list))},
-                    "as_stored": True,
-                    "experts": {"format": "exl3 mul1", "source": "trellis (int16 tiles), suh, svh (fp16)",
-                                "repack": "trellis words unchanged, tiles reordered output-major; vectors unchanged",
-                                "bits_per_weight_gate_up/down": experts.bitrates()},
-                    "dense": {"stored <- source": dense_src.source_types(),
-                              "transforms": {k: C.METHODS[k] for k in used}},
-                    "n_gram_table": ples[0].conversion if ples else None,
-                    "mtp": "BF16 tensors as stored (norms +1 in F32); the experts' E4M3 codes as stored, F8_B128 rows "
-                           "with their 128 x 128 block's FP32 scale"}
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
@@ -1953,8 +1915,6 @@ def main():
                     help="an EXL3 checkpoint: with --sections-from, the language model is read from it")
     ap.add_argument("--chat-template", metavar="FILE",
                     help="with --exl3: FILE becomes the pack's chat template instead of --sections-from's")
-    ap.add_argument("--as-stored", action="store_true",
-                    help="with --exl3 and no --sections-from: the whole pack from DIR, every tensor as stored")
     ap.add_argument("--ngram-from-base", action="store_true",
                     help="with --exl3: the n-gram table is BASE's even when DIR holds ngram_embedding.safetensors")
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
@@ -2060,15 +2020,6 @@ def main():
         if a.sections_from or a.gguf or a.dense_q8_0 or a.dry_run or a.dflash2:
             ap.error("--requant-dense-q6k takes only --checkpoint, --out, --workers and --force")
         requant_dense(a)
-        return
-    if a.as_stored:
-        if not a.exl3 or a.sections_from or a.checkpoint or a.gguf or a.mmproj or a.mtp_source or a.mtp_dense \
-                or a.draft_vocab or a.compat_bf16 or a.no_vision or a.drafter or a.head or a.dry_run or a.dflash2 \
-                or a.nvfp4 or a.hf_dir or a.dense_q8_0 or a.chat_template or a.ngram_from_base or a.ple_q or a.dense_i8:
-            ap.error("--as-stored takes --exl3, --out, --name, --workers and --force")
-        if not Path(a.exl3).is_dir():
-            ap.error(f"missing input: {a.exl3}")
-        from_checkpoint(a)
         return
     if a.exl3:
         if not a.sections_from or a.checkpoint or a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab \

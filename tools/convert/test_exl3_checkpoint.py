@@ -346,26 +346,6 @@ class NgramSourceTest(unittest.TestCase):
 
 
 class Exl3CheckpointTest(unittest.TestCase):
-    def test_stacked_experts_read_as_per_expert_ones(self):
-        """One [n_expert, ...] tensor per layer, matrix and part, under a non-exl3 quant_method, gives the same blobs."""
-        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b, multiprocessing.Pool(2) as pool:
-            arrays = make(Path(a))
-            t = {}
-            for l in range(NL):
-                for r in E.ROLES:
-                    p = f"model.language_model.layers.{l}.mlp.experts."
-                    for part, dt in (("trellis", "I16"), ("suh", "F16"), ("svh", "F16")):
-                        x = np.stack([arrays[f"{p}{e}.{r}.{part}"] for e in range(NE)])
-                        t[f"{p}{r}.{part}"] = (dt, x.shape, x.tobytes())
-                    t[f"{p}{r}.mul1"] = ("I32", (), np.array(X.MUL1_MULT, dtype="<u4").tobytes())
-            cfg = json.loads((Path(a) / "config.json").read_text())
-            cfg["quantization_config"] = {"quant_method": "fp8"}
-            (Path(b) / "config.json").write_text(json.dumps(cfg))
-            write_safetensors(Path(b) / "model-00001-of-00001.safetensors", t)
-            want, got = (E.Exl3Experts(E.Exl3Checkpoint(d)) for d in (a, b))
-            self.assertEqual(got.layout_text(), want.layout_text())
-            self.assertEqual(b"".join(got.chunks(pool, group=2)), b"".join(want.chunks(pool, group=2)))
-
     def test_blobs_hold_the_checkpoint_weights(self):
         with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(2) as pool:
             d = Path(tmp)

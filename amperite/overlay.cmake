@@ -2,11 +2,21 @@
 # amperite/overrides.toml). It schedules amperite_apply() for the end of the top
 # CMakeLists.txt, when every target exists, to swap Basalt kernel sources for their sm_86 twins in amperite/sm86/.
 #
+# amperite/tests.cmake registers Amperite's own tests.
 # amperite/twins.cmake lists the swaps as  <basalt path> <twin path under amperite/sm86>  pairs in AMPERITE_TWINS.
 set(AMPERITE_ROOT ${CMAKE_CURRENT_LIST_DIR})
 include(${AMPERITE_ROOT}/twins.cmake)
 
 function(amperite_apply)
+  # header twins: amperite/sm86/include/basalt/... comes before include/ on every compiled target, so a
+  # "basalt/..." include finds Amperite's copy (all such includes are written from the include root)
+  get_property(_all DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTY BUILDSYSTEM_TARGETS)
+  foreach(_t IN LISTS _all)
+    get_target_property(_type ${_t} TYPE)
+    if(_type MATCHES "^(EXECUTABLE|STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY|OBJECT_LIBRARY)$")
+      target_include_directories(${_t} BEFORE PRIVATE ${AMPERITE_ROOT}/sm86/include)
+    endif()
+  endforeach()
   list(LENGTH AMPERITE_TWINS _n)
   if(_n EQUAL 0)
     return()
@@ -24,6 +34,11 @@ function(amperite_apply)
     endif()
     if(NOT EXISTS ${_twin_abs})
       message(FATAL_ERROR "amperite: twin ${_twin_abs} for ${_orig} does not exist")
+    endif()
+    # per-source compile options of the original (set_source_files_properties in the top CMakeLists.txt) go to its twin
+    get_source_file_property(_opts ${_orig_abs} DIRECTORY ${CMAKE_SOURCE_DIR} COMPILE_OPTIONS)
+    if(_opts)
+      set_source_files_properties(${_twin_abs} DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTIES COMPILE_OPTIONS "${_opts}")
     endif()
     set(_swapped FALSE)
     foreach(_t IN LISTS _targets)
@@ -56,4 +71,6 @@ function(amperite_apply)
   endforeach()
 endfunction()
 
+# Amperite-only tests, registered first so the swaps and header twins reach them too
+cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL include ${AMPERITE_ROOT}/tests.cmake)
 cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL amperite_apply)

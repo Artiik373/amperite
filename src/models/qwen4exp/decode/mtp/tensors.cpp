@@ -61,7 +61,6 @@ bool MtpDrafter::parse_index(const FileRange& index, std::vector<Tensor>& out, E
         is >> t.name >> t.kind >> t.rows >> t.cols >> t.off >> t.bytes;
         if (!is) { err = "mtp: malformed dense index line: " + line; return false; }
         if (t.kind == "q8_0") t.type = 8;   // GGML_TYPE_Q8_0
-        else if (t.kind == "bf16" && t.rows > 1 && t.cols > 1) t.type = 30;   // a projection read as stored (BF16)
         else if (t.kind == "ms") {   // rows of ms_row_bytes(cols, K), then int8 signs[cols]: K is implied
             for (int k = 2; k <= 6 && t.type < 0; ++k)
                 if ((uint64_t) t.rows * ms_row_bytes((uint64_t) t.cols, k) + (uint64_t) t.cols == t.bytes) t.type = 120 + k;

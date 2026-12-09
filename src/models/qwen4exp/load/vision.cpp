@@ -114,21 +114,20 @@ int vision(Context& context) {
         ss.ple.w.norm_key = (const float*) wnk->data;
         ss.ple.w.norm_query = (const float*) wnq->data;
         ss.ple.w.norm_conv = (const float*) wnc->data;
-        // The conv1d kernels read F16 or BF16 words, so the kind is a claim about the stored form.  A tensor kept as F32
-        // would hand them the low halves of the f32 words: a plausible wrong layer-1 routing, not an error.  The
-        // converter narrows it to F16 (index kind 3) or keeps the checkpoint's BF16 (kind 1); others are refused here.
-        const bool bf16 = wc->kind == basalt::core::WeightKind::Bf16InF32;
+        // The conv1d kernel reads F16, so this cast is a claim about the stored form.  A tensor kept as F32 would hand
+        // the kernel the low halves of the f32 words: a plausible wrong layer-1 routing, not an error.  The converter
+        // narrows it (index kind 3); a file that was not converted that way is refused here.  BF16 (kind 4) has the
+        // same size and is not F16.
         const bool f16 = wc->kind == basalt::core::WeightKind::F16InF32 ||
                          (wc->kind == basalt::core::WeightKind::Verbatim && wc->code_bits == 0);
-        if (!(f16 || bf16) || wc->bytes != (uint64_t) wc->elements * 2) {
-            basalt::log::error("basalt generate", "blk.1.ple_conv1d.weight is not stored as F16 or BF16 (index kind %d, "
-                                 "%llu B for %lld values); the PLE conv1d kernels read F16 or BF16 - convert the model "
-                                 "again with tools/convert/convert.py",
+        if (!f16 || wc->bytes != (uint64_t) wc->elements * 2) {
+            basalt::log::error("basalt generate", "blk.1.ple_conv1d.weight is not stored as F16 (index kind %d, "
+                                 "%llu B for %lld values); the PLE conv1d kernel reads F16 - convert the model again "
+                                 "with tools/convert/convert.py",
                          (int) wc->kind, (unsigned long long) wc->bytes, (long long) wc->elements);
             return 1;
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.w.conv1d_bf16 = bf16;
         ss.ple.consts = ple_consts;
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;

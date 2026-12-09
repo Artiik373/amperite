@@ -767,12 +767,9 @@ class CheckpointDense:
             x = x + np.float32(1)
         if t.how == "negexp":
             x = (-np.exp(x.astype(np.float64))).astype(np.float32)
-        if t.how == "vcols":   # the out-projection's input columns, not its rows
-            x = x[:, _index(t.how, x.shape[1], 0, self.gdn[1], self.gdn[0], self.gdn[2])]
-        else:
-            idx = _index(t.how, x.shape[0], self.gdn_first, self.gdn[1], self.gdn[0], self.gdn[2])
-            if idx is not None:
-                x = x[idx]
+        idx = _index(t.how, x.shape[0], self.gdn_first, self.gdn[1], self.gdn[0], self.gdn[2])
+        if idx is not None:
+            x = x[idx]
         return np.ascontiguousarray(x, dtype=np.float32)
 
     def bytes(self, name) -> np.ndarray:
@@ -1536,15 +1533,12 @@ class CheckpointMtp:
 
     tuned = None
     tuned_sha256 = None
-    F8B = 132   # an F8_B128 block: the FP32 scale, then 128 E4M3 codes
 
-    def __init__(self, ck: Checkpoint, held_elsewhere=frozenset(), as_stored: bool = False):
+    def __init__(self, ck: Checkpoint, held_elsewhere=frozenset()):
         """`held_elsewhere`: the mtp/dense names of tensors the pack keeps in another section alone (a --one-copy pack's
-        hyper-connection matrices, in hc_fp8); they stay out of mtp/dense.  `as_stored`: every projection BF16 as stored,
-        and the experts' block-FP8 codes and scales as F8_B128 rows (each row's blocks carry the 128 x 128 block's scale),
-        nothing rounded."""
+        hyper-connection matrices, in hc_fp8); they stay out of mtp/dense."""
         tc = ck.text
-        self.ck, self.as_stored = ck, as_stored
+        self.ck = ck
         self.h, self.ff, self.ne = int(tc["hidden_size"]), int(tc["moe_intermediate_size"]), int(tc["num_experts"])
         self.names = sorted(n for n in ck.t if n.startswith("mtp.") and not n.endswith("weight_scale_inv")
                             and not re.match(r"mtp\.layers\.0\.mlp\.experts\.", n)
@@ -1558,16 +1552,6 @@ class CheckpointMtp:
         if self.fused:
             for n, shp in ((p + "gate_up_proj", [self.ne, 2 * self.ff, self.h]), (p + "down_proj", [self.ne, self.h, self.ff])):
                 ck.need(n, "BF16", shp)
-        if as_stored:
-            if self.fused or self.h % FP8_BLOCK or self.ff % FP8_BLOCK:
-                raise S.ConvertError("--as-stored keeps a drafter's experts only as per-expert block FP8")
-            for e in range(self.ne):
-                for r, shp in (("gate_proj", [self.ff, self.h]), ("up_proj", [self.ff, self.h]), ("down_proj", [self.h, self.ff])):
-                    ck.need(f"{p}{e}.{r}.weight", "F8_E4M3", shp)
-                    ck.need(f"{p}{e}.{r}.weight_scale_inv", "F32", [shp[0] // FP8_BLOCK, shp[1] // FP8_BLOCK])
-            for n in self.names:
-                if ck.t[n][2] != "BF16":
-                    raise S.ConvertError(f"{n} is {ck.t[n][2]}; --as-stored reads only BF16 drafter tensors")
         self.dense_lines: list[str] = []
         self.dense_bytes = 0
 
@@ -1610,7 +1594,7 @@ class CheckpointMtp:
             else:
                 u16 = u16.reshape(u16.shape[0], -1)
                 rows, cols = u16.shape
-                if short in S.MTP_Q8 and not self.as_stored:
+                if short in S.MTP_Q8:
                     raw, kind = S.q8_0(S._bf16_to_f32(u16)), "q8_0"
                 else:
                     raw, kind = u16.tobytes(), "bf16"
@@ -1624,13 +1608,10 @@ class CheckpointMtp:
         self.dense_bytes = off
 
     def dense_index(self) -> bytes:
-        lines = self.dense_lines + ([f"#experts gguf 47 47 {self.expert_bytes // self.ne}"] if self.as_stored else [])
-        return ("\n".join(lines) + "\n").encode("utf-8")
+        return ("\n".join(self.dense_lines) + "\n").encode("utf-8")
 
     @property
     def expert_bytes(self) -> int:
-        if self.as_stored:   # gate and up rows of h, down rows of ff, as F8_B128 blocks
-            return self.ne * (2 * self.ff * self.h + self.h * self.ff) // FP8_BLOCK * self.F8B
         return self.ne * 3 * (self.h * self.ff * 18 // 64)
 
     def expert_chunks(self, pool=None, depth: int = 16):
@@ -1643,46 +1624,17 @@ class CheckpointMtp:
             def mats(e):
                 return tuple(self._where(f"{p}{e}.{r}.weight") for r in ("gate_proj", "up_proj", "down_proj"))
             jobs = (("per", mats(e), None, self.h, self.ff, e) for e in range(self.ne))
-        job = _ck_mtp_expert_job
-        if self.as_stored:
-            job, jobs = _ck_mtp_f8b_job, (mats(e) for e in range(self.ne))
         if pool is not None:
-            for b in bounded_imap(pool, job, jobs, depth):
-                if isinstance(b, str):
-                    raise S.ConvertError(f"a drafter expert: {b}")
-                yield b
+            yield from bounded_imap(pool, _ck_mtp_expert_job, jobs, depth)
             return
         for j in jobs:
-            b = job(j)
-            if isinstance(b, str):
-                raise S.ConvertError(f"a drafter expert: {b}")
-            yield b
+            yield _ck_mtp_expert_job(j)
 
     def _where(self, name):
         p, off, dt, shape, nb = self.ck.t[name]
         base = name[:-len(".weight")]
         si = self.ck.t.get(base + ".weight_scale_inv")
         return (p, off, dt, tuple(shape), None if si is None else (si[0], si[1], si[2], tuple(si[3])))
-
-
-def _ck_mtp_f8b_job(mats) -> bytes | str:
-    """One drafter expert's gate, up and down matrices as F8_B128 rows: per 128 values of a row its 128 x 128 block's
-    FP32 scale, then the 128 E4M3 codes as stored."""
-    out = []
-    for p, off, dt, shape, si in mats:
-        rows, cols = shape
-        sp, so, _, sshape = si
-        codes = np.fromfile(p, dtype=np.uint8, count=rows * cols, offset=off).reshape(rows, cols // FP8_BLOCK, FP8_BLOCK)
-        if np.count_nonzero((codes & 0x7F) == 0x7F):
-            return f"{p.name}+{off}: a NaN code"
-        sc = np.fromfile(sp, dtype="<f4", count=int(np.prod(sshape)), offset=so).reshape(sshape)
-        if not np.isfinite(sc).all():
-            return f"{sp.name}+{so}: a non-finite scale"
-        blk = np.empty((rows, cols // FP8_BLOCK, CheckpointMtp.F8B), np.uint8)
-        blk[..., :4] = np.repeat(sc, FP8_BLOCK, axis=0).astype("<f4")[..., None].view(np.uint8)
-        blk[..., 4:] = codes
-        out.append(blk.tobytes())
-    return b"".join(out)
 
 
 def _round_bf16(x: np.ndarray) -> np.ndarray:

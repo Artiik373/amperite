@@ -55,10 +55,6 @@ bool Verifier::hs_two_stage(int type, int64_t n_vocab, int64_t n_embd, int max_t
 // the peer's copy of the input: the q8_1 columns, then the list length
 static size_t hs_two_input_bytes(int N, int T) { return basalt::kernels::q80p_vhead_input_bytes(N, T); }
 
-size_t verify_detail::head_input_bytes(int type, int n_embd, int T) {
-    return type == 30 ? (size_t) n_embd * (size_t) T * 4 : basalt::kernels::native_q8_1_bytes(n_embd, T);
-}
-
 int64_t Verifier::hs_peer_bytes(size_t row_bytes, int type, int64_t n_vocab, int64_t n_embd, int max_t, int dev0, int dev1) {
     if (dev1 < 0 || dev1 == dev0) return 0;
     if (hs_two_stage(type, n_vocab, n_embd, max_t, dev0, dev1)) {
@@ -71,7 +67,7 @@ int64_t Verifier::hs_peer_bytes(size_t row_bytes, int type, int64_t n_vocab, int
                              dev0, dev1);
     if (rows == 0) return 0;
     const int64_t r1 = n_vocab - rows;
-    return r1 * (int64_t) row_bytes + (int64_t) head_input_bytes(type, (int) n_embd, max_t) +
+    return r1 * (int64_t) row_bytes + (int64_t) basalt::kernels::native_q8_1_bytes((int) n_embd, max_t) +
            (int64_t) max_t * r1 * 4;
 }
 
@@ -134,7 +130,7 @@ void Verifier::hs_init() {
     if (rows == 0) return;
     // planned on a solo window; the buffers hold the widest window, a batch window's (max_t_ columns)
     const int r1 = V - rows;
-    const size_t xb = head_input_bytes(head_->type(), N, max_t_);
+    const size_t xb = basalt::kernels::native_q8_1_bytes(N, max_t_);
     bool ok;
     {
         const OnDevice on(dm_->pdev);

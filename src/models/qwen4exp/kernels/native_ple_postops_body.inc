@@ -8,10 +8,6 @@ __device__ float warp_sum(float x) {
     for (int offset = 16; offset; offset >>= 1) x += __shfl_xor_sync(0xffffffffu, x, offset);
     return x;
 }
-// a conv tap's weight: F16 bits, or the checkpoint's BF16 bits (`bf16`), both exact in f32
-__device__ __forceinline__ float conv_w(const uint16_t* weights, int i, bool bf16) {
-    return bf16 ? __uint_as_float((uint32_t) weights[i] << 16) : __half2float(__ushort_as_half(weights[i]));
-}
 __global__ void gate_kernel(const float* key, const float* query, float* gate, float scale) {
     // SUM_ROWS selects 512 threads for four rows on the target GPU. Preserve
     // its eight partial lanes and materialized MUL rounding (never a dot FMA).
@@ -44,7 +40,7 @@ __global__ void broadcast_kernel(const float* value, const float* gate, float* g
     if (i < D) gated[i] = __fmul_rn(value[i % N], gate[i / N]);
 }
 __global__ void conv_residual_kernel(const float* history, const float* normalized,
-                                    const uint16_t* weights, bool bf16, const float* hidden,
+                                    const uint16_t* weights, const float* hidden,
                                     const float* gated, float* conv, float* result) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
@@ -52,7 +48,7 @@ __global__ void conv_residual_kernel(const float* history, const float* normaliz
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const float x = k == 3 ? normalized[c] : history[c * HISTORY + 3 * k];
-        const float w = conv_w(weights, c * 4 + k, bf16);
+        const float w = __half2float(__ushort_as_half(weights[c * 4 + k]));
         const float term = __fmul_rn(x, w);
         sum = k == 0 ? term : __fadd_rn(sum, term);
     }
@@ -144,7 +140,7 @@ __global__ void __launch_bounds__(1024) rms_gated_kernel(const float* __restrict
     for (int col = threadIdx.x; col < N; col += 1024) output[row * N + col] = scale * __fmul_rn(v[col], g) * gm[col];
 }
 // the dilated conv (taps 9, 6, 3 tokens back and this one) and the residual; a tap before the chunk reads the history
-__global__ void conv_residual_batch_kernel(const float* history, const float* normalized, const uint16_t* weights, bool bf16,
+__global__ void conv_residual_batch_kernel(const float* history, const float* normalized, const uint16_t* weights,
                                            float* hidden, const float* value, const float* gate, int T) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(T) * D) return;
@@ -155,7 +151,7 @@ __global__ void conv_residual_batch_kernel(const float* history, const float* no
     for (int k = 0; k < 4; ++k) {
         const int p = t - 9 + 3 * k;             // the token this tap reads (k == 3: this one)
         const float x = p >= 0 ? normalized[size_t(p) * D + c] : history[size_t(c) * HISTORY + (9 + p)];
-        const float wk = conv_w(weights, c * 4 + k, bf16);
+        const float wk = __half2float(__ushort_as_half(weights[c * 4 + k]));
         const float term = __fmul_rn(x, wk);
         sum = k == 0 ? term : __fadd_rn(sum, term);
     }
@@ -286,14 +282,13 @@ __device__ __forceinline__ void ple_win_rows_dev(const PleWinRows& a, int h, int
 __global__ void __launch_bounds__(1024) ple_win_rows_kernel(PleWinRows a) { ple_win_rows_dev(a, blockIdx.x, blockIdx.y); }
 // channel c: the T rows' conv and residual in order, each row's advanced history copied out, the last kept
 __device__ __forceinline__ void ple_win_conv_dev(float* R, const float* gated, const float* normalized,
-                                                 const uint16_t* weights, bool bf16, float* history, float* snap, int T,
-                                                 int c) {
+                                                 const uint16_t* weights, float* history, float* snap, int T, int c) {
     if (c >= D) return;
     float hist[HISTORY], wk[4];
 #pragma unroll
     for (int r = 0; r < HISTORY; ++r) hist[r] = history[size_t(c) * HISTORY + r];
 #pragma unroll
-    for (int k = 0; k < 4; ++k) wk[k] = conv_w(weights, c * 4 + k, bf16);
+    for (int k = 0; k < 4; ++k) wk[k] = __half2float(__ushort_as_half(weights[c * 4 + k]));
     float last[HISTORY];
     for (int t = 0; t < T; ++t) {
         float sum = 0;
@@ -318,20 +313,19 @@ __device__ __forceinline__ void ple_win_conv_dev(float* R, const float* gated, c
     for (int r = 0; r < HISTORY; ++r) history[size_t(c) * HISTORY + r] = last[r];
 }
 __global__ void __launch_bounds__(128) ple_win_conv_kernel(float* R, const float* gated, const float* normalized,
-                                                          const uint16_t* weights, bool bf16, float* history, float* snap,
-                                                          int T) {
-    ple_win_conv_dev(R, gated, normalized, weights, bf16, history, snap, T, blockIdx.x * blockDim.x + threadIdx.x);
+                                                          const uint16_t* weights, float* history, float* snap, int T) {
+    ple_win_conv_dev(R, gated, normalized, weights, history, snap, T, blockIdx.x * blockDim.x + threadIdx.x);
 }
 
 // the rows are segments of different sequences: a segment's first row runs its rows' conv in order over the history
 // held at that row, the others are idle
 __global__ void __launch_bounds__(128) ple_win_conv_seg_kernel(float* R, const float* gated, const float* normalized,
-                                                              const uint16_t* weights, bool bf16, float* history,
-                                                              float* snap, const SegRow* __restrict__ rows) {
+                                                              const uint16_t* weights, float* history, float* snap,
+                                                              const SegRow* __restrict__ rows) {
     const SegRow r = rows[blockIdx.y];
     if (r.j != 0) return;
     const size_t t = r.row0;
-    ple_win_conv_dev(R + t * D, gated + t * D, normalized + t * D, weights, bf16, history + t * HISTORY * D,
+    ple_win_conv_dev(R + t * D, gated + t * D, normalized + t * D, weights, history + t * HISTORY * D,
                      snap + t * HISTORY * D, r.n, blockIdx.x * blockDim.x + threadIdx.x);
 }
 
@@ -377,7 +371,7 @@ void native_ple_postops(const float* projected_key, const float* hidden,
     broadcast_kernel<<<D/256,256,0,st>>>(value,b.gate,b.gated);
     launch_check();
     native_gr_rms_norm_weighted(b.gated,w.norm_conv,b.normalized,N,H,NG_RMS_EPS,stream);
-    conv_residual_kernel<<<D/256,256,0,st>>>(history,b.normalized,w.conv1d_f16,w.conv1d_bf16,hidden,b.gated,b.conv,b.result);
+    conv_residual_kernel<<<D/256,256,0,st>>>(history,b.normalized,w.conv1d_f16,hidden,b.gated,b.conv,b.result);
     launch_check();
 }
 
@@ -394,10 +388,9 @@ void native_ple_window(const PleWindowArgs& a, const PleWeights& w, void* stream
     ple_win_rows_kernel<<<dim3(H, unsigned(a.T)), 1024, 0, st>>>(r);
     if (a.segs)
         ple_win_conv_seg_kernel<<<dim3(D / 128, unsigned(a.T)), 128, 0, st>>>(a.R, r.gated, r.normalized, w.conv1d_f16,
-                                                                              w.conv1d_bf16, a.history, a.hist_snap, a.segs);
+                                                                              a.history, a.hist_snap, a.segs);
     else
-        ple_win_conv_kernel<<<D / 128, 128, 0, st>>>(a.R, r.gated, r.normalized, w.conv1d_f16, w.conv1d_bf16, a.history,
-                                                    a.hist_snap, a.T);
+        ple_win_conv_kernel<<<D / 128, 128, 0, st>>>(a.R, r.gated, r.normalized, w.conv1d_f16, a.history, a.hist_snap, a.T);
     launch_check();
 }
 
@@ -410,8 +403,7 @@ void native_ple_postops_batch(const float* key, float* hidden, const float* valu
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
     gate_norm_kernel<<<rows, 1024, 0, st>>>(key, hidden, w.norm_key, w.norm_query, gate, 1.0f / std::sqrt(float(N)));
     rms_gated_kernel<<<rows, 1024, 0, st>>>(value, gate, w.norm_conv, query_norm);
-    conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, w.conv1d_bf16, hidden, value, gate,
-                                                               T);
+    conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, value, gate, T);
     history_batch_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T);
     launch_check();
 }

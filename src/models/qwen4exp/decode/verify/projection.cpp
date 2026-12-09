@@ -2,10 +2,8 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include <cmath>
-#include <cstdlib>
 #include <mutex>
 #include <set>
 #include <string>
@@ -25,15 +23,7 @@ void note_fallback(const char* what, int a, int b) {
 // native_mmvq (either one for every window width, so a column's value never depends on T).  A 2048-wide model also
 // takes the GDN z and the QSA k/v projections on dense_tc: its batch windows run them faster there.
 void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s,
-                bool allow_dtc, const float* xf) {
-    if (type == 30) {   // BF16 rows read the fp32 activations
-        if (!xf) {
-            basalt::log::error("basalt verify", "BF16 projection without fp32 input (n_in %d n_out %d)", n_in, n_out);
-            std::exit(1);
-        }
-        kernels::bf16_gemv_fp32_mmvf_multi(xf, n_in, (const uint16_t*) w, y, n_out, n_in, n_out, n, s);
-        return;
-    }
+                bool allow_dtc) {
     const int mask = kernels::dense_tc_mask() | (n_in == 2048 ? 2 | 32 : 0);
     if (allow_dtc && (mask & bit) && kernels::dense_tc_supported(type, n_in, n_out, w) &&
         kernels::dense_tc_type_on(type))

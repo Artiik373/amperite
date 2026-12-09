@@ -120,7 +120,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
                               "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
-    for (const char* n : required) if (!q8(n)) { err = std::string("mtp: ") + n + " is missing (a bf16, q8_0, exl3 or ms projection)"; return false; }
+    for (const char* n : required) if (!q8(n)) { err = std::string("mtp: ") + n + " is missing (a q8_0, exl3 or ms projection)"; return false; }
     if (ex_.native) {   // the experts' kernels are checked before anything else is allocated
         if (!basalt::kernels::native_expert_supported(ex_.gu_type, ex_.d_type, g.n_embd, g.n_ff) ||
             basalt::kernels::native_expert_layout(ex_.gu_type, ex_.d_type, g.n_embd, g.n_ff).bytes != ex_.blob) {

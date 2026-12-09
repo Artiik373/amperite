@@ -142,8 +142,6 @@ inline const char* ggml_type_name(uint32_t t) {
         return "MS_C6";
     case 46:
         return "MXFP8";
-    case 47:
-        return "F8_B128";
     // EXL3 mul1 experts (kernels/cpu/exl3_cpu.hpp): 160 + 2 K
     case 162:
         return "EXL3_1";

@@ -69,11 +69,8 @@ void note_fallback(const char* what, int a, int b);
 // a batch window's GDN layers run the segmented split recurrence, where a one-row segment writes its state back in place
 // and its commit is the conv history alone; Flash-Next's width keeps its own batch path
 inline bool batch_gdn_in_place(int64_t n_embd) { return n_embd == 2048; }
-// xf: the fp32 rows xq was quantized from, read by a BF16 (type 30) matrix
 void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s,
-                bool allow_dtc = true, const float* xf = nullptr);
+                bool allow_dtc = true);
 double card_bandwidth(int dev);
-// the head's input rows as the split head hands them to the peer: fp32 for a BF16 head, else q8_1
-size_t head_input_bytes(int type, int n_embd, int T);
 
 }  // namespace basalt::core::verify_detail

@@ -718,29 +718,6 @@ __device__ __forceinline__ float vec_dot_mxfp8_q8_1(const void* __restrict__ vbq
     return __low2float(y->ds) * ue8m0_scale_dev(b->d[sb]) * sumf;
 }
 
-// F8_B128: 16 parts of 8 E4M3 codes per 128-value block (iqs in 0..15: q8_1 block iqs>>2, quarter iqs&3), one FP32
-// scale; the same sum order as MXFP8's
-__device__ __forceinline__ float vec_dot_f8b128_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
-                                                     const int& kbx, const int& iqs) {
-    const block_f8b128* b = (const block_f8b128*) vbq + kbx;
-    const int sb = iqs >> 2, qtr = iqs & 3;
-    const block_q8_1* y = bq8_1 + sb;
-    const uint8_t* q = b->qs + 8 * iqs;
-    float sumf = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const uint32_t q4 = *(const uint32_t*) (q + 4 * i);
-        const int a4 = get_int_b4(y->qs, 2 * qtr + i);
-        const float2 f0 = basalt::kernels::e4m3x2_float2(q4 & 0xFFFFu);
-        const float2 f1 = basalt::kernels::e4m3x2_float2(q4 >> 16);
-        sumf = fmaf(f0.x, (float) (int8_t) (a4), sumf);
-        sumf = fmaf(f0.y, (float) (int8_t) (a4 >> 8), sumf);
-        sumf = fmaf(f1.x, (float) (int8_t) (a4 >> 16), sumf);
-        sumf = fmaf(f1.y, (float) (int8_t) (a4 >> 24), sumf);
-    }
-    return __low2float(y->ds) * b->d * sumf;
-}
-
 // Q6_K (vecdotq.cuh's vec_dot_q6_K_q8_1, VDR 1)
 __device__ __forceinline__ float vec_dot_q6_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
@@ -812,8 +789,6 @@ template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 4, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<46> { static constexpr int qk = 128, ipb = 16, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_mxfp8_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<47> { static constexpr int qk = 128, ipb = 16, step = 1;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_f8b128_q8_1(v, y, kbx, iqs); } };
 
 // NVFP4 experts end in a 16-byte tail {s_gate, s_up, s_down, 0}: the FP32 scale of each matrix, on its output.
 constexpr size_t kNvfp4Tail = 16;
@@ -841,8 +816,8 @@ __device__ __forceinline__ void tail_scale(float (&s)[NC], float sc) {
 
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
-#define GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(8) X(39) X(40) X(46) X(47)
-#define D_FMTS(X) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(2) X(8) X(39) X(40) X(46) X(47)
+#define GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(8) X(39) X(40) X(46)
+#define D_FMTS(X) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(2) X(8) X(39) X(40) X(46)
 #define MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(8) X(39) X(40) X(46)
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -3284,22 +3259,6 @@ __device__ void dq_mxfp8(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     }
 }
 
-// F8_B128: superblock ibs is two 128-value blocks; thread tid writes 8 values of block tid/16
-template<typename dst_t>
-__device__ void dq_f8b128(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const block_f8b128* x = (const block_f8b128*) vx + 2 * ibs + tid / 16;
-    const int off = 8 * (tid % 16);
-    const uint8_t* q = x->qs + off;
-    dst_t* y = yy + 128 * (tid / 16) + off;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const uint16_t pair = (uint16_t) q[2 * j] | ((uint16_t) q[2 * j + 1] << 8);
-        const float2 f = basalt::kernels::e4m3x2_float2(pair);
-        y[2 * j + 0] = cvt<dst_t>(f.x * x->d);
-        y[2 * j + 1] = cvt<dst_t>(f.y * x->d);
-    }
-}
-
 // Every type below must also be in is_iq() (BF16 and Q6_K: embed_type_supported): the host entry points refuse the others,
 // so the default is unreachable.
 template<typename dst_t>
@@ -3307,7 +3266,6 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
     switch (ty) {
         case 40: dq_nvfp4(vx, ibs, y, tid, s); break;
         case 46: dq_mxfp8(vx, ibs, y, tid); break;
-        case 47: dq_f8b128(vx, ibs, y, tid); break;
         case 16: dq_iq2_xxs(vx, ibs, y, tid); break;
         case 17: dq_iq2_xs(vx, ibs, y, tid); break;
         case 18: dq_iq3_xxs(vx, ibs, y, tid); break;
@@ -3354,7 +3312,7 @@ __global__ void dequant_gu_kernel(int ty, int ty_u, const void* __restrict__ gat
 // (e.g. IQ4_NL, Q5_1) is refused as gate/up by native_expert_supported's gu_qk, not here
 bool is_iq(int t) {
     return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 19 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
-           t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 8 || t == 39 || t == 40 || t == 46 || t == 47;
+           t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 8 || t == 39 || t == 40 || t == 46;
 }
 // values per block of the types the grouped expert kernels take (0 = none)
 int gu_qk(int t) {
@@ -3617,8 +3575,6 @@ namespace {
 // gate/up runs CT 2 from kStreamWide entries (the per-tile kernels are as fast below, with the same bits); NVFP4 down and
 // MXFP8 at every row count (their bits are these kernels').
 constexpr int64_t kStreamWide = 160;
-// the stream grids are bulk-copy pipelines (expert_stream_stage): not built below sm_90
-constexpr bool kStreamBuilt = BASALT_CUDA_CC >= 90;
 template<int TY, int CT>
 __global__ void __launch_bounds__(256, CT == 1 ? 2 : 1) native_gu_stream_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                                 const int32_t* __restrict__ grp_start,
@@ -3741,7 +3697,6 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 39: return (size_t) (n / 32) * sizeof(block_mxfp4);
         case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
         case 46: return (size_t) (n / 128) * sizeof(block_mxfp8);
-        case 47: return (size_t) (n / 128) * sizeof(block_f8b128);
         case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
         default: return 0;
     }
@@ -3892,7 +3847,7 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
 }
 
 uint64_t native_expert_stride(int type, uint64_t blob) {
-    const uint64_t block = type == 8 ? 34 : type == 40 ? 36 : type == 46 || type == 47 ? 132 : 1;   // Q8_0, NVFP4, MXFP8, F8_B128
+    const uint64_t block = type == 8 ? 34 : type == 40 ? 36 : type == 46 ? 132 : 1;   // Q8_0, NVFP4, MXFP8
     uint64_t a = block, b = 16;
     while (b) {
         const uint64_t t = a % b;
@@ -4046,10 +4001,10 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
 #undef GU_MIX_CASE
             default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
         }
-    } else if (kStreamBuilt && !v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide && cap_groups <= kNvMaxGroups &&
+    } else if (!v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide && cap_groups <= kNvMaxGroups &&
                L.n_embd == 2304 && L.n_ff % 16 == 0) {
         launch_gu_stream<40, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-    } else if (kStreamBuilt && !v1 && !g_old_kernels && L.gu_type == 46 && cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0) {
+    } else if (!v1 && !g_old_kernels && L.gu_type == 46 && cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0) {
         gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
     } else
     switch (L.gu_type) {
@@ -4088,9 +4043,9 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8))
                                                          : (!g_old_kernels && L.n_ff == 768 && L.d_type == 40 ? 16 : 8);
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
-    if (kStreamBuilt && !v1 && !g_old_kernels && L.d_type == 40 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 32 == 0) {
+    if (!v1 && !g_old_kernels && L.d_type == 40 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 32 == 0) {
         down_stream<40>(cap_entries, s, prefetch_down, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
-    } else if (kStreamBuilt && !v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0) {
+    } else if (!v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0) {
         down_stream<46>(cap_entries, s, prefetch_down, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else switch (L.d_type) {
 #define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, prefetch_down); break;
