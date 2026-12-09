@@ -1,7 +1,8 @@
 # Basalt files that Amperite changes for sm_86, and the upstream Basalt commit each one was last reconciled with.
 # amperite/drift.py reads this: a file whose upstream copy changed after `ported_from` needs a look after each sync.
 #   patch          a small edit inside the Basalt file (a gate or an #else fallback); stays in place.
-#   twin           replaced at build time by amperite/sm86/<twin> (amperite/twins.cmake); the Basalt file stays as upstream
+#   twin           replaced at build time by amperite/sm86/<twin> (amperite/twins.cmake; a header under sm86/include/ by
+#                  the include path; a converter module by sm86/tools/convert/ first on sys.path); the Basalt file stays as upstream
 #                  has it and is not compiled.
 #   twin-candidate a kernel Amperite rewrote; it should move to amperite/sm86/ as a replacement file (plan, step 3).
 
@@ -213,4 +214,214 @@ ported_from = "03718b9a0"
 path = "src/kernels/cuda/fp8_gemm.cu"
 kind = "twin"
 twin = "amperite/sm86/kernels/cuda/fp8_gemm.cu"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "include/basalt/artifact/gguf_reader.hpp"
+kind = "twin"
+twin = "amperite/sm86/include/basalt/artifact/gguf_reader.hpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "include/basalt/ggml/ggml_common.h"
+kind = "twin"
+twin = "amperite/sm86/include/basalt/ggml/ggml_common.h"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "include/basalt/models/qwen4exp/decode/dflash2.hpp"
+kind = "twin"
+twin = "amperite/sm86/include/basalt/models/qwen4exp/decode/dflash2.hpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "include/basalt/models/qwen4exp/kernels/ngram.hpp"
+kind = "twin"
+twin = "amperite/sm86/include/basalt/models/qwen4exp/kernels/ngram.hpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "include/basalt/models/qwen4exp/kernels/ple.hpp"
+kind = "twin"
+twin = "amperite/sm86/include/basalt/models/qwen4exp/kernels/ple.hpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "include/basalt/models/qwen4exp/kernels/ple_dev.hpp"
+kind = "twin"
+twin = "amperite/sm86/include/basalt/models/qwen4exp/kernels/ple_dev.hpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "include/basalt/models/qwen4exp/kernels/shared_expert.hpp"
+kind = "twin"
+twin = "amperite/sm86/include/basalt/models/qwen4exp/kernels/shared_expert.hpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "include/basalt/models/qwen4exp/prefill/gemm.hpp"
+kind = "twin"
+twin = "amperite/sm86/include/basalt/models/qwen4exp/prefill/gemm.hpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/kernels/cuda/iq_kernels.cu"
+kind = "twin"
+twin = "amperite/sm86/kernels/cuda/iq_kernels.cu"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/dflash2.cpp"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/decode/dflash2.cpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/layer.cpp"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/decode/layer.cpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/mtp/forward.cpp"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/decode/mtp/forward.cpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/mtp/load.cpp"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/decode/mtp/load.cpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/mtp/tensors.cpp"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/decode/mtp/tensors.cpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/native_dense.cpp"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/decode/native_dense.cpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/native_head.cpp"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/decode/native_head.cpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/verify/head_split.cpp"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/decode/verify/head_split.cpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/verify/projection.cpp"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/decode/verify/projection.cpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/verify/record_gdn.cpp"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/decode/verify/record_gdn.cpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/verify/record_head.cpp"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/decode/verify/record_head.cpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/verify/record_layer.cpp"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/decode/verify/record_layer.cpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/verify/record_moe.cpp"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/decode/verify/record_moe.cpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/verify/record_qsa.cpp"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/decode/verify/record_qsa.cpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/kernels/native_ple_postops.cu"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/kernels/native_ple_postops.cu"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/kernels/native_ple_postops_body.inc"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/kernels/native_ple_postops_body.inc"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/kernels/ngram.cpp"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/kernels/ngram.cpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/kernels/ple_dev.cu"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/kernels/ple_dev.cu"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/kernels/shared_expert.cu"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/kernels/shared_expert.cu"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/load/vision.cpp"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/load/vision.cpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/prefill/gemm.cu"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/prefill/gemm.cu"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "tests/models/qwen4exp/kernels/ple_win_parity.cpp"
+kind = "twin"
+twin = "amperite/sm86/tests/models/qwen4exp/kernels/ple_win_parity.cpp"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "tools/convert/checkpoint.py"
+kind = "twin"
+twin = "amperite/sm86/tools/convert/checkpoint.py"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "tools/convert/convert.py"
+kind = "twin"
+twin = "amperite/sm86/tools/convert/convert.py"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "tools/convert/exl3_checkpoint.py"
+kind = "twin"
+twin = "amperite/sm86/tools/convert/exl3_checkpoint.py"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "tools/convert/model_sections.py"
+kind = "twin"
+twin = "amperite/sm86/tools/convert/model_sections.py"
 ported_from = "03718b9a0"
