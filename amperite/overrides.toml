@@ -214,3 +214,158 @@ path = "src/kernels/cuda/fp8_gemm.cu"
 kind = "twin"
 twin = "amperite/sm86/kernels/cuda/fp8_gemm.cu"
 ported_from = "03718b9a0"
+
+[[file]]
+path = "include/basalt/artifact/gguf_reader.hpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "include/basalt/ggml/ggml_common.h"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "include/basalt/models/qwen4exp/decode/dflash2.hpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "include/basalt/models/qwen4exp/kernels/ngram.hpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "include/basalt/models/qwen4exp/kernels/ple.hpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "include/basalt/models/qwen4exp/kernels/ple_dev.hpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "include/basalt/models/qwen4exp/kernels/shared_expert.hpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "include/basalt/models/qwen4exp/prefill/gemm.hpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/kernels/cuda/iq_kernels.cu"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/dflash2.cpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/layer.cpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/mtp/forward.cpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/mtp/load.cpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/mtp/tensors.cpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/native_dense.cpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/native_head.cpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/verify/common.hpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/verify/head_split.cpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/verify/projection.cpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/verify/record_gdn.cpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/verify/record_head.cpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/verify/record_layer.cpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/verify/record_moe.cpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/decode/verify/record_qsa.cpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/kernels/native_ple_postops_body.inc"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/kernels/ngram.cpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/kernels/ple_dev.cu"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/kernels/shared_expert.cu"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/load/vision.cpp"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "src/models/qwen4exp/prefill/gemm.cu"
+kind = "patch"
+ported_from = "03718b9a0"
+
+[[file]]
+path = "tests/models/qwen4exp/kernels/ple_win_parity.cpp"
+kind = "patch"
+ported_from = "03718b9a0"
