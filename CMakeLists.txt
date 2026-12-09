@@ -218,7 +218,7 @@ if(_qwen4exp_cuobjdump)
   # qwen4exp and the shared CUDA archives it links into basalt. The linked-binary test checks coverage.
   set(_qwen4exp_kernel_archives
     core kernels kernels_tile window_gemm fp8_tma mmq
-    prefill_i8 prefill_q8 prefill_fp4 vision_cuda
+    prefill_i8 prefill_q8 prefill_fp4 prefill_mxfp8 vision_cuda
     model_qwen4exp_kernels model_qwen4exp_hc_fp8_mix model_qwen4exp_prefill model_qwen4exp_moe_fused)
   set(_qwen4exp_stack_inputs)
   foreach(_archive IN LISTS _qwen4exp_kernel_archives)
@@ -381,8 +381,7 @@ add_library(prefill_q8 STATIC src/prefill/q8_gemm.cu)
 target_include_directories(prefill_q8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_q8 PUBLIC core ${_gpu_runtime_target})
 
-if(BASALT_MODEL_INKLING2)
-# the prompt path's products: prefill_mxfp8 and prefill_q8 (int8 tensor cores, the attention projections)
+# the MXFP8 expert products of the prompt path (f16 tensor cores; qwen4exp and inkling2 link it)
 add_library(prefill_mxfp8 STATIC src/prefill/moe_mxfp8.cu)
 target_include_directories(prefill_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_mxfp8 PUBLIC core ${_gpu_runtime_target})
@@ -391,7 +390,14 @@ if(BUILD_TESTING)
   target_link_libraries(moe_mxfp8_test PRIVATE prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME moe_mxfp8_test COMMAND moe_mxfp8_test)
   set_tests_properties(moe_mxfp8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(qwen4_mx8_prefill_parity tests/kernels/qwen4_mx8_prefill_parity.cpp)
+  target_link_libraries(qwen4_mx8_prefill_parity PRIVATE prefill_mxfp8 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME qwen4_mx8_prefill_parity COMMAND qwen4_mx8_prefill_parity)
+  set_tests_properties(qwen4_mx8_prefill_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 endif()
+
+if(BASALT_MODEL_INKLING2)
+# the prompt path's int8 tensor-core products (prefill_q8: the attention projections) are built above
 add_library(inkling2_kernels STATIC src/models/inkling2/kernels/ops.cu src/models/inkling2/kernels/attn.cu
   src/models/inkling2/kernels/glue.cu src/models/inkling2/kernels/dspark.cu src/models/inkling2/kernels/dflash2.cu
   src/models/inkling2/kernels/attn_prompt.cu

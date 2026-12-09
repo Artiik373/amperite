@@ -21,6 +21,7 @@
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
@@ -173,6 +174,13 @@ const MmqPlan& mmq_plan() {
             const int ut = lay.native ? mmq_type_of(lay.fmt[(size_t) l].up_type) : 42;
             // a tile on every GPU for these shapes (gate+up: 2 FF rows, or FF each when their types differ; down: N
             // rows), else the FP16 path
+            if (lay.native && gt == 46 && ut == 46 && dt == 46 && lay.fmt[(size_t) l].n_embd == N &&
+                lay.fmt[(size_t) l].n_ff == FF) {
+                if (p.mx8.empty()) p.mx8.assign(p.layer.size(), 0);
+                p.mx8[(size_t) l] = 1;
+                p.mx8_any = true;
+                continue;
+            }
             if (!on) {   // no MMQ build: the FP16 path
                 p.fallback = true;
                 continue;
@@ -208,7 +216,25 @@ bool fused_layout(size_t T, bool src) {
 // The MoE buffers MMQ and the fused path share: GU and H in floats, Xq and Hq in bytes.  Without `fused` (the
 // default): MMQ's, for T tokens.
 struct MoeBufs { size_t gu, h, xq, hq; };
-MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused) {
+// The MXFP8 path's share of the buffers (Mx8Ptrs): bytes of Xq and Hq, floats of GU and H.
+MoeBufs mx8_bufs(size_t T, int64_t n_expert) {
+    const size_t hq = al256(mxfp8::act_bytes((int64_t) (T * K), FF)) + al256(mxfp8::kTableMax * sizeof(unsigned long long)) +
+                      al256((mxfp8::kTableMax + 1) * sizeof(int32_t));
+    return {(fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4, T * K * FF,
+            al256(mxfp8::act_bytes((int64_t) T, N)), hq};
+}
+Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T) {
+    Mx8Ptrs p;
+    p.xa = xq;
+    p.hf = h;
+    p.ha = hq;
+    uint8_t* t = (uint8_t*) hq + al256(mxfp8::act_bytes(T * K, FF));
+    p.blobs = (unsigned long long*) t;
+    p.blk_off = (int32_t*) (t + al256(mxfp8::kTableMax * sizeof(unsigned long long)));
+    p.grp = gu;
+    return p;
+}
+MoeBufs moe_bufs_mmq(size_t T, int64_t n_expert, bool fused) {
     if (!fused) return {T * K * 2 * FF, T * K * FF, mmq::q8_bytes((int64_t) (T * K), N),
                         mmq::q8_bytes((int64_t) (T * K), FF)};
     const size_t ts = (size_t) std::min<int64_t>((int64_t) T, stream_all_min() - 1);   // MMQ's last small chunk
@@ -216,6 +242,14 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused) {
             std::max(ts * K * FF, (fused::act_bytes((int64_t) (T * K), FF) + 3) / 4),
             std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
             mmq::q8_bytes((int64_t) (ts * K), FF)};
+}
+MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused) {
+    MoeBufs b = moe_bufs_mmq(T, n_expert, fused);
+    if (mmq_plan().mx8_any) {
+        const MoeBufs x = mx8_bufs(T, n_expert);
+        b = {std::max(b.gu, x.gu), std::max(b.h, x.h), std::max(b.xq, x.xq), std::max(b.hq, x.hq)};
+    }
+    return b;
 }
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
     const MmqPlan& mp = mmq_plan();
@@ -228,7 +262,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
     if (mp.fallback) a.take<uint16_t>(T * K * FF, ok);
     a.take<float>(T * K * N, ok); a.take<uint16_t>(T * SFF, ok);
     a.take<uint16_t>(T * SFF, ok); a.take<uint16_t>(T * N, ok); a.take<float>(T, ok);
-    if (mp.any) {
+    if (mp.any || mp.mx8_any) {
         a.take<uint8_t>(mb.xq, ok);
         a.take<float>(mb.h, ok);
         a.take<uint8_t>(mb.hq, ok);
@@ -334,7 +368,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.Dm = c.take<float>(T * K * N, ok);
         m.sgate = c.take<uint16_t>(T * SFF, ok); m.sup = c.take<uint16_t>(T * SFF, ok);
         m.shared = c.take<uint16_t>(T * N, ok); m.sg = c.take<float>(T, ok);
-        if (mp.any) {
+        if (mp.any || mp.mx8_any) {
             m.Xq = c.take<uint8_t>(mb.xq, ok);
             m.H = c.take<float>(mb.h, ok);
             m.Hq = c.take<uint8_t>(mb.hq, ok);
@@ -342,7 +376,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (base == nullptr) ok = false;
     }
     for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
-    if (mmq_plan().any) {
+    if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();
         m.bounds_dev = o.take<int32_t>((size_t) (2 * (m.g->n_expert + m.g->n_expert / MMQ_GROUP + 2)), ok);
         m.grp_gu = o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
@@ -436,7 +470,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true)))}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
-    if (mmq_plan().any) {
+    if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();
         o.take<int32_t>(T * K, ok);
         o.take<int32_t>((size_t) (2 * (g.n_expert + g.n_expert / MMQ_GROUP + 2)), ok);

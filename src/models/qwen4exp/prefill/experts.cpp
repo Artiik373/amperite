@@ -11,6 +11,8 @@ using namespace detail;
 bool Prefill::Run::Chunk::Experts::execute() {
     if (fused_l) {
         if (!fused()) return false;
+    } else if (mx8_flat_l) {
+        if (!mx8_flat()) return false;
     } else {
         Group group(*this);
         if (!group.execute()) {
@@ -39,6 +41,7 @@ bool Prefill::Run::Chunk::Experts::Group::execute() {
 // expert) is released once the blob is read
 bool Prefill::Run::Chunk::Experts::Group::compute(size_t j, const uint8_t* blob_dev, int slot) {
     core::progress_beat();   // a layer is its experts: one landing is progress, so a drive-bound layer is not a stall
+    if (mx8_l) return compute_mx8(j, blob_dev, slot);
     if (use_mmq) return compute_mmq(j, blob_dev, slot);
     return compute_fp16(j, blob_dev, slot);
 }
