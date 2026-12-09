@@ -340,7 +340,7 @@ ConversationSource source(const SavedConversation& s, int* budget = nullptr, uin
     for (const auto& c : s.checkpoints) r.checkpoints.push_back(&c);
     r.live = {copy_only(s.live.state_a, budget, largest), copy_only(s.live.state_b, budget, largest),
               copy_only(s.live.state_c, budget, largest), copy_only(s.live.state_d, budget, largest),
-              copy_only(s.live.state_e, budget, largest)};
+              copy_only(s.live.state_e, budget, largest), copy_only(s.live.state_f, budget, largest)};
     for (const ConversationKv& kv : s.kv) {
         ConversationKvSource k;
         k.format = kv.format;
