@@ -20,6 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 _twins = Path(__file__).resolve().parents[2] / "amperite" / "sm86" / "tools" / "convert"   # the sm_86 converter twins win, as in the build
 if _twins.is_dir():
     sys.path.insert(0, str(_twins))
+    for _m in [f.stem for f in _twins.glob("*.py") if not f.name.startswith("test_")]:
+        sys.modules.pop(_m, None)   # a module another test imported first came from tools/convert: load the twin
 import convert  # noqa: E402
 import ggufq  # noqa: E402
 import hc8 as H  # noqa: E402

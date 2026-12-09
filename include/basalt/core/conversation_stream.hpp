@@ -43,7 +43,7 @@ struct ConversationSource {
     const std::vector<int32_t>* ids = nullptr;
     const std::vector<ConversationImageKey>* imgs = nullptr;
     std::vector<const ConversationCheckpoint*> checkpoints;
-    std::array<ConversationBytes, 5> live;   ///< the live running state, in the order of a checkpoint's parts
+    std::array<ConversationBytes, 6> live;   ///< the live running state, in the order of a checkpoint's parts
     std::vector<ConversationKvSource> kv;    ///< main layers followed by the draft layer
 
     /// The state it holds: the live running state, the K/V and the checkpoints' states.

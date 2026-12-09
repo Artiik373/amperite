@@ -375,7 +375,8 @@ bool conversation_snapshot_source(ConversationSource& out, const ConversationVie
     s.imgs = &view.images;
     for (const auto& c : view.checkpoints) s.checkpoints.push_back(&c);
     auto regions = state_regions(ss, z);
-    for (size_t k = 0; k < s.live.size(); ++k) s.live[k] = region_bytes(std::move(regions[k]));
+    for (size_t k = 0; k < regions.size(); ++k) s.live[k] = region_bytes(std::move(regions[k]));
+    for (size_t k = regions.size(); k < s.live.size(); ++k) s.live[k] = region_bytes({});   // the extra part is this model's none: empty
     const int64_t upto = (int64_t) view.ids.size();
     const size_t layers = owned_qsa(ss);
     s.kv.resize(layers + (draft ? 1 : 0));

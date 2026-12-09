@@ -54,7 +54,7 @@ enum FileKind : uint32_t { kConversationFile = 0, kBlockFile = 1, kStateFile = 2
 
 enum Kind : uint32_t {
     kIds = 1, kImgs = 2, kCheck = 3, kRefs = 4,
-    kGdn = 10, kPle = 11, kTails = 12, kDead = 13, kBlockPos = 14,
+    kGdn = 10, kPle = 11, kTails = 12, kDead = 13, kBlockPos = 14, kExtraState = 15,
     kKvHead = 20, kK = 21, kV = 22, kKs = 23, kVs = 24, kPooled = 25, kKvRate = 26,
 };
 
@@ -223,14 +223,14 @@ ConversationBytes buffer_bytes(const ConversationBuffer& buf) {
     return b;
 }
 
-std::array<ConversationBytes, 5> state_bytes(const ConversationCheckpoint& c) {
+std::array<ConversationBytes, 6> state_bytes(const ConversationCheckpoint& c) {
     return {host_bytes(c.state_a.data(), c.state_a.size()), host_bytes(c.state_b.data(), c.state_b.size()),
             host_bytes(c.state_c.data(), c.state_c.size()), host_bytes(c.state_d.data(), c.state_d.size()),
-            host_bytes(c.state_e.data(), c.state_e.size())};
+            host_bytes(c.state_e.data(), c.state_e.size()), host_bytes(c.state_f.data(), c.state_f.size())};
 }
 
 uint64_t state_size(const ConversationCheckpoint& c) {
-    return c.state_a.size() + c.state_b.size() + c.state_c.size() + c.state_d.size() + c.state_e.size();
+    return c.state_a.size() + c.state_b.size() + c.state_c.size() + c.state_d.size() + c.state_e.size() + c.state_f.size();
 }
 
 // an image in RAM as a write reads it
@@ -261,8 +261,8 @@ ConversationSource image_source(const SavedConversation& img) {
     return s;
 }
 
-void add_state(Srcs& v, const std::array<ConversationBytes, 5>& state, uint32_t index) {
-    for (int k = 0; k < 5; ++k) add(v, kGdn + k, index, state[(size_t) k].size, state[(size_t) k]);
+void add_state(Srcs& v, const std::array<ConversationBytes, 6>& state, uint32_t index) {
+    for (int k = 0; k < 6; ++k) add(v, kGdn + k, index, state[(size_t) k].size, state[(size_t) k]);
 }
 
 // the table of `srcs` with each section's first block hash; the number of block hashes
@@ -860,7 +860,7 @@ uint64_t ConversationStore::load_bytes(const Match& m, bool kv) const {
         return n + state * 3;   // its K/V stays in the queued image
     }
     for (const Section& s : e.table) {
-        if (s.kind >= kGdn && s.kind <= kBlockPos && s.index == kLive) state += s.bytes;
+        if (s.kind >= kGdn && s.kind <= kExtraState && s.index == kLive) state += s.bytes;
         if (kv && s.kind == kKvRate) {   // the cells up to the match, at most the stored ones
             if (s.meta[0] < 0 || s.meta[1] < 0 || s.meta[2] < 0 || s.meta[3] < 0 || s.meta[4] < 0 || s.meta[5] < 0)
                 continue;
@@ -1072,7 +1072,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         if (P != n_ids && cut.live < 0) { error = "conversation store: no state at the match"; return false; }
         const ConversationCheckpoint& state = cut.live < 0 ? src.live : src.checkpoints[(size_t) cut.live];
         auto copy_state = [&](const ConversationCheckpoint& from, ConversationCheckpoint& to) {
-            to.state_a = from.state_a; to.state_b = from.state_b; to.state_c = from.state_c; to.state_d = from.state_d; to.state_e = from.state_e;
+            to.state_a = from.state_a; to.state_b = from.state_b; to.state_c = from.state_c; to.state_d = from.state_d; to.state_e = from.state_e; to.state_f = from.state_f;
         };
         copy_state(state, img.live);
         img.geometry = src.geometry;
@@ -1182,13 +1182,14 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             case kPle: return c.state_b;
             case kTails: return c.state_c;
             case kDead: return c.state_d;
-            default: return c.state_e;
+            case kBlockPos: return c.state_e;
+            default: return c.state_f;
         }
     };
     auto read_state = [&](size_t file, uint32_t index, ConversationCheckpoint& c) -> bool {
         uint8_t seen = 0;
         for (const Section& s : opened[file].tab) {
-            if (s.kind < kGdn || s.kind > kBlockPos || s.index != index) continue;
+            if (s.kind < kGdn || s.kind > kExtraState || s.index != index) continue;
             const uint8_t bit = (uint8_t) (1u << (s.kind - kGdn));
             if (seen & bit) return false;
             seen |= bit;
@@ -1203,7 +1204,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     };
     if (cut.live < 0) {
         bool live = false;
-        for (const Section& s : opened[0].tab) live = live || (s.kind >= kGdn && s.kind <= kBlockPos && s.index == kLive);
+        for (const Section& s : opened[0].tab) live = live || (s.kind >= kGdn && s.kind <= kExtraState && s.index == kLive);
         if (!live) return fail("no state at the match", SIZE_MAX);
         if (!read_state(0, kLive, img.live)) return fail("duplicate state section", SIZE_MAX);
     }
@@ -1381,7 +1382,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         at.ids = img.live.ids;
         at.imgs = img.live.imgs;
         at.state_a = img.live.state_a; at.state_b = img.live.state_b; at.state_c = img.live.state_c; at.state_d = img.live.state_d;
-        at.state_e = img.live.state_e;
+        at.state_e = img.live.state_e; at.state_f = img.live.state_f;
         img.checkpoints.push_back(std::move(at));
     }
     out = std::move(img);
@@ -1526,6 +1527,7 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
         image.live.state_c = {};
         image.live.state_d = {};
         image.live.state_e = {};
+        image.live.state_f = {};
     }
     const uint64_t bytes = image.bytes();
     if (!within_budget(bytes) || !within_queue(bytes, queue_cap)) return false;
