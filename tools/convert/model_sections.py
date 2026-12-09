@@ -799,10 +799,12 @@ _IQ4_NL_MID = (IQ4_NL_TABLE[:-1] + IQ4_NL_TABLE[1:]) * np.float32(0.5)
 # the inverse-scale lanes iq4_nl tries: lane 0 maps the block's largest-magnitude value to +127 (clipped to +113 when
 # it is positive), lanes 1..15 map it to -134..-120, past and onto the -127 end of the codebook
 _IQ4_NL_LANES = np.concatenate([[127.0], np.arange(-134, -119)]).astype(np.float32)
-PLE_ROW_BLOCK_BYTES = {"iq4_nl": 18, "q8_0": 34}    # a row of `dim` values is dim / 32 of these (90 and 170 at 160)
-PLE_TYPES = {"iq4_nl": ("IQ4_NL", 20), "q8_0": ("Q8_0", 8)}
+PLE_ROW_BLOCK_BYTES = {"iq4_nl": 18, "q8_0": 34, "f8_e4m3": 32}   # a row of `dim` values is dim / 32 of these
+PLE_TYPES = {"iq4_nl": ("IQ4_NL", 20), "q8_0": ("Q8_0", 8), "f8_e4m3": ("F8_E4M3", 44)}
+PLE_SCALE_NAME = "per_layer_token_embd.scale"   # an F8_E4M3 table's one FP32 scale, beside it in `gguf`
 # how each PLE row format is reached from a checkpoint's FP8 codes, as the pack's conversion record states it
-PLE_FP8_METHOD = {"q8_0": "blocks of 32 (ggml reference rounding)",
+PLE_FP8_METHOD = {"f8_e4m3": "codes byte for byte, the scale widened to F32 (exact)",
+                  "q8_0": "blocks of 32 (ggml reference rounding)",
                   "iq4_nl": "blocks of 32 (signed scale, best of 16 by weighted least squares, ggml quantize_iq4_nl)"}
 
 
@@ -868,6 +870,12 @@ def fp8_rows_to_q8_0(raw: np.ndarray, scale: float) -> bytes:
 def _ple_job(args):
     path, off, rows, scale, quant, dim = args
     raw = np.fromfile(path, dtype=np.uint8, count=rows * dim, offset=off)
+    if quant == "f8_e4m3":
+        if raw.size != rows * dim:
+            raise ConvertError(f"{path}: short read of the PLE rows at {off}")
+        if np.count_nonzero((raw & 0x7F) == 0x7F):
+            raise ConvertError(f"{path}: a NaN code in the PLE rows at {off}")
+        return raw.tobytes()
     return fp8_rows_to_iq4_nl(raw, scale) if quant == "iq4_nl" else fp8_rows_to_q8_0(raw, scale)
 
 
@@ -914,7 +922,7 @@ class PleFp8:
 
     def __init__(self, paths, chunk_rows: int = 65536, quant: str = "q8_0", dim: int = PLE_DIM):
         if quant not in PLE_ROW_BLOCK_BYTES:
-            raise ConvertError(f"{quant}: the PLE is iq4_nl or q8_0")
+            raise ConvertError(f"{quant}: the PLE is iq4_nl, q8_0 or f8_e4m3")
         if dim % 32:
             raise ConvertError(f"PLE rows of {dim} values are not whole blocks of 32")
         self.dim = dim
@@ -966,6 +974,7 @@ class PleFp8:
         self.row_bytes = dim // 32 * PLE_ROW_BLOCK_BYTES[quant]
         self.type_name, self.type_id = PLE_TYPES[quant]
         self.nbytes = self.rows * self.row_bytes
+        self.scale_f32 = np.array([scale], dtype="<f4").tobytes()   # exact: a BF16 or F32 value
         self.conversion = {"src_type": "F8_E4M3", "dst_type": self.type_name, "scale_dtype": self.scale_dtype,
                            "method": f"fp8 code x per-tensor {self.scale_dtype} scale, {self.type_name} "
                                      f"{PLE_FP8_METHOD[quant]}",

@@ -41,6 +41,7 @@ ITEMSIZE = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4, "I16": 
             "U16": 2, "U8": 1, "BOOL": 1, "F8_E4M3": 1, "F8_E5M2": 1}   # safetensors dtypes -> bytes per value
 F16_MAX = 65504.0        # the largest finite fp16 value
 EXPERT = re.compile(r"model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(\w+)\.(\w+)")
+STACKED = re.compile(r"model\.language_model\.layers\.(\d+)\.mlp\.experts\.(gate_proj|up_proj|down_proj)\.(trellis|suh|svh|mul1)")
 
 
 class Exl3Checkpoint(C.Checkpoint):
@@ -49,15 +50,45 @@ class Exl3Checkpoint(C.Checkpoint):
     def __init__(self, d):
         super().__init__(d)
         q = self.config.get("quantization_config") or {}
-        if q.get("quant_method") != "exl3":
+        stacked = any(STACKED.fullmatch(k) for k in self.t)
+        # a stacked checkpoint (all experts of a layer in one tensor) may name another method for its other weights
+        if q.get("quant_method") != "exl3" and not stacked:
             raise S.ConvertError(f"{self.dir / 'config.json'}: quantization_config.quant_method is "
                                  f"{q.get('quant_method')!r}, expected exl3")
         self.quant = q
         self._check_extents()
+        if stacked:
+            self._unstack()
         n = int(re.fullmatch(r"model-\d+-of-(\d+)\.safetensors", self.shards[0].name).group(1))
         if n != len(self.shards):
             raise S.ConvertError(f"{self.dir}: {len(self.shards)} of {n} model shards")
         self._check_markers()
+
+    def _unstack(self):
+        """Each stacked expert tensor [n_expert, ...] becomes one entry per expert under the per-expert name, at its
+        slice of the same bytes; a codebook marker is shared by every expert of its matrix."""
+        t, order = {}, []
+        for k in self.order:
+            m = STACKED.fullmatch(k)
+            if not m:
+                t[k] = self.t[k]
+                order.append(k)
+                continue
+            p, off, dt, shape, n = self.t[k]
+            pre = f"model.language_model.layers.{m.group(1)}.mlp.experts."
+            if m.group(3) == "mul1":
+                names = [f"{pre}{e}.{m.group(2)}.mul1" for e in range(int(self.text["num_experts"]))]
+                t.update((x, (p, off, dt, shape, n)) for x in names)
+            else:
+                if not shape or shape[0] != int(self.text["num_experts"]):
+                    raise S.ConvertError(f"{k} is {dt} {shape}, expected [{self.text['num_experts']}, ...]")
+                each = n // shape[0]
+                names = [f"{pre}{e}.{m.group(2)}.{m.group(3)}" for e in range(shape[0])]
+                t.update((x, (p, off + e * each, dt, shape[1:], each)) for e, x in enumerate(names))
+            order += names
+        for k in set(self.t) - set(self.order):   # side files' tensors
+            t[k] = self.t[k]
+        self.t, self.order = t, order
 
     def _check_extents(self):
         """Every tensor's byte range is exactly its shape's worth of values: the readers take counts from the shapes,
@@ -513,10 +544,20 @@ class Exl3Dense(C.CheckpointDense):
 
     Q8_FROM_BITS = 6   # a matrix stored with more bits per weight than this is Q8_0 (Q6_K is coarser than the source)
 
-    def __init__(self, ck: Exl3Checkpoint, q6k: bool = True):
+    def __init__(self, ck: Exl3Checkpoint, q6k: bool = True, as_stored: bool = False):
+        """`as_stored`: every BF16 tensor stays BF16 (projections, head, embedding and conv taps included); an EXL3
+        matrix, which would have to be rounded to some form, is refused."""
         self.rounded = {}
+        self.as_stored = as_stored
         super().__init__(DenseView(ck), q6k=q6k)
         self._check_sources()
+        if as_stored:
+            for name, t in list(self.tensors.items()):
+                if self.ck.t[t.src][2] != "BF16":
+                    raise S.ConvertError(f"{t.src} is {self.ck.t[t.src][2]}; --as-stored reads only BF16 dense tensors")
+                if t.type_name in ("Q8_0", "Q6_K", "F16"):
+                    self.tensors[name] = C.Tensor(name, "BF16", t.src, t.how, t.ne, t.rows, t.qsrc)
+            self.where = {n: (None, t, self.ck.t[t.src][0]) for n, t in self.tensors.items()}
 
     def _check_sources(self):
         """Refuse before anything is written a tensor this converter cannot read: a float tensor of a type other than
@@ -542,6 +583,12 @@ class Exl3Dense(C.CheckpointDense):
         t = self.tensors[name]
         if t.type_name != "BF16":
             return super().bytes(name)
+        p, off, dt, _, n = self.ck.t[t.src]
+        if dt == "BF16" and t.how == "id":   # the stored bytes are the GGUF rows
+            raw = np.fromfile(p, dtype=np.uint8, count=n, offset=off)
+            if np.count_nonzero((raw.view("<u2") & 0x7F80) == 0x7F80):
+                raise S.ConvertError(f"{name} has a non-finite value")
+            return raw
         x = self.values(name)
         if not np.isfinite(x).all():
             raise S.ConvertError(f"{name} has a non-finite value")
