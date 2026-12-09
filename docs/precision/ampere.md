@@ -94,6 +94,20 @@ What the merge changes on sm_86. None of it is measured on Ampere yet.
 | Qwen4exp staged expert share | Kept: upstream removed it. | None against the earlier build. |
 | Prompt FP4 experts and dense rows | Not carried (FP4 block-scaled MMA). | None against the earlier build. |
 
+## Qwen4exp packs kept as stored
+
+The paths a pack from `convert.py --exl3 DIR --as-stored` needs ([its formats](qwen4-35b-a3b.md#redshift-6bpw-as-stored)).
+They are new to Amperite. The kernel tests below pass on sm_86; the pack's KLD against BF16 is not measured yet.
+
+| Path | Implementation | Numerics |
+|---|---|---|
+| BF16 projections, decode and verify (type 30) | Served from `gguf` as stored; `bf16_gemv_fp32_mmvf` reads the fp32 activation. The GDN window takes its unfused path so its gated norm stays fp32. Covers attention, GDN, QSA, shared expert, the drafter's projections and the head (whole or split). | No activation rounding (the quantized forms round the input to q8_1); fp32 sums. |
+| BF16 head, DFlash 2 drafter | The drafter's candidate logits read a BF16 head with `bf16_gemv_fp32_mmvf_multi` on the fp32 normed rows. | No activation rounding; drafts only, every output is verified. |
+| BF16 projections, prompt | `Gemm::bf16_x16` splits each fp16 activation row into BF16 high and low parts (their sum is the fp16 value exactly) and runs two BF16 GEMMs into one fp32 output. `prefill_bf16_x16_test` checks the split exhaustively and the real shapes against a double reference. | Exact operands; fp32 sums of two products. |
+| BF16 PLE conv taps | The conv kernels read BF16 words when `conv1d_bf16` is set. `ple_win_parity` checks every conv kernel on BF16 words against F16 words of the same values, bitwise. | Exact values. |
+| F8_E4M3 n-gram table (type 44) | Codes as stored, one FP32 scale (`per_layer_token_embd.scale`). `ple_f8_parity` (CPU) passes. | Exact decode. |
+| F8_B128 drafter experts (type 47) | 128 E4M3 codes and one FP32 scale per block (the 128 x 128 block's scale on each of its rows); MXFP8's dot order times the scale. `f8b128_expert_parity` checks it against a CPU reference and bitwise against MXFP8 on power-of-two scales. | Exact weights; q8_1 activations as for the other expert formats. |
+
 ## Prompt memory and peer execution
 
 Integer MMQ sizes intermediate buffers for all routed rows. Large NVFP4 prompt
