@@ -3,6 +3,7 @@
 
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -31,6 +32,7 @@ namespace wg = basalt::kernels::wgemm;
 namespace {
 
 constexpr int kGgmlQ8_0 = 8;
+constexpr int kGgmlBf16 = 30;
 
 // A lane's buffers: `rows` tap rows (a commit's rows), lane 0's also a draft of `draft_rows` rows.  act: bf16 values, the
 // widest of a commit's packed taps and a draft's rows (its normed input, attention output and SwiGLU rows); kv: the K (and
@@ -518,12 +520,19 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     return true;
 }
 
-// the native head's logits for `rows` quantized rows: a Q8_0 head held as bit planes is read by its own kernel
-void Dflash2Drafter::head_logits(const void* x_q8_1, int rows, cudaStream_t s) {
+// the native head's logits for `rows` normed rows: a BF16 head reads them as floats, the others as q8_1; a Q8_0 head
+// held as bit planes is read by its own kernel
+void Dflash2Drafter::head_logits(const float* xn, int rows, cudaStream_t s) {
+    if (head_->type() == kGgmlBf16) {
+        kernels::bf16_gemv_fp32_mmvf_multi(xn, n_embd_, (const uint16_t*) head_->weights(), logits_, n_vocab_, n_embd_,
+                                           n_vocab_, rows, s);
+        return;
+    }
+    kernels::native_quantize_q8_1(xn, hq_, (int) n_embd_, rows, s);
     if (head_->planes())
-        kernels::q80p_mmvq(head_->weights(), x_q8_1, logits_, (int) n_embd_, (int) n_vocab_, rows, s);
+        kernels::q80p_mmvq(head_->weights(), hq_, logits_, (int) n_embd_, (int) n_vocab_, rows, s);
     else
-        kernels::native_mmvq(head_->type(), head_->weights(), x_q8_1, logits_, (int) n_embd_, (int) n_vocab_, rows, s);
+        kernels::native_mmvq(head_->type(), head_->weights(), hq_, logits_, (int) n_embd_, (int) n_vocab_, rows, s);
 }
 
 uint64_t Dflash2Drafter::bind_bytes(const NativeHead& head, int64_t n_vocab) const {
@@ -545,7 +554,7 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     const bool head_ok = head != nullptr && head->loaded() &&
                          (head->i8() != nullptr ||
                           (head->planes() ? kernels::q80p_supported((int) n_embd_, c_.block - 1)
-                                          : kernels::native_mmvq_supported(head->type())));
+                                          : head->type() == kGgmlBf16 || kernels::native_mmvq_supported(head->type())));
     if (!head_ok) {
         err = "dflash2: the target's head is not in a form the drafter reads";
         return false;
@@ -958,8 +967,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         kernels::q80_screen_topk(screen_, head_->weights(), hq_, (int) N, n_vocab_, D1, c_.top_k, screen_scr_, lp_,
                                  kernels::kLogprobStride, s, head_->planes());
     } else {
-        kernels::native_quantize_q8_1(xn_, hq_, (int) N, D1, s);
-        head_logits(hq_, D1, s);
+        head_logits(xn_, D1, s);
         kernels::row_logprobs(logits_, D1, (int) n_vocab_, picks_, c_.top_k, lp_, lp_scr_, s);
     }
     {
@@ -1125,8 +1133,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
     } else {   // the head's logits a block at a time (its rows are one block's)
         for (int i = 0; i < count; ++i) {
             const size_t r1 = (size_t) i * B + 1;
-            kernels::native_quantize_q8_1(xn_ + r1 * N, hq_, (int) N, D1, s);
-            head_logits(hq_, D1, s);
+            head_logits(xn_ + r1 * N, D1, s);
             kernels::row_logprobs(logits_, D1, (int) n_vocab_, picks_, c_.top_k, lp_ + r1 * kernels::kLogprobStride, lp_scr_, s);
         }
     }
