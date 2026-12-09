@@ -9,419 +9,419 @@
 [[file]]
 path = "CMakeLists.txt"
 kind = "patch"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "cmake/target_arch.cmake"
 kind = "patch"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "include/basalt/core/cuda_cc.hpp"
 kind = "patch"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "include/basalt/kernels/fp8_tma/fp8_gemm.cuh"
 kind = "twin-candidate"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "include/basalt/kernels/narrow_bf16.cuh"
 kind = "twin-candidate"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/kernels/cuda/expert_tile.cuh"
 kind = "twin-candidate"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/kernels/cuda/gdn_prompt.cu"
 kind = "twin"
 twin = "amperite/sm86/kernels/cuda/gdn_prompt.cu"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/kernels/cuda/gdn_window.cu"
 kind = "twin-candidate"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/kernels/cuda/gu2.cuh"
 kind = "twin-candidate"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/ernie55/kernels/ops.cu"
 kind = "twin"
 twin = "amperite/sm86/models/ernie55/kernels/ops.cu"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/hy4flash/kernels/ops.cu"
 kind = "twin"
 twin = "amperite/sm86/models/hy4flash/kernels/ops.cu"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/inkling2/dspark.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/inkling2/dspark.cpp"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/inkling2/kernels/attn.cu"
 kind = "twin"
 twin = "amperite/sm86/models/inkling2/kernels/attn.cu"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/inkling2/kernels/glue.cu"
 kind = "twin"
 twin = "amperite/sm86/models/inkling2/kernels/glue.cu"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/inkling2/kernels/ops.cu"
 kind = "twin"
 twin = "amperite/sm86/models/inkling2/kernels/ops.cu"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/kernels/dec_moe.cuh"
 kind = "twin-candidate"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/kernels/dec_moe_vram.cu"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/kernels/dec_moe_vram.cu"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/kernels/dense_tc.cu"
 kind = "twin-candidate"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/kernels/hc_fp8_mix.cu"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/kernels/hc_fp8_mix.cu"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/kernels/hc_fused.cu"
 kind = "twin-candidate"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/kernels/qsa_mid.cu"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/kernels/qsa_mid.cu"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/kernels/verify_kernels.cu"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/kernels/verify_kernels.cu"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/prefill/kernels_body.inc"
 kind = "twin-candidate"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/qwen4exp.cmake"
 kind = "patch"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/prefill/fp4_dense.cu"
 kind = "twin"
 twin = "amperite/sm86/prefill/fp4_dense.cu"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/prefill/i8_gemm.cu"
 kind = "twin"
 twin = "amperite/sm86/prefill/i8_gemm.cu"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/prefill/mmq/mmq_common.cuh"
 kind = "twin-candidate"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/prefill/q8_gemm.cu"
 kind = "twin-candidate"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/program/gpu_select.cpp"
 kind = "patch"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "tests/models/qwen4exp/kernels/dec_gdn_parity.cpp"
 kind = "twin-candidate"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "tests/models/qwen4exp/kernels/dense_tc_parity.cpp"
 kind = "twin-candidate"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "tests/models/qwen4exp/kernels/gdn_head_split_parity.cpp"
 kind = "twin-candidate"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "tests/models/qwen4exp/kernels/qsa_mid_parity.cpp"
 kind = "twin-candidate"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "tests/program/gpu_select_test.cpp"
 kind = "patch"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/prefill/q8_gemm.cu"
 kind = "twin"
 twin = "amperite/sm86/prefill/q8_gemm.cu"
-ported_from = "0a0f07ae"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/kernels/cuda/fp4_cvt.cuh"
 kind = "patch"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "tests/core/loader_test.cpp"
 kind = "patch"   # upstream's cards_first test still expects the old "stages cuda0 ram" line; the loader prints "cuda0, ram"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/platform/file.cpp"
 kind = "patch"   # upstream's absolute_path keeps "." in the result ("/dir/."), which fails its own path_utf8_test on Linux; fold "." and ".." lexically
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/kernels/cuda/fp8_gemm.cu"
 kind = "twin"
 twin = "amperite/sm86/kernels/cuda/fp8_gemm.cu"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "include/basalt/artifact/gguf_reader.hpp"
 kind = "twin"
 twin = "amperite/sm86/include/basalt/artifact/gguf_reader.hpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "include/basalt/ggml/ggml_common.h"
 kind = "twin"
 twin = "amperite/sm86/include/basalt/ggml/ggml_common.h"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "include/basalt/models/qwen4exp/decode/dflash2.hpp"
 kind = "twin"
 twin = "amperite/sm86/include/basalt/models/qwen4exp/decode/dflash2.hpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "include/basalt/models/qwen4exp/kernels/ngram.hpp"
 kind = "twin"
 twin = "amperite/sm86/include/basalt/models/qwen4exp/kernels/ngram.hpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "include/basalt/models/qwen4exp/kernels/ple.hpp"
 kind = "twin"
 twin = "amperite/sm86/include/basalt/models/qwen4exp/kernels/ple.hpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "include/basalt/models/qwen4exp/kernels/ple_dev.hpp"
 kind = "twin"
 twin = "amperite/sm86/include/basalt/models/qwen4exp/kernels/ple_dev.hpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "include/basalt/models/qwen4exp/kernels/shared_expert.hpp"
 kind = "twin"
 twin = "amperite/sm86/include/basalt/models/qwen4exp/kernels/shared_expert.hpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "include/basalt/models/qwen4exp/prefill/gemm.hpp"
 kind = "twin"
 twin = "amperite/sm86/include/basalt/models/qwen4exp/prefill/gemm.hpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/kernels/cuda/iq_kernels.cu"
 kind = "twin"
 twin = "amperite/sm86/kernels/cuda/iq_kernels.cu"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/decode/dflash2.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/decode/dflash2.cpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/decode/layer.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/decode/layer.cpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/decode/mtp/forward.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/decode/mtp/forward.cpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/decode/mtp/load.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/decode/mtp/load.cpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/decode/mtp/tensors.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/decode/mtp/tensors.cpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/decode/native_dense.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/decode/native_dense.cpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/decode/native_head.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/decode/native_head.cpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/decode/verify/head_split.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/decode/verify/head_split.cpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/decode/verify/projection.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/decode/verify/projection.cpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/decode/verify/record_gdn.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/decode/verify/record_gdn.cpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/decode/verify/record_head.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/decode/verify/record_head.cpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/decode/verify/record_layer.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/decode/verify/record_layer.cpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/decode/verify/record_moe.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/decode/verify/record_moe.cpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/decode/verify/record_qsa.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/decode/verify/record_qsa.cpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/kernels/native_ple_postops.cu"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/kernels/native_ple_postops.cu"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/kernels/native_ple_postops_body.inc"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/kernels/native_ple_postops_body.inc"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/kernels/ngram.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/kernels/ngram.cpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/kernels/ple_dev.cu"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/kernels/ple_dev.cu"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/kernels/shared_expert.cu"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/kernels/shared_expert.cu"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/load/vision.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/load/vision.cpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "src/models/qwen4exp/prefill/gemm.cu"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/prefill/gemm.cu"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "tests/models/qwen4exp/kernels/ple_win_parity.cpp"
 kind = "twin"
 twin = "amperite/sm86/tests/models/qwen4exp/kernels/ple_win_parity.cpp"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "tools/convert/checkpoint.py"
 kind = "twin"
 twin = "amperite/sm86/tools/convert/checkpoint.py"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "tools/convert/convert.py"
 kind = "twin"
 twin = "amperite/sm86/tools/convert/convert.py"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "tools/convert/exl3_checkpoint.py"
 kind = "twin"
 twin = "amperite/sm86/tools/convert/exl3_checkpoint.py"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"
 
 [[file]]
 path = "tools/convert/model_sections.py"
 kind = "twin"
 twin = "amperite/sm86/tools/convert/model_sections.py"
-ported_from = "03718b9a0"
+ported_from = "2c7b02ca"

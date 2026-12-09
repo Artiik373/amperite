@@ -57,6 +57,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/qsa_mid.cu
   src/models/qwen4exp/kernels/hc_fused.cu
   src/models/qwen4exp/kernels/hc8_gr.cu
+  src/models/qwen4exp/kernels/dmtp_ops.cu
 )
 # the 2048-wide hyper-connection read as NInfer's FP8 mix chain (TMA and FP8 MMA: traps below sm_90, a pack with hc_fp8 is refused)
 add_library(model_qwen4exp_hc_fp8_mix STATIC src/models/qwen4exp/kernels/hc_fp8_mix.cu)
@@ -110,6 +111,7 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/mtp/conditional.cpp
   src/models/qwen4exp/decode/mtp/prefill.cpp
   src/models/qwen4exp/decode/dflash2.cpp
+  src/models/qwen4exp/decode/dmtp.cpp
   src/models/qwen4exp/decode/mtp/context.cpp
   src/models/qwen4exp/decode/mtp/draft.cpp
   src/models/qwen4exp/decode/mtp/stores.cpp
@@ -148,4 +150,4 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/combine.cpp
   src/models/qwen4exp/prefill/handoff.cpp)
 target_include_directories(model_qwen4exp_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
-target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine ${_gpu_blas_target} CUDA::cublasLt ${_gpu_runtime_target})
+target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine prefill_mxfp8 ${_gpu_blas_target} CUDA::cublasLt ${_gpu_runtime_target})

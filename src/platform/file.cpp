@@ -328,7 +328,8 @@ bool absolute_path(const std::string& path, std::string& out) {
     // cache's blob store (a Hugging Face snapshot's config.json is a link into `blobs/`).
     if (path.empty()) return false;
     std::error_code ec;
-    const std::filesystem::path full = std::filesystem::absolute(std::filesystem::path(path), ec);
+    // `.` and `..` fold as written, as _wfullpath does on Windows
+    const std::filesystem::path full = std::filesystem::absolute(std::filesystem::path(path), ec).lexically_normal();
     if (ec) return false;
     // "." and ".." are folded away lexically (still no link followed), and no trailing separator is left behind
     std::filesystem::path norm = full.lexically_normal();

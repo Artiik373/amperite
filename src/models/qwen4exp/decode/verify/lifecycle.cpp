@@ -74,6 +74,7 @@ Verifier::~Verifier() {
     if (arena_b_) cudaFree(arena_b_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     if (row_bias_device_) cudaFree(row_bias_device_);
+    if (row_mask_device_) cudaFree(row_mask_device_);
     if (lp_buf_) cudaFree(lp_buf_);
     if (h_commitb_) cudaFreeHost(h_commitb_);
     if (h_segb_) cudaFreeHost(h_segb_);
@@ -195,8 +196,7 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     return b.used;
 }
 
-// a window's rows, at most as many as fit their entries in the device plan
-static int plan_rows(const ModelGeometry& g, const SessionState& ss, int max_t) {
+int Verifier::plan_rows(const ModelGeometry& g, const SessionState& ss, int max_t) {
     if (!g.dense() && ss.k > 0 && (int64_t) max_t * ss.k > basalt::kernels::kResidentPlanEntries)
         return std::max(2, basalt::kernels::kResidentPlanEntries / (int) ss.k);
     return max_t;
@@ -213,6 +213,12 @@ uint64_t Verifier::arena_bytes(const WeightTable& wt, const ModelGeometry& g, co
     return v.carve(nullptr, g, ss, max_t);
 }
 
+void Verifier::prepare_device() {
+    basalt::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
+    basalt::kernels::hc_fused_init();
+    basalt::kernels::wait_abort_init();
+}
+
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
     g_diag_verifier.store(this);
@@ -223,9 +229,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     release_gpu_fn().store(&release_live_verifiers);
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
-    basalt::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
-    basalt::kernels::hc_fused_init();
-    basalt::kernels::wait_abort_init();
+    prepare_device();
     wt_ = &wt;
     g_ = &g;
     ss_ = &ss;

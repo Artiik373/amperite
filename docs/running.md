@@ -20,11 +20,13 @@ waits for a running one to end, and a running slot that cannot grow is preempted
 `--no-kv-pool` (config `"kv-pool": false`) gives each of `--max-running` slots (2 or more) its own KV for the whole `--max-context`,
 fixed at start: no slot waits for room or parks, at N times the KV.
 
-GLM and ERNIE run one slot and take no slot flag. Any other model runs a fixed number of slots: `--parallel N` (1 to 64) serves N requests at once, each slot holding the whole
-context's cache, so N slots take N times its KV; lower `--max-context` when they do not fit. Hy4-flash backs its sparse KV
-elastically and keeps secondary slots dormant until first used, parking and trimming idle slots' elastic KV back down
-([Hy4-flash parallel slots](models/hy4-flash.md#parallel-slots)). Every slot can reach the whole `--max-context`; a request longer than
-that is refused with a 400 that names the length.
+A request's tokens are the same alone and batched (greedy) when every routed expert is computed on one side: all on the GPU
+(Qwen4-35B-A3B resident) or all on the CPU. With experts split between VRAM and RAM (an expert cache, the CPU pool, the PCIe
+share) a token's bits can depend on where its experts ran, which depends on the cache's history, so outputs can differ in the
+last bits between runs and between alone and batched ([batching](architecture/batching.md#lossless-identity)).
+
+GLM and ERNIE run one slot and take no slot flag. Every slot can reach the whole `--max-context`; a request longer than that is refused
+with a 400 that names the length.
 
 Each slot keeps three checkpoints (end of the system prompt, last two turns), so requests that share a long system prompt read it once,
 and a turn that follows a client's side request in the same slot (a guess at the next message, sent with the chat so far) resumes
@@ -91,7 +93,7 @@ Each request ends with one `done` line:
 ```
 
 - `pp=<prompt tokens>/<cached>c`: the rate counts newly read tokens only.
-- `acc`: drafts accepted over drafts offered. `dl`: tokens per window, from the engine's own window count over the whole request (its solo and batch runs and every pass). With `--parallel` a window serves every busy slot in a fixed number of rows, so `dl` falls toward 1.0 as the slots fill. Both are absent when the request did not draft.
+- `acc`: drafts accepted over drafts offered. `dl`: tokens per window, from the engine's own window count over the whole request (its solo and batch runs and every pass). With several slots a window serves every busy slot in a fixed number of rows, so `dl` falls toward 1.0 as the slots fill. Both are absent when the request did not draft.
 - `end`: `stop`, `length`, `cancelled`, `disconnect` or `error`.
 - `hit`: expert cache hit rate. `pcie`: share of routed experts read over PCIe. Each is left out when the engine sent no value for the request.
 
@@ -164,7 +166,7 @@ The engine's own figures, which the server asks for with `STATS` once the engine
   last request boundary. An eviction can still be mapped, and a refill can own a slot before its mapping is published.
   `unaccounted` subtracts the union of mapped and transferring slots and the loaned slots from the allocation. The cumulative
   `skipped_refills` counts cover refusals during primary-to-peer reassignment and reset with the engine.
-- **Prometheus:** `GET /metrics` returns Prometheus text exposition format (`text/plain; version=0.0.4`) when `Accept` asks for `text/plain` or `application/openmetrics-text`, or with `?format=prometheus` (JSON otherwise, so the stats page is unchanged). Every metric is named `basalt_*` (requests, tokens, latency histograms, draft acceptance, engine state, GPU and RAM); a dashboard made for another engine's names can use Prometheus relabeling.
+- **Prometheus:** `GET /metrics` returns Prometheus text exposition format (`text/plain; version=0.0.4`) when `Accept` asks for `text/plain` or `application/openmetrics-text`, or with `?format=prometheus` (JSON otherwise, so the stats page is unchanged). Every metric is named `basalt_*` (requests, tokens, latency histograms, draft acceptance overall and per position, expert lookups by tier, conversation cache, engine state, GPU/VRAM parts and RAM parts); a dashboard made for another engine's names can use Prometheus relabeling.
 
 The header word reads `Thinking`, `Answering` or `Tool call` (`live.phase`) while exactly one request runs. The conversation cache
 figures come from the engine's `conversation cache:` lines and clear when the engine unloads, sleeps or restarts; a model that prints
@@ -185,6 +187,18 @@ one time; one larger than that is not stored. Raise it for a longer context (a m
 free above `conversation-cache-min-free-mib`, and the RAM is given back once the files are written. A conversation larger than the
 whole budget is not stored either. The log says so when the queue or the budget (it names the setting), the RAM or the volume keeps a
 conversation off the disk.
+
+Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit to the disk tier from the session a few MiB at a
+time, and reads one that does not fit whole in free RAM with its K/V going from the files straight into the session: neither needs RAM
+for the whole conversation, only for the write buffer or the running states (a layer split copies whole images as before). Such a write
+holds no image in the writer's queue, so the queue's cap above does not apply to it; the budget does. Batch slots decode between the
+pieces of such a write made for a request (its park, or an idle conversation that leaves VRAM for its room), unless a layer of it is
+read where their windows write (the draft layer's K/V of a server without batch drafting); every slot waits for one made for a slot's
+window or between requests, and for the room made before a write. A conversation whose image RAM admits is captured, and the disk
+tier's writer thread writes it. When even the write buffer or the running states are not free above the RAM guard's floor, room is made
+first: the K/V kept for the next park is dropped, the queued images are written, and conversations parked in RAM leave it, the longest
+parked first, until there is room. Of those, one at most is written to disk for the step; the others leave only when the disk tier holds
+them already. A step that still finds no room is refused.
 
 ## Sleep: `--idle-sleep`
 
@@ -254,15 +268,9 @@ Basalt refuses settings that would leave the machine without memory, and never s
   tiers also leave the OS file cache they are read through a floor: one prompt chunk's file reads and two layers' share of
   those experts, at least 4 GiB, and never more than the RAM the experts are short of. Programs left idle beside a small reserve may be swapped out.
 - While serving, the RAM guard holds the reserve: below it, it parks conversations to disk or drops them. A request waits up to 30 s
-  for RAM to return. A running request stops with an error only when RAM is critical (under 1 GiB free, or half the reserve when smaller,
-  or below the reserve under memory pressure) and the experts have no RAM left to give back. `--ram-reserve-mib 0` turns the guard off.
-- Where the experts' RAM copy is host-VMM memory (Windows), the engine gives it back in 512 MiB pieces when RAM falls below the
-  reserve, at the next decode window or prompt chunk, aiming at 1 GiB above the reserve: those experts are then read from the
-  model file. It takes the pieces back between requests once 2 GiB above the reserve stay free and 30 s have passed since the
-  last give-back. The log says `RAM guard: N MiB of experts given back` and `... taken back into RAM`. On Linux the copy is one
-  registered range and a critical request stops as before.
-- Hy4-flash's RAM expert tier gives RAM back the same way, one layer's span at a time from the last layer down, on Linux
-  and Windows; it takes the spans back bottom up.
+  for RAM to return; when it stays low through a whole wait, the next requests start without waiting until it is back above
+  the reserve. A running request stops with an error only when RAM is critical (under 1 GiB free, or half the reserve when smaller,
+  or below the reserve under memory pressure). `--ram-reserve-mib 0` turns the guard off.
 - Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
   repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
 - The disk tier keeps its floor a GiB above the reserve.
@@ -288,14 +296,16 @@ last bits of the logits, so a greedy answer can fork after some tokens (`dynamic
 `--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
 default is `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary.
 
-`dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after.
-Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a
-prompt. Which
+`dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after. On a
+layer split (`gpu-mode split`) it lends the main card's slots and the later cards keep their own caches; the picture's rows
+then go through the split prompt path. Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a
+prompt. Gemma 4
+reads images with `dynamic` only, from the room it keeps free beside its caches. Which
 images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.
 
 ## Video
 
-With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, and ERNIE-5.5-Flash do not). A user message names a video as it names an image, from
+With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash and Gemma 4 do not). A user message names a video as it names an image, from
 the same [sources](configuration/image-sources.md):
 
 | API | Part |
