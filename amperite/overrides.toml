@@ -441,3 +441,8 @@ ported_from = "2c7b02ca"
 path = "src/models/gigachat4/adapter.cpp"
 kind = "patch"   # fork-only model: resample_row takes the token-allow bitmask now (refused here)
 ported_from = "2c7b02ca"
+
+[[file]]
+path = "src/models/hy4flash/kernels/kernels_parity.cpp"
+kind = "patch"   # the FP4 batch check is skipped below sm_120
+ported_from = "2c7b02ca"

@@ -1704,7 +1704,7 @@ void test_fp4_batch_nvfp4() {
     namespace fp4 = basalt::prefill::fp4;
     namespace mmq = basalt::prefill::mmq;
     const int kNvfp4 = 40, L = 1536, F = 1536, NE = 140, R = 64, K = 4, NP = R * K;
-    if (!mmq::built()) return;
+    if (BASALT_CUDA_CC < 120 || !mmq::built()) return;   // the FP4 block-scaled tensor cores are sm_120 only
     const bk::NativeExpertLayout lay = bk::native_expert_layout(kNvfp4, kNvfp4, L, F, 10.0f);
     const size_t stride = (lay.bytes + 255) & ~(size_t) 255;
     constexpr int kTemplates = 4;
