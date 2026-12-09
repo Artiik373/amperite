@@ -758,7 +758,7 @@ void same_name_again(const std::string& dir, uint64_t id) {
         // a read with the K/V left in its files: the tokens three times, the state at the match three times, the read
         // buffers; a whole read takes the K/V beside them
         const uint64_t live = x.live.state_a.size() + x.live.state_b.size() + x.live.state_c.size() +
-                              x.live.state_d.size() + x.live.state_e.size();
+                              x.live.state_d.size() + x.live.state_e.size() + x.live.state_f.size();
         const uint64_t cells = ids.size() + 4, rows = cells / basalt::kernels::qsa_real_shapes().idx_block + 1;
         uint64_t kv_bytes = 0;
         for (const ConversationKv& k : got.kv)
