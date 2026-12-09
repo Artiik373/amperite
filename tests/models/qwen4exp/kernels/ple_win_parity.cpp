@@ -1,6 +1,7 @@
 // tests/models/qwen4exp/kernels/ple_win_parity.cpp - native_ple_window against the verify window's per-row chain (native_gr_post,
 // ple_block_projected, ple_history_advance, the history copy), bitwise, for windows of 1..7 rows; then both forms
-// captured as graphs and timed at T = 1..4.
+// captured as graphs and timed at T = 1..4. Every PLE conv kernel then runs once on F16 and once on BF16 words of
+// the same values (exact in both forms), bitwise.
 //   ple_win_parity [iters]
 #include "basalt/models/qwen4exp/kernels/native_gr_postops.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
@@ -11,6 +12,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -52,8 +54,18 @@ int main(int argc, char** argv) {
     std::mt19937 rng(23);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto randv = [&](size_t n, float sc, float off) { std::vector<float> v(n); for (auto& x : v) x = off + sc * nd(rng); return v; };
-    std::vector<uint16_t> conv(4 * (size_t) D);
-    for (auto& w : conv) w = __half_as_ushort(__float2half(0.3f * nd(rng)));
+    // conv taps exact in both F16 and BF16: BF16-rounded, no F16 subnormals
+    std::vector<uint16_t> conv(4 * (size_t) D), conv_bf(conv.size());
+    for (size_t i = 0; i < conv.size(); ++i) {
+        float v = 0.3f * nd(rng);
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        u = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+        std::memcpy(&v, &u, 4);
+        if (std::fabs(v) < 1e-3f) v = 0.0f, u = 0;
+        conv[i] = __half_as_ushort(__float2half(v));
+        conv_bf[i] = (uint16_t) (u >> 16);
+    }
     const auto h_R = randv((size_t) MT * D, 1.0f, 0.0f), h_bo = randv((size_t) MT * N, 0.5f, 0.0f),
                h_inj = randv((size_t) MT * H, 2.0f, 0.0f), h_key = randv((size_t) MT * D, 0.2f, 0.0f),
                h_val = randv((size_t) MT * N, 0.5f, 0.0f), h_hist = randv((size_t) HS, 1.0f, 0.0f),
@@ -179,6 +191,52 @@ int main(int argc, char** argv) {
                 fail += d0 + d1 + d2 != 0;
             }
         }
+    }
+    // BF16 conv words: the per-row chain, the window, the segment window and the batch form each equal their F16 run
+    {
+        uint16_t* cwb = dalloc<uint16_t>(conv_bf.size());
+        up(cwb, conv_bf);
+        float *qn = dalloc<float>((size_t) MT * D), *gt = dalloc<float>((size_t) MT * H), *bv = dalloc<float>((size_t) MT * D);
+        up(bv, randv((size_t) MT * D, 0.5f, 0.0f));
+        k::SegRow* dseg = dalloc<k::SegRow>(MT);
+        std::vector<k::SegRow> tab((size_t) MT);
+        for (int j = 0; j < MT; ++j) {   // segments of 3, 3, 2
+            k::SegRow& e = tab[(size_t) j];
+            std::memset(&e, 0, sizeof e);
+            e.row0 = j < 6 ? j / 3 * 3 : 6; e.j = j - e.row0; e.n = e.n_keep = j < 6 ? 3 : 2;
+        }
+        up(dseg, tab);
+        // the segment window holds one history per row: [MT][HS]
+        const auto h_hseg = randv((size_t) MT * HS, 1.0f, 0.0f);
+        float* hseg = dalloc<float>((size_t) MT * HS);
+        const char* names[4] = {"per-row chain", "window", "segment window", "batch"};
+        for (int form = 0; form < 4; ++form) {
+            std::vector<float> out[2][2];
+            for (int b = 0; b < 2; ++b) {
+                w.conv1d_f16 = b ? cwb : cw;
+                w.conv1d_bf16 = b != 0;
+                reset();
+                up(hseg, h_hseg);
+                if (form == 0) reference(MT);
+                else if (form == 1) fused(MT);
+                else if (form == 2) {
+                    k::PleWindowArgs a;
+                    a.R = R; a.block_out = bo; a.inject = inj; a.key = key; a.value = val; a.history = hseg;
+                    a.hist_snap = snap; a.scratch = win; a.T = MT; a.segs = dseg;
+                    k::native_ple_window(a, w, st);
+                } else
+                    k::native_ple_postops_batch(key, R, bv, hist, w, qn, gt, MT, st);
+                ck(cudaStreamSynchronize(st), "sync");
+                out[b][0] = down(R, (size_t) MT * D);
+                out[b][1] = form == 2 ? down(hseg, (size_t) MT * HS) : down(hist, HS);
+            }
+            const size_t d0 = ndiff(out[0][0], out[1][0]), d1 = ndiff(out[0][1], out[1][1]);
+            std::printf("bf16 conv, %s T=%d  result %zu  history %zu  differing values%s\n", names[form], MT, d0, d1,
+                        d0 + d1 ? "  DIFF" : "");
+            fail += d0 + d1 != 0;
+        }
+        w.conv1d_f16 = cw;
+        w.conv1d_bf16 = false;
     }
     // microbench: each form captured once per T, replayed
     for (int T = 1; T <= 4; ++T) {
