@@ -1602,7 +1602,7 @@ if(NOT _iq_python STREQUAL "")
   basalt_gpu_test(NAME iq_parity COMMAND iq_parity ${CMAKE_CURRENT_BINARY_DIR}/iq_fixture)
   set_tests_properties(iq_parity PROPERTIES FIXTURES_REQUIRED iq_fixture_data SKIP_RETURN_CODE 3)
   # the converter's own tests (the checkpoint repack, the pack sections, the requantizers): plain unittest, host only
-  basalt_cpu_test(NAME convert_tests COMMAND ${_iq_python} -m unittest discover -s tools/convert -p "test_*.py"
+  basalt_cpu_test(NAME convert_tests COMMAND ${_iq_python} amperite/run_convert_tests.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   set_tests_properties(convert_tests PROPERTIES TIMEOUT 300)
   # the v1 -> v2 file migration on a tiny file

@@ -114,8 +114,7 @@ jobs:
       - name: Tool tests
         run: python -m pytest tools/test_bench_flags.py tools/test_bench_fixtures.py tools/test_serve_launcher.py tools/test_tokenizer.py tools/test_tools_fixes.py tools/test_iq_fixture.py tools/test_model_metadata.py tools/test_model_registry.py tools/quality_suite/test_score.py -n auto --dist worksteal -q
       - name: Converter tests
-        # the sm_86 converter twins first on sys.path (as in the build): the twin modules are imported up front so a test's own sys.path edit cannot swap them back
-        run: python -c "import os, sys, unittest; sys.path[:0] = [os.path.abspath('amperite/sm86/tools/convert'), os.path.abspath('tools/convert')]; [__import__(f[:-3]) for f in sorted(os.listdir('amperite/sm86/tools/convert')) if f.endswith('.py')]; r = unittest.TextTestRunner().run(unittest.defaultTestLoader.discover('tools/convert', pattern='test_*.py')); sys.exit(not r.wasSuccessful())"
+        run: python amperite/run_convert_tests.py
       - name: Migration tests
         run: python -m unittest discover -s tools/migrations -p "test_*.py"
 
