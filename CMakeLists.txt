@@ -2543,7 +2543,7 @@ if(MSVC)
   target_compile_options(mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
 endif()
 # the dense FP4 products of upstream's drafters; the MMA kernel traps below sm_120 and its callers refuse first
-add_library(prefill_fp4 STATIC src/prefill/fp4_dense.cu)
+add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu src/prefill/fp4_dense.cu)
 target_include_directories(prefill_fp4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_fp4 PUBLIC mmq ${_gpu_runtime_target})
 target_link_libraries(mmq PUBLIC ggml_quants core ${_gpu_runtime_target})

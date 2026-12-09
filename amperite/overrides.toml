@@ -144,6 +144,12 @@ twin = "amperite/sm86/prefill/fp4_dense.cu"
 ported_from = "2c7b02ca"
 
 [[file]]
+path = "src/prefill/moe_fp4.cu"
+kind = "twin"   # the FP4 block-scaled tensor cores are Blackwell-only: sizes are exact, launches refuse
+twin = "amperite/sm86/prefill/moe_fp4.cu"
+ported_from = "2c7b02ca"
+
+[[file]]
 path = "src/prefill/i8_gemm.cu"
 kind = "twin"
 twin = "amperite/sm86/prefill/i8_gemm.cu"
@@ -424,4 +430,14 @@ ported_from = "2c7b02ca"
 path = "tools/convert/model_sections.py"
 kind = "twin"
 twin = "amperite/sm86/tools/convert/model_sections.py"
+ported_from = "2c7b02ca"
+
+[[file]]
+path = "src/models/hy4flash/session.cpp"
+kind = "patch"   # the FP4 prompt experts need the Blackwell tensor cores: fp4_geom is false below sm_120
+ported_from = "2c7b02ca"
+
+[[file]]
+path = "src/models/gigachat4/adapter.cpp"
+kind = "patch"   # fork-only model: resample_row takes the token-allow bitmask now (refused here)
 ported_from = "2c7b02ca"

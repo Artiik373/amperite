@@ -9,6 +9,7 @@ set(AMPERITE_TWINS
   src/prefill/i8_gemm.cu  prefill/i8_gemm.cu
   src/kernels/cuda/fp8_gemm.cu  kernels/cuda/fp8_gemm.cu
   src/prefill/fp4_dense.cu  prefill/fp4_dense.cu
+  src/prefill/moe_fp4.cu  prefill/moe_fp4.cu
   src/kernels/cuda/gdn_prompt.cu  kernels/cuda/gdn_prompt.cu
   src/models/qwen4exp/kernels/dec_moe_vram.cu  models/qwen4exp/kernels/dec_moe_vram.cu
   src/models/qwen4exp/kernels/hc_fp8_mix.cu  models/qwen4exp/kernels/hc_fp8_mix.cu
