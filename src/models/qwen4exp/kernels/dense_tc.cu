@@ -533,6 +533,11 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
         tile = part_tile; lo = part_lo; rows = min(prow, n_out - tile * 16 - lo);
     };
     // item i into slot i & 1 by warp 0, its rows at their places in the tile
+    const uint32_t* grid = nullptr;
+    if constexpr (TYPE == 21) {   // in for every thread at the __syncthreads below
+        for (int i = tid; i < 512; i += 256) gw[i] = iq3s_grid[i];
+        grid = gw;
+    }
 #if __CUDA_ARCH__ >= 900
     auto issue = [&](int i) {
         int tile, lo, rows;
@@ -558,11 +563,6 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
                              "r"((uint32_t) row_bytes), "r"(bb) : "memory");
         }
     };
-    const uint32_t* grid = nullptr;
-    if constexpr (TYPE == 21) {   // in for every thread at the __syncthreads below
-        for (int i = tid; i < 512; i += 256) gw[i] = iq3s_grid[i];
-        grid = gw;
-    }
     if (wp == 0) {
         if (lane == 0) {
             for (int q = 0; q < 2; ++q)
