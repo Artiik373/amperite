@@ -319,6 +319,11 @@ twin = "amperite/sm86/models/qwen4exp/decode/native_head.cpp"
 ported_from = "2c7b02ca"
 
 [[file]]
+path = "src/models/qwen4exp/decode/verify/expert_resources.cpp"
+kind = "patch"
+ported_from = "2c7b02ca"
+
+[[file]]
 path = "src/models/qwen4exp/decode/verify/head_split.cpp"
 kind = "twin"
 twin = "amperite/sm86/models/qwen4exp/decode/verify/head_split.cpp"
