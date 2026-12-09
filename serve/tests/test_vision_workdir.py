@@ -38,12 +38,12 @@ class WorkDir(unittest.TestCase):
 
             v._enc = fake_enc
             pins: list[str] = []
-            _, n, size = v._encode_one(b"data", pins)
+            _, n = v._encode_one(b"data", pins)
             self.assertTrue(v.dir.is_dir())
             self.assertEqual(n, 7)
             self.assertEqual(pins, [key])
             self.assertEqual(set(v.cache), {key})        # the stale entry is gone, the fresh one took its place
-            self.assertEqual(v.cache_bytes, size)
+            self.assertEqual(v.cache_bytes, 12)
 
     def test_an_existing_folder_and_its_cache_are_left_alone(self):
         with tempfile.TemporaryDirectory() as tmp:

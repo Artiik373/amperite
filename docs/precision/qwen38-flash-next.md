@@ -29,7 +29,6 @@ build. Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 
 | Routed experts (NVFP4) | NVIDIA's E2M1 codes and UE4M3 scales, 4.5 bits/weight; FP32 tail `{s_gate, s_up, s_down}` | q8_1 activations, exact int32 per 16-value sub-block, fp32 scales; tails applied in fp32 |
 | Routed experts ([EXL3 packs](exl3.md)) | Checkpoint mul1 trellises and fp16 sign-and-scale vectors | fp32 Hadamard transforms per expert and matrix. The GPU uses fp16 hi/lo activations and fp32 MMA sums. The CPU uses int16 activations and int32 block sums. |
 | Dense projections (attention, GDN qkv/z/out, QSA) | Q8_0 (or Q6_K in the NVFP4 pack; Q4_K/Q5_K/Q6_K in others) | q8_1 activations, int8 tensor-core dot, exact int32 per 32 block |
-| Routed experts, dense projections and head (MS) | 1MAD bitshift trellis per row (MS_C3/C4/C6: 3, 4 or 6 bits/weight), fp16 row scale, int8 input signs; [format](../ms-trellis-qwen4exp.md) | GPU decode: q8_1 activations dequantized to fp32, signs and block Hadamard (up to 512) in fp32, each weight decoded exactly to an integer, fp32 multiply-add per lane, fixed-order warp sum, row scale times 1/sqrt(block) last; a dense column's value does not depend on the window width. The expert SwiGLU output stays fp32 into the down projection. CPU tier: fp32 activations, rotated in fp32, int8 per 128 columns, exact int32 byte dots per 128-block, fp32 across blocks. With an MS head the drafter ranks its token subset on a Q8_0 copy of the dequantized head rows. Prompt: dense W dequantized to fp16 with the rotation undone, fp16 GEMM; routed experts dequantized to Q8_0 (`quantize_row_q8_0`'s scale, nearest rounding), int8 MMQ |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored | fp32 activations and sums |
 | Hyper-connections | int8 copy, one fp16 scale per 32 inputs (`hc8`); the hc read takes fp32 activations | fp32 sums; the up product uses fp16 hi/lo mma |
 | Token embedding | GGUF type; one row dequantized to fp32 per token | fp32 |
@@ -49,10 +48,6 @@ V together across warps; the rotated Q/K and the packed K/V blocks match the sep
 
 Decode activations are int8 (q8_1) into every quantized matmul. The hc read stays fp32 (llama.cpp quantizes it to Q8_0).
 
-The n-gram table the gather reads is the IQ4_NL table the download ships, unless `--ple-gguf` names another GGUF: a separate Q8_0
-table then serves the gather, so the rows read are 8-bit rather than 4.5-bit while the rows of the pack are not read at all. A Q4_0, Q5_0 or
-a BF16 table reads there too; a BF16 row widens to f32 exactly, so the gather is the checkpoint's own values with no table rounding.
-
 ### Expert tiers
 
 GPU experts run the same kernels on every tier, so an expert gives the same bits on either card. CPU experts quantize activations with
@@ -64,14 +59,17 @@ expert tier. This changes which path computes an expert, not the arithmetic of e
 
 ### Prefill
 
-Prefill is a different computation from decode: fp16 and BF16 GEMMs and int8 MMQ. The gate scores the decode path. NVFP4 prompt
-experts run integer MMQ at every chunk size ([Ampere](ampere.md)).
+Prefill is a different computation from decode: fp16 and BF16 GEMMs, int8 MMQ, and FP4 tensor cores for NVFP4 experts. The gate
+scores the decode path. A solo request reads a part of up to `--short-read` tokens (64) through decode windows; a batch slot reads
+every part batched, so a short prompt rounds differently solo and in a slot (about 1e-3 relative in the GDN state). Decode rows
+themselves have the same bits solo and batched ([greedy identity](quality.md#greedy-identity)).
 
 | Path | Format | Rounding |
 |---|---|---|
 | Dense projections | fp16 weights and activations, cuBLAS, fp32 accumulate | fp16 activations |
 | Routed experts, MMQ | q8_1 activations, int8 mma | int8 activation rounding (every MMQ format) |
-| Routed experts, NVFP4 | E2M1 codes through a 16-entry int8 table into the tile; q8_1 activations, int8 mma, exact int32 per 16-value sub-block; the tail scales in fp32 in the SwiGLU step | int8 activation rounding, as every MMQ format |
+| Routed experts, FP4 tensor cores (NVFP4, chunks of 1,024 or more) | E2M1 activations with a UE4M3 scale per 16 values and one fp32 scale per token; `mma kind::mxf4nvf4` | W4A4; numerics change against MMQ |
+| Routed experts, fused int8 (native packs, chunks of 6,144 or more): IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S gate/up with one format for gate and up, Q2_0 or IQ4_NL down | weights decoded to their exact int8 values in the mma fragments, int8 activations, int32 dot products, fp32 scales and sums | the same int8 activation rounding as MMQ, summed in another order (rel RMS 3e-5 to 6e-5 against the earlier fused kernels) |
 | Routed experts, CPU pool (chunks under 6,144 tokens) | ggml dot products, the same as decode's RAM tier | the CPU rounding above |
 | Attention | int8 and fp16 KV: q and p in fp16, one fp16 mma, fp32 accumulate (q4_0 KV: hi + lo fp16 parts) | output within 1.5e-3 of an FP64 reference |
 | GDN | chunked delta rule, 16 tokens per chunk; state and gates fp32; BF16 and TF32 tensor cores | output depends on where the 16-token grid falls (about 1e-3 relative) |
@@ -85,7 +83,11 @@ Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8
 
 | Measurement | Result |
 |---|---|
+| FP4 tensor cores vs MMQ, 2,049-token prompts, 24 chunks | KLD 0.0455 against 0.0437 (+0.0018 [+0.0002, +0.0035]); top-1 -0.19 points |
+| FP4 vs MMQ, 8,193-token prompts, 6 chunks | KLD +0.0008 [-0.0015, +0.0030]; not resolved at 6 chunks |
+| FP4 vs MMQ speed, 400 W + 180 W, cold | MMQ 17 to 19% slower: 16K 6,456 against 7,807 tok/s; 64K 8,201 against 10,126 tok/s |
 | CPU share 0 (all GPU) against 1 (all CPU), NVFP4 DQ6_K, 20 chunks | PPL 2.3046 / 2.3068, KLD 0.07337 / 0.07085, top-1 93.04% / 93.12%; paired +0.0025 [-0.0005, +0.0055] |
+| Fused int8 kernels for every format of a native pack, against the earlier kernels (GSQ-RCO IQ3_XXS, RTX 5080, 360 W; wikitext-2 KLD against llama.cpp on the same GGUF, 4 chunks of 16,384, 8,192 prefilled, paired) | KLD +0.00003 [-0.00032, +0.00035]; top-1 -0.09 points [-0.27, +0.12]; within noise |
 | K-quant MMQ against the FP16 path | rel RMS 1.08e-2 against 5e-4 (MMQ carries int8 activation rounding); 100-chunk gate within run noise |
 
 ## QAD checkpoint
@@ -103,10 +105,6 @@ MXFP8 projections and NVFP4 shared experts to Q6_K. Gate: 100 chunks, 400 W + 18
 QAD against NVFP4, paired: dKLD +0.0205 [+0.0175, +0.0236], dNLL -0.048 [-0.055, -0.041]. The Q6_K re-quantization is
 +0.0039 [+0.0025, +0.0053] of that KLD; the rest is the checkpoint, which the distillation made sharper on wikitext and
 further from the BF16 model. On one RTX 5090 decode is the same (355 against 357 tok/s).
-
-## MS pack
-
-The MS (1MAD trellis) pack and its measurements: [MS pack](ms-pack.md).
 
 ## Measured costs
 
@@ -140,11 +138,42 @@ All roundings off at once (BF16 dense, fp32 activations everywhere, fp16 KV, exa
 KLD 0.05308 against 0.06213, top-1 92.55% against 91.59%. Removing every rounding lowers KLD by about 0.009 (15%). The Q8_0-dense
 pack alone gives -0.0059 of that. The Q8_0-dense pack is about 7% slower on prose and 3% on struct than the default.
 
-### K8V5 experiment
+### K8V5 experiment (single RTX 5090, 475 W)
 
-`--kv k8v5` is rotated Q8_0 K plus rotated Q5_1 V (928 bytes per cell). Upstream measured it on an RTX 5090 at 475 W
-(100 wikitext chunks, tiers pinned): paired against int8, dKLD +0.0007 [-0.0009, +0.0021] and top-1 -0.12 [-0.37, +0.15]
-points, so lossless; against k8v4 it is better (dKLD -0.0051). Not yet repeated on Ampere.
+`--kv k8v5` is rotated Q8_0 K plus rotated Q5_1 V (928 bytes per cell). Measured on `Qwen3.8-FN-NVFP4.v2`, 100 wikitext
+chunks of 512 tokens, T 3 verify windows, `--spec 5`, adaptation off, and `--expert-cache 9000` pinned: without a fixed slot
+count the automatic tier sizes itself from free VRAM, placement moves between processes, and rows stop being comparable.
+
+| Format | KLD mean | KLD p99.9 | Top-1 | PPL | KV pool |
+|---|---:|---:|---:|---:|---:|
+| fp16 | 0.06231 | 1.888 | 91.74% | 3.3008 | 2,048 B/cell |
+| int8 | 0.06198 | 1.767 | 91.76% | 3.3050 | 1,056 B/cell |
+| k8v5 | 0.06267 | 1.955 | 91.64% | 3.3068 | 928 B/cell |
+| k8v4 | 0.06775 | 1.813 | 91.33% | 3.3173 | 816 B/cell |
+
+Paired over the 100 chunks, 95% chunk-bootstrap interval:
+
+- k8v5 against int8: dKLD +0.0007 [-0.0009, +0.0021], top-1 -0.12 [-0.37, +0.15] points: lossless.
+- k8v5 against fp16: dKLD +0.0004 [-0.0011, +0.0017], top-1 -0.09 [-0.34, +0.17] points: lossless.
+- k8v5 against k8v4: dKLD -0.0051 [-0.0068, -0.0035], top-1 +0.31 [+0.04, +0.60] points: k8v5 is better.
+
+The allocation deltas match the format exactly: at 4,096 cells the QSA layers take 5,505,024 B more than k8v4's pools and
+6,291,456 B less than int8's, i.e. 112 B and 128 B a cell over 12 layers and 4,096 cells. The p99.9 is 10.7% above int8's
+while the mean is indistinguishable, and the maximum is below int8's (19.86 against 20.06). Verify-window width does not
+change the output: T 1 and T 5 against T 3 are 5,100 of 5,100 rows bitwise equal, and two runs of one format with the
+tiers pinned are row-for-row identical.
+
+Throughput at the same settings (16K prefill, then the decode fixtures): prefill 7,202 tok/s against k8v4's 7,181 and int8's
+7,837; struct decode 457 tok/s against 444 and 484. The 5.6% gap to int8 on struct is the fused verify-window kernel
+(`qsa_dec_attn`, extended for int8 and q4_0 but not for k8v5, which uses the batched decode reader like k8v4); the bytes
+moved are 12% below int8's.
+
+UD-IQ1_S, converted as shipped (layer 18: IQ2_S gate, IQ2_XXS up; each half on its own format's kernels, the same bits as
+a uniform layer's rows): PPL 3.4049, KLD 0.2676, top-1 82.76% (100 chunks, T 3, int8 KV, resident experts).
+
+The Q5_0 rows: KLD 0.0943 against 0.0948 on UD-Q3_K_XL, 0.1520 against 0.1517 on UD-Q2_K_XL, tiers auto-sized. The
+device-planned tail runs only when every layer's expert formats are in it, so on these packs the decode rounding moves as well as
+the prompt's.
 
 IQ2_S, IQ3_XXS and IQ3_S gate/up with Q5_1 down can use the device-planned tail. On the mixed IQ3_S-Q4 pack, enabling
 these pairs changes the decode path. With tiers pinned, the BF16 gate (100 chunks, T 3, INT8 KV) measured PPL 3.23857 to
@@ -169,8 +198,7 @@ Quality: the Q6_K against Q8_0 dense row of [measured costs](#measured-costs).
 ## Drafting does not change output
 
 The drafter proposes; verify decides. A window runs T rows (default 8) through the same kernels. Each row's logits equal plain decode's
-at any width, and a rejected row leaves no trace. A GDN layer's middle runs as `dense_tc_pair`, `dec_gdn_rec` and `dense_tc` in
-sequence, and its output does not depend on the window width either.
+at any width, and a rejected row leaves no trace.
 
 - **Exactness:** 275 prompts, 256 greedy tokens, `--spec 0` against `--spec 7`, tiers pinned. IQ3_XXS: 275 identical, 62,271 of 62,271
   logit rows bit-identical, 69.9% of drafts accepted, 183.9 to 319.8 tok/s. IQ3_S: 275 identical, 60,878 of 60,878 rows, 70.1% accepted,
@@ -180,11 +208,6 @@ sequence, and its output does not depend on the window width either.
   seeded sampled reply can differ between window widths.
 - **Logit bias** is applied on every verified row, and a draft is accepted only if it equals the biased pick. A -100 bias never yields
   the token. A biased request accepts fewer drafts.
-- **Grafted MTP sections** keep tensor formats, target weights, target hc8 values, vocabulary and experts; the converter regenerates
-  the MTP-derived hc8 entries with the existing quantizer. A grafted pack proposes different drafts, which can change the window
-  geometry, where the rounding above moves the last bits even though the target tensor bytes are unchanged. A short greedy comparison
-  of one grafted pack differed from its source and gained no speed; no BF16 gate was run on it, so such an asset is not validated as a
-  production replacement.
 
 ## Request grammar
 

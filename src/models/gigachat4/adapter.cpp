@@ -149,7 +149,8 @@ public:
         return {};
     }
 
-    model::Result resample_row(int row, const float* bias, int32_t& token) override {
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
+        if (allow_mask) return {model::Status::Error, "gigachat4: no token-allow masks"};
         if (row < 0 || row >= last_rows_)
             return {model::Status::Error, "gigachat4: resample_row out of last window"};
         std::string err;

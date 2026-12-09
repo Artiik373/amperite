@@ -27,7 +27,7 @@ _WIN_CRASH = {0xC000001D: "illegal instruction (the CPU lacks an instruction the
 def engine_exit_words(rc: int | None) -> str:
     """What a process's exit status says, in words: "killed by signal 4 (SIGILL, Illegal instruction)" (a negative
     status on Linux), a Windows NTSTATUS crash code, or "exit code N"; "" when there is no status."""
-    if rc is None:
+    if not isinstance(rc, int):
         return ""
     if rc < 0 and os.name != "nt":
         try:
@@ -46,7 +46,7 @@ def engine_exit_words(rc: int | None) -> str:
 def engine_crashed(rc: int | None) -> bool:
     """True when the process was ended by the system (an illegal instruction, a bad memory access, the out-of-memory
     killer, a missing DLL ...) rather than leaving by itself: nothing a second try fixes."""
-    if rc is None:
+    if not isinstance(rc, int):
         return False
     if rc < 0 and os.name != "nt":
         return -rc in {int(getattr(signal, n)) for n in ("SIGILL", "SIGSEGV", "SIGBUS", "SIGFPE", "SIGKILL")
