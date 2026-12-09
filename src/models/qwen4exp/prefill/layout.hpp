@@ -56,11 +56,26 @@ struct MmqPlan {
     bool any = false, fallback = true;
     std::vector<char> layer;                   // per layer: MMQ
     size_t gu_max = 0, d_max = 0;
+    // MXFP8 experts at N x FF (gate, up and down): the f16 tensor-core products read in place (expert_mx8.cpp)
+    bool mx8_any = false;
+    std::vector<char> mx8;                     // per layer
 };
 
 // A peer card slower than the main one takes the rows of routed-only chunks up to this size, no more.
 constexpr int64_t kPeerSlowRows = 2559;
 constexpr size_t al256(size_t v) { return (v + 255) & ~(size_t) 255; }
+
+// The MXFP8 path's buffers (moe_bufs): the tokens' activation planes in Xq, the products' FP32 H [T * K][FF] in H, its
+// activation planes then the blob table and block plan in Hq, the GPU grouping tables in GU.
+struct Mx8Ptrs {
+    void* xa;
+    float* hf;
+    void* ha;
+    unsigned long long* blobs;
+    int32_t* blk_off;
+    void* grp;
+};
+Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T);
 
 const MmqPlan& mmq_plan();
 float* grp_scales(uint8_t* grp_d);
