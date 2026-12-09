@@ -17,6 +17,7 @@ struct PleDev {
     uint64_t n_rows = 0;
     uint32_t row_bytes = 0;
     int hd = 0, fmt = -1, exl3_k = 0;
+    float f8_scale = 0.0f;             ///< F8_E4M3: the table's one scale
     const float* bias = nullptr;       ///< EXL3: 16 x hd, device
     const float* mul1 = nullptr;       ///< EXL3: 1021 values, device
     PleConsts consts{};

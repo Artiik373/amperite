@@ -648,8 +648,37 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     product(CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, "cublasGemmEx f16");
 }
 
+namespace {
+// FP16 x as hi + lo, both BF16, the sum exact (lo holds the at most three significand bits hi rounds away)
+__global__ void split_f16_bf16_kernel(const uint16_t* __restrict__ x, uint16_t* __restrict__ hi, uint16_t* __restrict__ lo,
+                                      int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float f = __half2float(__ushort_as_half(x[i]));
+    const __nv_bfloat16 h = __float2bfloat16_rn(f);
+    hi[i] = __bfloat16_as_ushort(h);
+    lo[i] = __bfloat16_as_ushort(__float2bfloat16_rn(isfinite(f) ? f - __bfloat162float(h) : 0.0f));
+}
+}  // namespace
+
+void Gemm::bf16_x16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                    float beta) {
+    if (T <= 0 || N <= 0) return;
+    if (ldy <= 0) ldy = N;
+    const int64_t tb = scratch_ != nullptr ? scratch_elems_ / (2 * K) : 0;
+    if (tb <= 0) { basalt::log::error("basalt", "prefill gemm: scratch too small for a BF16 product of K=%lld", (long long) K); std::exit(1); }
+    for (int64_t t0 = 0; t0 < T; t0 += tb) {
+        const int64_t m = std::min<int64_t>(tb, T - t0);
+        uint16_t *hi = scratch_, *lo = scratch_ + m * K;
+        split_f16_bf16_kernel<<<(unsigned) ((m * K + 255) / 256), 256, 0, (cudaStream_t) stream_>>>(X + t0 * K, hi, lo, m * K);
+        bf16(hi, W, Y + t0 * ldy, m, N, K, ldy, beta);
+        bf16(lo, W, Y + t0 * ldy, m, N, K, ldy, 1.0f);
+    }
+}
+
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta) {
+    if (ggml_type == 30) { bf16_x16(X, (const uint16_t*) W_blocks, Y, T, N, K, ldy, beta); return; }
     if (basalt::ms_tensor_type((uint32_t) ggml_type)) {   // the signs follow all N rows: the dequantizer needs N
         int64_t rows = scratch_elems_ / K;
         if (rows <= 0) { basalt::log::error("basalt", "prefill gemm: scratch too small for K=%lld", (long long) K); std::exit(1); }
@@ -707,6 +736,19 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
                        int64_t ldy) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
+    if (ggml_type == 30) {   // BF16 rows as stored: the FP32 products in the bound buffer, then narrowed
+        if (nat_ == nullptr || nat_elems_ < N) {
+            basalt::log::error("basalt", "prefill gemm: no buffer for a BF16 product of %lld x %lld", (long long) N, (long long) K);
+            std::exit(1);
+        }
+        const int64_t tb = nat_elems_ / N;
+        for (int64_t t0 = 0; t0 < T; t0 += tb) {
+            const int64_t m = std::min<int64_t>(tb, T - t0);
+            bf16_x16(X + t0 * K, (const uint16_t*) W_blocks, nat_, m, N, K, N);
+            narrow_bf16_kernel<<<blocks_of(m * N), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy, m, N, ldy);
+        }
+        return;
+    }
     // the weight's rows dequantized once (in row slices when the scratch cannot hold them all), then every token of the
     // chunk against them, as many at a time as the FP32 buffer holds
     const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);

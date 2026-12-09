@@ -6,6 +6,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
@@ -19,6 +20,15 @@
 #include "basalt/log.hpp"
 
 namespace basalt::core {
+
+namespace {
+constexpr int kBf16 = 30;
+// a head the engine reads as stored: BF16 rows (read with fp32 activations) or native_mmvq blocks
+bool head_type_ok(int t) { return t == kBf16 || basalt::kernels::native_mmvq_supported(t); }
+uint64_t head_bytes(int t, int n_in, int n_out) {
+    return t == kBf16 ? (uint64_t) n_in * (uint64_t) n_out * 2 : basalt::kernels::native_mmvq_weight_bytes(t, n_in, n_out);
+}
+}  // namespace
 
 NativeHead::~NativeHead() {
     if (i8_) cudaFree(i8_);
@@ -41,12 +51,11 @@ bool NativeHead::plan_bytes(const std::vector<std::string>& shards, const ModelF
     try {
         const basalt::GgufModel model(shards);
         const basalt::TensorInfo* tensor = model.find("output.weight");
-        if (!tensor || !basalt::kernels::native_mmvq_supported((int) tensor->type) || tensor->shape.size() != 2) {
+        if (!tensor || !head_type_ok((int) tensor->type) || tensor->shape.size() != 2) {
             err = "native head: expected a natively supported output.weight";
             return false;
         }
-        out = basalt::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) tensor->shape[0],
-                                                        (int) tensor->shape[1]);
+        out = head_bytes((int) tensor->type, (int) tensor->shape[0], (int) tensor->shape[1]);
         if (tensor->type == 14 && basalt::kernels::q6k_vhead_supported((int) tensor->shape[0], (int) tensor->shape[1], 1))
             out += basalt::kernels::q6k_vproxy_bytes((int) tensor->shape[0], (int64_t) tensor->shape[1]);
         return true;
@@ -73,12 +82,12 @@ bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& m
         size_t at = 0;
         const basalt::TensorInfo* tensor = model.find("output.weight", &at);
         const basalt::GgufFile& gguf = model.shard(at);
-        if (!tensor || !basalt::kernels::native_mmvq_supported((int) tensor->type) || tensor->shape.size() != 2 ||
+        if (!tensor || !head_type_ok((int) tensor->type) || tensor->shape.size() != 2 ||
             tensor->shape[0] != (uint64_t) n_in || tensor->shape[1] != (uint64_t) n_out) {
             err = "native head: expected a natively supported output.weight with the canonical head dimensions";
             return false;
         }
-        const uint64_t bytes = basalt::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
+        const uint64_t bytes = head_bytes((int) tensor->type, (int) n_in, (int) n_out);
         const uint64_t payload = gguf.file_size() - gguf.data_start();
         if (tensor->offset > payload || bytes > payload - tensor->offset) {
             err = "native head: truncated output.weight payload";
@@ -195,6 +204,8 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
         if (i8_ != nullptr) {   // W8A8 on the int8 rows (the activations rounded once, from the floats)
             basalt::kernels::w8a8_quantize(mixed, scratch_, n_in_, 1, stream);
             basalt::kernels::w8a8_head(i8_, n_in_, n_out_, scratch_, 1, logits, stream);
+        } else if (type_ == kBf16) {
+            basalt::kernels::bf16_gemv_fp32_mmvf(mixed, (const uint16_t*) weights_, logits, n_in_, n_out_, stream);
         } else if (type_ == 13) {
             basalt::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
         } else if (planes_) {

@@ -180,8 +180,9 @@ struct PleHostView {
     uint64_t n_rows = 0;
     uint32_t row_bytes = 0;
     int hd = 0;
-    int fmt = -1;                    ///< 0 IQ4_NL, 1 EXL3, 2 Q8_0 (other formats have no device decode)
+    int fmt = -1;                    ///< 0 IQ4_NL, 1 EXL3, 2 Q8_0, 3 F8_E4M3 (other formats have no device decode)
     int exl3_k = 0;
+    float f8_scale = 0.0f;           ///< F8_E4M3: the table's one scale
     const float* head_bias = nullptr;   ///< EXL3: 16 x hd
     const float* mul1_by_sum = nullptr; ///< EXL3: 1021 values
 };

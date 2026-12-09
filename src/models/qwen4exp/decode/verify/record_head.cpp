@@ -8,6 +8,7 @@
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
@@ -77,7 +78,10 @@ bool Verifier::WindowRecorder::head() {
                 // rows [0, n) of `w` into y (T rows of n); the same kernel and bits as the whole head
                 auto head_rows = [&](const void* w, float* y, int n, cudaStream_t s) {
                     const void* x = s == cs ? (const void*) v_.xq_ : v_.hs_xq_;
-                    if (v_.head_->type() == 13 && q5k_head_supported((int) N, T))
+                    if (v_.head_->type() == 30)   // BF16 rows read the fp32 rows
+                        bf16_gemv_fp32_mmvf_multi(s == cs ? v_.head_mixed_ : (const float*) v_.hs_xq_, N, (const uint16_t*) w, y,
+                                                  n, N, n, T, s);
+                    else if (v_.head_->type() == 13 && q5k_head_supported((int) N, T))
                         q5k_head_mmvq(w, x, y, (int) N, n, T, s);
                     else if (v_.head_->type() == 14 && q6k_head_supported((int) N, T))
                         q6k_head_mmvq(w, x, y, (int) N, n, T, s);
@@ -101,8 +105,9 @@ bool Verifier::WindowRecorder::head() {
                                      v_.hs_link_, cs);
                 } else if (v_.hs_rows_ > 0 && !v_.hs_two_) {   // the exact head split: the peer's rows while CUDA0 does its own
                     const int r0 = v_.hs_rows_, r1 = (int) v_.n_vocab_ - r0;
-                    const size_t xb = native_q8_1_bytes((int) N, T);
-                    bool ok = cudaMemcpyAsync(v_.hs_hxq_, v_.xq_, xb, cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
+                    const size_t xb = head_input_bytes(v_.head_->type(), (int) N, T);
+                    const void* xin = v_.head_->type() == 30 ? (const void*) v_.head_mixed_ : (const void*) v_.xq_;
+                    bool ok = cudaMemcpyAsync(v_.hs_hxq_, xin, xb, cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
                               cudaEventRecord(v_.hs_in_, cs) == cudaSuccess;
                     {
                         const OnDevice on(v_.hs_dev_);
@@ -119,7 +124,10 @@ bool Verifier::WindowRecorder::head() {
                          cudaMemcpy2DAsync(v_.head_logits_ + r0, (size_t) v_.n_vocab_ * 4, v_.hs_hy_, (size_t) r1 * 4, (size_t) r1 * 4, T,
                                            cudaMemcpyHostToDevice, cs) == cudaSuccess;
                     if (!ok) { err = "verify: the split head's hand-off failed"; return false; }
-                } else if (v_.head_->type() == 13 && q5k_head_supported((int) N, T))   // the same bits, one wave
+                } else if (v_.head_->type() == 30)
+                    bf16_gemv_fp32_mmvf_multi(v_.head_mixed_, N, (const uint16_t*) v_.head_->weights(), v_.head_logits_,
+                                              v_.n_vocab_, N, v_.n_vocab_, T, cs);
+                else if (v_.head_->type() == 13 && q5k_head_supported((int) N, T))   // the same bits, one wave
                     q5k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
                 else if (v_.head_->type() == 14 && v_.vhead_scratch_ != nullptr && q6k_vhead_supported((int) N, (int) v_.n_vocab_, T))
                     q6k_vhead(v_.head_->vproxy(), v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,

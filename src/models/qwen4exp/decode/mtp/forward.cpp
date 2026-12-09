@@ -34,6 +34,12 @@ basalt::kernels::HcFusedArgs hcf_args(const basalt::kernels::FusedGrArgs* fa, in
 
 }
 
+// a draft-layer projection: BF16 rows read the fp32 rows xf, the other types xf's q8_1 rows xq
+static void proj(int type, const void* w, const void* xq, const float* xf, float* y, int n_in, int n_out, int n, cudaStream_t s) {
+    if (type == 30) basalt::kernels::bf16_gemv_fp32_mmvf_multi(xf, n_in, (const uint16_t*) w, y, n_out, n_in, n_out, n, s);
+    else basalt::kernels::native_mmvq(type, w, xq, y, n_in, n_out, n, s);
+}
+
 // The hidden input branch: h2_ <- fc_hidden(rms(R) * w) per stream, T rows.
 void MtpDrafter::record_hidden(const float* R, int T, uint8_t* xq, cudaStream_t cs) {
     using namespace basalt::kernels;
@@ -42,7 +48,8 @@ void MtpDrafter::record_hidden(const float* R, int T, uint8_t* xq, cudaStream_t 
     for (int c0 = 0; c0 < T * HC; c0 += 8) {
         const int nc = (int) std::min<int64_t>(8, T * HC - c0);
         native_quantize_q8_1(hn_ + (size_t) c0 * N, xq, (int) N, nc, cs);
-        native_mmvq(wtype("fc_hidden.weight"), q8("fc_hidden.weight"), xq, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+        proj(wtype("fc_hidden.weight"), q8("fc_hidden.weight"), xq, hn_ + (size_t) c0 * N, h2_ + (size_t) c0 * N, (int) N, (int) N,
+             nc, cs);
     }
 }
 
@@ -108,7 +115,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             }
             native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, ce);
             native_quantize_q8_1(en_, xqe, (int) N, T, ce);
-            native_mmvq(wtype("fc_embedding.weight"), q8("fc_embedding.weight"), xqe, e2_, (int) N, (int) N, T, ce);
+            proj(wtype("fc_embedding.weight"), q8("fc_embedding.weight"), xqe, en_, e2_, (int) N, (int) N, T, ce);
             pscope_off();
             if (!(have_pre_ && full)) record_hidden(Rin_, T, xq_, cs);
             if (par_) join(cs);
@@ -149,8 +156,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             if (kv_side) fork(cs);
             const cudaStream_t ckv = kv_side ? cs2_ : cs;
             pscope(true);   // the K/V branch follows the fork
-            native_mmvq(wtype("self_attn.k_proj.weight"), q8("self_attn.k_proj.weight"), xq_, kcur_, (int) N, (int) (NKV * HD), T, ckv);
-            native_mmvq(wtype("self_attn.v_proj.weight"), q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, ckv);
+            proj(wtype("self_attn.k_proj.weight"), q8("self_attn.k_proj.weight"), xq_, mixed_, kcur_, (int) N, (int) (NKV * HD), T, ckv);
+            proj(wtype("self_attn.v_proj.weight"), q8("self_attn.v_proj.weight"), xq_, mixed_, vcur_, (int) N, (int) (NKV * HD), T, ckv);
             if (kv_fused) {   // the rows' K norm + RoPE and appends in one launch
                 QsaDecKvPost kp;
                 kp.kcur = kcur_; kp.vcur = vcur_; kp.pos_k = pos; kp.pos_stride = (int) NH;
@@ -186,7 +193,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             native_q8_0_mmvq_stream(q8("self_attn.q_proj.weight"), kv_open_ ? xqr_ : xq_, qfull_, (int) N,
                                     (int) (NH * 2 * HD), cs);
         else
-            native_mmvq(wtype("self_attn.q_proj.weight"), q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
+            proj(wtype("self_attn.q_proj.weight"), q8("self_attn.q_proj.weight"), xq_, mixed_, qfull_, (int) N, (int) (NH * 2 * HD), T,
+                 cs);
         if (!st_.kv_rot && qsa_dec_fused_supported(s)) {
             QsaDecQPost qp;   // the query split, norm and RoPE in one launch
             qp.q_full = qfull_; qp.qcur = qcur_; qp.pos_q = pos; qp.q_norm = f32("self_attn.q_norm.weight"); qp.eps = EPS;
@@ -219,7 +227,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                                       (int) HD, cs);
         }
         if (!aq_done) native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
-        native_mmvq(wtype("self_attn.o_proj.weight"), q8("self_attn.o_proj.weight"), xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        proj(wtype("self_attn.o_proj.weight"), q8("self_attn.o_proj.weight"), xq_, attn32_, bo_, (int) (NH * HD), (int) N, T, cs);
         // ---- the MLP hyper-connection (the attention write folded in)
         bool routed = false;   // the read ran the router too
         {
@@ -359,7 +367,10 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             q5k_head_top1(sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, sub ? dvocab_ : nullptr,
                           out_ids_, probs_, top_scratch_, cs))
             return true;
-        if (head_->i8() != nullptr) {   // the int8 rows (W8A8, the activations rounded once): the subset's read in place
+        if (head_->type() == 30) {   // BF16 rows (the subset's gathered copy) read the fp32 rows
+            bf16_gemv_fp32_mmvf_multi(sample_, N, (const uint16_t*) (sub ? (const void*) dhead_ : head_->weights()),
+                                      head_logits_, nv, N, nv, T, cs);
+        } else if (head_->i8() != nullptr) {   // the int8 rows (W8A8, the activations rounded once): the subset's read in place
             w8a8_quantize(sample_, xq_, (int) N, T, cs);
             if (sub)
                 w8a8_head_rows(head_->i8(), (int) N, (int) n_vocab_, dvocab_, (int) nv, xq_, T, head_logits_, cs);

@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/ple_dev.cu - see include/basalt/models/qwen4exp/kernels/ple_dev.hpp.
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
+#include "basalt/kernels/e4m3_mma.cuh"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
 
@@ -69,6 +70,10 @@ __global__ void __launch_bounds__(PLE_HEAD_DIM) ple_dev_gather_kernel(PleDev d, 
         const uint8_t* blk = (const uint8_t*) s_w + (size_t) (i / 32) * 34;
         const float sc = f32_from_f16((uint16_t) (blk[0] | (blk[1] << 8)));
         o[i] = __fmul_rn((float) (int8_t) blk[2 + i % 32], sc);
+        return;
+    }
+    if (d.fmt == 3) {   // F8_E4M3: one code per value, times the table's scale
+        o[i] = __fmul_rn(e4m3_f32(((const uint8_t*) s_w)[i]), d.f8_scale);
         return;
     }
     // EXL3 tail-biting ring: step i's 16-bit state is its own K bits lowest, the earlier steps' above
@@ -141,6 +146,7 @@ const PleDev* ple_dev_get(const PleTable& table, const PleConsts& consts, std::s
     g_dev.hd = v.hd;
     g_dev.fmt = v.fmt;
     g_dev.exl3_k = v.exl3_k;
+    g_dev.f8_scale = v.f8_scale;
     g_dev.bias = bias;
     g_dev.mul1 = mul1;
     g_dev.consts = consts;

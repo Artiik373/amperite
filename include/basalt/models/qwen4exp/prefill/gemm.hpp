@@ -66,9 +66,15 @@ public:
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
              float beta = 0.0f);
 
-    /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.
+    /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.  A BF16 W (type 30)
+    /// stays BF16: `bf16_x16`.
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f);
+
+    /// Y = X . W^T for FP16 X and BF16 W with neither rounded: each X row split in the scratch into two BF16 rows
+    /// (hi + lo == X exactly), the two BF16 products summed in FP32.  `beta` = 1 adds.
+    void bf16_x16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
+                  float beta = 0.0f);
 
     /// The caller-owned FP32 buffer `native_bf16` runs its products in (`elems` floats), for a pack that holds its dense
     /// projections as native GGUF blocks.

@@ -176,6 +176,15 @@ typedef struct {
 } block_mxfp8;
 static_assert(sizeof(block_mxfp8) == QK_MXFP8 / QK_MXFP8_SUB + QK_MXFP8, "wrong mxfp8 block size/padding");
 
+// F8_B128 (engine type 47): 128 OCP FP8 E4M3 codes with one FP32 scale, a row's share of a checkpoint's 128 x 128
+// block-scaled FP8 matrix (the block's scale on each of its rows; value = code * d).
+#define QK_F8B128 128
+typedef struct {
+    float d;                  // the block's FP32 scale
+    uint8_t qs[QK_F8B128];    // E4M3 codes
+} block_f8b128;
+static_assert(sizeof(block_f8b128) == 4 + QK_F8B128, "wrong f8b128 block size/padding");
+
 #define QK4_0 32
 typedef struct {
     ggml_half d;           // delta
