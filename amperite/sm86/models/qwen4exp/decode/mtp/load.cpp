@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
+#include <cstdlib>
 
 namespace basalt::core {
 
@@ -26,8 +27,27 @@ bool mapped(size_t bytes, void** h, void** d) {
 
 }  // namespace
 
-bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionState& ss, int max_t, LoadPlan& plan, std::string& err,
+bool MtpDrafter::load(const MtpFiles& files_in, const ModelGeometry& g, SessionState& ss, int max_t, LoadPlan& plan, std::string& err,
                       int64_t window) {
+    // A4: optional standalone retrained MTP head override directory (mtp.dense, mtp.dense.index, mtp.experts[, draft_vocab])
+    MtpFiles files = files_in;
+    if (const char* ov = std::getenv("BASALT_MTP_OVERRIDE"); ov != nullptr && ov[0] != '\0') {
+        std::string dir(ov);
+        if (!dir.empty() && dir.back() != '/' && dir.back() != '\\') dir += '/';
+        FileRange ov_dense(dir + "mtp.dense");
+        FileRange ov_index(dir + "mtp.dense.index");
+        FileRange ov_experts(dir + "mtp.experts");
+        if (ov_dense.exists() && ov_index.exists() && ov_experts.exists()) {
+            files.dense = ov_dense;
+            files.index = ov_index;
+            files.experts = ov_experts;
+            FileRange ov_vocab(dir + "draft_vocab");
+            if (ov_vocab.exists()) files.draft_vocab = ov_vocab;
+            basalt::log::info("basalt mtp", "override dir=%s", ov);
+        } else {
+            basalt::log::warn("basalt mtp", "BASALT_MTP_OVERRIDE=%s missing mtp.dense/mtp.dense.index/mtp.experts; using pack", ov);
+        }
+    }
     cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there
     g_ = &g;
     ss_ = &ss;
