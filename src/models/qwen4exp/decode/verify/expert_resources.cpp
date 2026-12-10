@@ -22,12 +22,25 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace basalt::core {
+
+namespace {
+// Amperite: the NVFP4 tile kernels run on sm_86 but are slower there than the grouped path (docs/precision/ampere.md), so
+// decode takes the grouped path; AMPERITE_TILE=1 selects the tiles again (moe_ffn_parity, kernel work)
+bool nvfp4_tile_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("AMPERITE_TILE");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+}  // namespace
 
 int Verifier::tile_type(int64_t l) const {
     if (g_ == nullptr || g_->dense() || l < 0) return 0;
@@ -36,7 +49,7 @@ int Verifier::tile_type(int64_t l) const {
     const auto& f = lay.fmt[(size_t) l];
     if (f.n_embd != 2048 || f.n_ff != 512 || f.up_type != f.gu_type || f.d_type != f.gu_type) return 0;
     const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
-    if (f.gu_type == 40 && L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16) return ar_on() ? 40 : 0;
+    if (f.gu_type == 40 && L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16) return ar_on() && nvfp4_tile_on() ? 40 : 0;
     if (f.gu_type == 46 && L.bytes == lay.blob_bytes(l)) return 46;
     return 0;
 }
