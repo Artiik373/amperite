@@ -27,3 +27,46 @@ if(TARGET model_qwen4exp_kernels)
   basalt_embed_manifest(ple_f8_parity)
   basalt_cpu_test(NAME ple_f8_parity COMMAND ple_f8_parity)
 endif()
+
+# D1: per-segment LRU cache in Tokenizer::encode_plain (bit-identical + speedup)
+if(TARGET tokenizer)
+  add_executable(tokenizer_seg_lru_test ${_amp_tests}/program/tokenizer_seg_lru_test.cpp)
+  target_link_libraries(tokenizer_seg_lru_test PRIVATE tokenizer)
+  basalt_cpu_test(NAME tokenizer_seg_lru_test COMMAND tokenizer_seg_lru_test)
+endif()
+
+# A1: shadow-view suffix drafter (JSON/diff) + BurstEdit predicted-output AIMD cursor
+if(TARGET spec)
+  add_executable(suffix_shadow_burst_test ${_amp_tests}/spec/suffix_shadow_burst_test.cpp)
+  target_link_libraries(suffix_shadow_burst_test PRIVATE spec)
+  basalt_cpu_test(NAME suffix_shadow_burst_test COMMAND suffix_shadow_burst_test)
+endif()
+
+# A2: in-graph verify truncation via MoE routing masking (GPU parity)
+add_executable(verify_moe_mask_parity ${_amp_tests}/kernels/verify_moe_mask_parity.cpp ${AMPERITE_ROOT}/sm86/kernels/cuda/verify_moe_mask.cu)
+target_include_directories(verify_moe_mask_parity PRIVATE ${AMPERITE_ROOT}/sm86/include ${_gpu_include_directories})
+target_link_libraries(verify_moe_mask_parity PRIVATE ${_gpu_runtime_target})
+basalt_gpu_test(NAME verify_moe_mask_parity COMMAND verify_moe_mask_parity)
+set_tests_properties(verify_moe_mask_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
+# B1/B3/B4/B6: sm_86 CUDA kernel parity + microbench suite
+add_executable(sm86_kernels_parity
+  ${_amp_tests}/kernels/sm86_kernels_parity.cpp
+  ${AMPERITE_ROOT}/sm86/kernels/cuda/sage_attn_sm86.cu
+  ${AMPERITE_ROOT}/sm86/kernels/cuda/gdn_transposed_sm86.cu
+  ${AMPERITE_ROOT}/sm86/kernels/cuda/small_m_bf16_gemv_sm86.cu
+  ${AMPERITE_ROOT}/sm86/kernels/cuda/had128_reg_sm86.cu)
+target_include_directories(sm86_kernels_parity PRIVATE ${AMPERITE_ROOT}/sm86/include ${_gpu_include_directories})
+target_link_libraries(sm86_kernels_parity PRIVATE ${_gpu_runtime_target})
+basalt_gpu_test(NAME sm86_kernels_parity COMMAND sm86_kernels_parity)
+set_tests_properties(sm86_kernels_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+
+# C1/C2/C3/C4: offload, write-combined handoff, miss-burst swap budget, UVA embedding, page-cache prewarm
+add_executable(offload_overlays_test
+  ${_amp_tests}/core/offload_overlays_test.cpp
+  ${AMPERITE_ROOT}/sm86/core/wc_handoff.cu
+  ${AMPERITE_ROOT}/sm86/core/uva_embedding.cu)
+target_include_directories(offload_overlays_test PRIVATE ${AMPERITE_ROOT}/sm86/include ${_gpu_include_directories})
+target_link_libraries(offload_overlays_test PRIVATE ${_gpu_runtime_target})
+basalt_gpu_test(NAME offload_overlays_test COMMAND offload_overlays_test)
+set_tests_properties(offload_overlays_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)

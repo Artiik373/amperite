@@ -13,7 +13,17 @@
 namespace basalt::kernels {
 namespace {
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void stage_bytes(uint8_t* dst, const uint8_t* src, int bytes, int tid, int nthreads) {
+    const unsigned base = (unsigned) __cvta_generic_to_shared(dst);
+    for (int off = tid * 16; off < bytes; off += nthreads * 16) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(base + (unsigned) off), "l"(src + off) : "memory");
+    }
+}
+__device__ __forceinline__ void stage_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+__device__ __forceinline__ void stage_wait_ahead() { asm volatile("cp.async.wait_group 1;\n" ::: "memory"); }
+__device__ __forceinline__ void stage_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
+
 // dense_tc_tile_block over the tiles of one half: the block's tile i is the half's tile j = blk + i * nblk, which is
 // the projection's tile 32 (j / 16) + 16 half + j % 16; every step of a tile is dense_tc_tile_block's.  Two tiles in
 // flight per block.  early: the dependents are let in at the start, else once the last tile is read.
@@ -109,7 +119,7 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
 template<int TYPE>
 __global__ void __launch_bounds__(256) qproj_half_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ x,
                                                          float* __restrict__ y, int n_in, int n_out, int ncols, int half) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) uint8_t smem_qh[];
     qproj_half_block<TYPE>((int) blockIdx.x, (int) gridDim.x, half, half == 1, smem_qh, w, x, y, n_in, n_out, ncols);
 #elif defined(__CUDA_ARCH__)
@@ -164,9 +174,9 @@ bool qsa_qproj_half_supported(int type, const void* w, int n_in, int n_out) {
     const int sb = sb_of(type);
     if (sb == 0 || n_in % 512 != 0 || n_out % 512 != 0 || ((uintptr_t) w & 15) != 0) return false;
     // dense_tc's whole-tile layout for this shape: more tiles than SMs (not the one-tile path), two tiles in 90 KB; and
-    // SMs enough for the gate half's share beside the attention
+    // SMs enough for the gate half's share beside the attention (sm_86 cards: 68-84 SMs)
     const int sms = sms_now();
-    return sms >= 128 && (n_out + 15) / 16 > sms && 2 * 16 * (n_in / 256) * sb <= 90 * 1024;
+    return sms >= 64 && (n_out + 15) / 16 > sms && 2 * 16 * (n_in / 256) * sb <= 90 * 1024;
 }
 
 void qsa_qproj_half(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, int half,

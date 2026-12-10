@@ -215,3 +215,15 @@ Amperite's own model on the `qwen4exp` path ([precision](qwen4-35b-a3b.md)). All
 query heads per KV head, including `--batch` segments) kernels support this shape. Flash-Next's token ids are unchanged. Development
 check, one RTX 3090 at 350 W: PPL 7.368, KLD 0.02204 (same top-1 93.96%) against llama.cpp on the same GGUF (20 chunks); there is no
 BF16 base yet.
+
+## Overlay optimizations (`amperite/sm86/`)
+
+Additions kept entirely inside `amperite/` (twins in `amperite/sm86/`, tests in `amperite/tests/`) so upstream Basalt files stay untouched:
+
+| Area | Overlay | Numerics & parity |
+| --- | --- | --- |
+| Tokenizer segment LRU | `amperite/sm86/program/tokenizer/bpe.cpp` caches whole plain segments (`>=64` B) between special tokens / cuts | Bitwise identical; `tokenizer_seg_lru_test` and `tokenizer_test` pass |
+| Shadow-view & BurstEdit suffix drafter | `amperite/sm86/spec/suffix_drafter.cpp` adds JSON-escaped/diff shadow views and predicted-output AIMD cursor | Target verifies every draft; `suffix_shadow_burst_test` passes |
+| In-graph MoE verify mask & MTP override | `amperite/sm86/kernels/cuda/verify_moe_mask.cu` masks low-confidence draft rows' expert IDs; `BASALT_MTP_OVERRIDE` in `mtp/load.cpp` | Active rows unchanged; `verify_moe_mask_parity` passes on sm_86 |
+| `sm_86` prefill & decode kernels | `qsa_mid.cu` (enables `qsa_qproj_half` on `sm_86`, >=64 SMs), `native_bf16.cu` (`__ldg` + `PPT=5,6` reg-cached `2560`/`3072` paths), `hc_fp8_mix.cu` (128-bit `uint4` `__ldg` loads), `ms_experts.cu` (`NE=4` entry batching), `i8_gemm.cu` & `q8_gemm.cu` (2-producer-warp `cp.async.cg`), `exl3_kernels.cu` (1-block-ahead L1 tile prefetch + `__ldg`), `row_norm.cu` (128-bit `float4` `__ldg` aligned weight/input loads), `moe_mxfp8.cu` (`BASALT_MXFP8_F16_ACC=1` opt-in f16 MMA + k32 fp32 fold), plus standalone `sage_attn_sm86.cu`, `gdn_transposed_sm86.cu`, `small_m_bf16_gemv_sm86.cu`, `had128_reg_sm86.cu` | `qsa_mid_parity` bitwise OK; `bf16_gemv_parity` 0 failures; `hc_fp8_mix_parity` 0 mismatches (`max 1.12e-6`); `ms_gpu_parity` all ok; `i8_gemm_epilogue_test` 0 differ; `exl3_gpu_parity` & `row_norm_parity` pass; `inkling2_prompt_parity` `q8::gemm` checks pass; default `moe_mxfp8_test` passes (`max_down_rel 6.7e-6`); `sm86_kernels_parity` passes |
+| Offload & host memory | `wc_handoff.cu` (write-combined mapped host + `cuStreamWaitValue32`), `miss_burst_budget.hpp` (`BASALT_MISS_BURST_SWAPS=1` in `tiers.cpp`), `uva_embedding.cu`, `mapped_file.cpp` (`PrefetchVirtualMemory`), `page_cache_prewarm.hpp` | Bitwise identical; `offload_overlays_test` passes on sm_86 |

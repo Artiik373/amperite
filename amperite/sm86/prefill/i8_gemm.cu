@@ -75,11 +75,13 @@ __device__ __forceinline__ void i8_store2(void* dst, int64_t ld, int tk, int r, 
     *o = v;
 }
 
-// The schedule: a BT x BR output tile per CTA, WT x WR consumer warps, ST stages (NInfer's Fp8A8TmaMmaSchedule).
+// The schedule: a BT x BR output tile per CTA, WT x WR consumer warps, PW producer warps (2 on sm_86 so cp.async.cg
+// issue is not serialized on a single warp), ST stages.
 template <int BT_, int BR_, int WT_, int WR_, int ST_>
 struct Cfg {
     static constexpr int BT = BT_, BR = BR_, WT = WT_, WR = WR_, ST = ST_;
-    static constexpr int NT = WT * WR * 32 + 32;
+    static constexpr int PW = 2;
+    static constexpr int NT = WT * WR * 32 + PW * 32;
     static constexpr int WTOK = BT / WT, WROW = BR / WR;
     static constexpr int MT = WTOK / 16, MR = WROW / 8;
     static constexpr int ACT = ST * BT * BK, WGT = ST * BR * BK;
@@ -176,13 +178,14 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int s = 0; s < C::ST; ++s) {
-            mb_init(full + s, 32);
+            mb_init(full + s, C::PW * 32);
             mb_init(empty + s, C::WT * C::WR);
         }
     }
     __syncthreads();
-    if (threadIdx.x < 32) {
-        const int lane = threadIdx.x;
+    if (threadIdx.x < C::PW * 32) {
+        const int ptid = threadIdx.x;
+        constexpr int kProdThreads = C::PW * 32;
         int n = 0;   // the stages issued so far: the ring's slot and phase run on across pieces
         for_pieces([&](const Piece& pc) {
             const int8_t* wb = p.w[pc.si];
@@ -191,11 +194,11 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                 const int st = n % C::ST;
                 const int64_t k0 = (int64_t) (pc.kt0 + kt) * BK;
                 mb_wait(empty + st, 1u ^ ((n / C::ST) & 1u));
-                for (int j = lane; j < C::BT * 8; j += 32) {
+                for (int j = ptid; j < C::BT * 8; j += kProdThreads) {
                     const int r = j >> 3, b = (j & 7) * 16, tk = pc.tok0 + r;
                     cp16(act + st * C::BT * BK + sw(r, b), p.a + (int64_t) min(tk, p.ntok - 1) * p.kcols + k0 + b, tk < p.ntok);
                 }
-                for (int j = lane; j < C::BR * 8; j += 32) {
+                for (int j = ptid; j < C::BR * 8; j += kProdThreads) {
                     const int r = j >> 3, b = (j & 7) * 16, wr = pc.row0 + r;
                     cp16(wt + st * C::BR * BK + sw(r, b), wb + (int64_t) min(wr, rows - 1) * p.kcols + k0 + b, wr < rows);
                 }
@@ -204,7 +207,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
         });
         return;
     }
-    const int tid = threadIdx.x - 32, lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
+    const int tid = threadIdx.x - C::PW * 32, lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
     const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
     // B: two 8-row tiles a ldmatrix.x4 (matrices: rows 0-7 then 8-15 of the pair, bytes 0-15 then 16-31 of the k32 step)
     const int b_row = (lane & 7) + ((lane >> 4) << 3), b_col = ((lane >> 3) & 1) * 16;

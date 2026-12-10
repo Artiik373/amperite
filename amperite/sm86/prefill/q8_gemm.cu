@@ -21,7 +21,7 @@ namespace {
 
 constexpr int BT = 64, BR = 64, BK = 128, ST = 2;
 constexpr int WT = 2, WR = 2;
-constexpr int NCONS = WT * WR * 32, NT = NCONS + 32;
+constexpr int NCONS = WT * WR * 32, NT = NCONS + 64;   // 2 producer warps on sm_86: warp 0 -> act, warp 1 -> wt
 constexpr int WTOK = BT / WT, WROW = BR / WR;
 constexpr int MT = WTOK / 16, MR = WROW / 8;
 constexpr int ACT_B = ST * BT * BK;                       // 16 KiB
@@ -118,7 +118,7 @@ __global__ __launch_bounds__(NT, 2) void gemm_kernel(const __grid_constant__ Arg
 
     if (threadIdx.x == 0) {
         for (int s = 0; s < ST; ++s) {
-            mb_init(full + s, 32);
+            mb_init(full + s, 64);
             mb_init(empty + s, WT * WR);
         }
     }
@@ -140,38 +140,44 @@ __global__ __launch_bounds__(NT, 2) void gemm_kernel(const __grid_constant__ Arg
     const int tok0 = tt * BT;
     const int full_kt = p.k_blocks >> 2;
 
-    if (threadIdx.x < 32) {
-        const int lane = (int) threadIdx.x;
+    if (threadIdx.x < 64) {
+        const int pw = (int) threadIdx.x >> 5;
+        const int lane = (int) threadIdx.x & 31;
         const int ks_a0 = lane >> 4, off_a0 = (lane & 15) * 4;
         const int ks_w = lane >> 3, off_w = (lane & 7) * 8;
         for (int kt = 0; kt < p.k_tiles; ++kt) {
             const int st = kt & 1;
             mb_wait(empty + st, 1u ^ ((kt >> 1) & 1u));
-            load_tile(act + st * BT * BK, p.act, p.k_cols, tok0, p.ntok, kt * BK, p.k_cols, lane);
-            load_tile(wt + st * BR * BK, seg.w, p.k_cols, row0, seg.rows, kt * BK, p.k_cols, lane);
             const int kb = kt * 4;
-            float* ad = asc + st * 4 * BT;
-            __half* wd = wsc + st * 4 * BR;
-            if (kt < full_kt) {
-                cp16(ad + ks_a0 * BT + off_a0, p.a_scale + (int64_t) (kb + ks_a0) * p.a_sc_ld + tok0 + off_a0);
-                cp16(ad + (ks_a0 + 2) * BT + off_a0,
-                     p.a_scale + (int64_t) (kb + ks_a0 + 2) * p.a_sc_ld + tok0 + off_a0);
-                cp16(wd + ks_w * BR + off_w, seg.w_scale + (int64_t) (kb + ks_w) * seg.w_sc_ld + row0 + off_w);
-            } else {
-                if (kb + ks_a0 < p.k_blocks)
+            if (pw == 0) {
+                load_tile(act + st * BT * BK, p.act, p.k_cols, tok0, p.ntok, kt * BK, p.k_cols, lane);
+                float* ad = asc + st * 4 * BT;
+                if (kt < full_kt) {
                     cp16(ad + ks_a0 * BT + off_a0, p.a_scale + (int64_t) (kb + ks_a0) * p.a_sc_ld + tok0 + off_a0);
-                if (kb + ks_a0 + 2 < p.k_blocks)
                     cp16(ad + (ks_a0 + 2) * BT + off_a0,
                          p.a_scale + (int64_t) (kb + ks_a0 + 2) * p.a_sc_ld + tok0 + off_a0);
-                if (kb + ks_w < p.k_blocks)
+                } else {
+                    if (kb + ks_a0 < p.k_blocks)
+                        cp16(ad + ks_a0 * BT + off_a0, p.a_scale + (int64_t) (kb + ks_a0) * p.a_sc_ld + tok0 + off_a0);
+                    if (kb + ks_a0 + 2 < p.k_blocks)
+                        cp16(ad + (ks_a0 + 2) * BT + off_a0,
+                             p.a_scale + (int64_t) (kb + ks_a0 + 2) * p.a_sc_ld + tok0 + off_a0);
+                }
+            } else {
+                load_tile(wt + st * BR * BK, seg.w, p.k_cols, row0, seg.rows, kt * BK, p.k_cols, lane);
+                __half* wd = wsc + st * 4 * BR;
+                if (kt < full_kt) {
                     cp16(wd + ks_w * BR + off_w, seg.w_scale + (int64_t) (kb + ks_w) * seg.w_sc_ld + row0 + off_w);
+                } else if (kb + ks_w < p.k_blocks) {
+                    cp16(wd + ks_w * BR + off_w, seg.w_scale + (int64_t) (kb + ks_w) * seg.w_sc_ld + row0 + off_w);
+                }
             }
             cp_mb_arrive(full + st);
         }
         return;
     }
 
-    const int tid = (int) threadIdx.x - 32;
+    const int tid = (int) threadIdx.x - 64;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int wtk = warp / WR;

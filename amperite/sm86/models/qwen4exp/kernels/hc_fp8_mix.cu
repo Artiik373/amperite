@@ -81,6 +81,7 @@ __global__ __launch_bounds__(CN) void combine_norm(HcFusedArgs a, float* __restr
 }
 
 // rows 0..RK-1: w_down; rows RK..RI-1: w_inject.  part[chunk][token][row]: the chunk's dot
+// Vectorized 128-bit uint4 weight loads (16 E4M3 codes/lane/iter -> 2 iterations per KC=1024) via __ldg.
 __global__ __launch_bounds__(256) void down_inject(HcFusedArgs a, const std::uint8_t* __restrict__ codes,
                                                    const float* __restrict__ xn, float* __restrict__ part) {
     const int lane = (int) threadIdx.x & 31, row = (int) blockIdx.x * 8 + ((int) threadIdx.x >> 5), z = (int) blockIdx.z;
@@ -88,22 +89,46 @@ __global__ __launch_bounds__(256) void down_inject(HcFusedArgs a, const std::uin
     const bool inj = row >= RK;
     if (row >= RK + (a.w_inject != nullptr ? S : 0)) return;
     float acc[TG] = {};
-    for (int k = z * KC + lane * 4; k < (z + 1) * KC; k += 128) {
-        float w[4];
-        if (!inj) {
-            const unsigned q = *reinterpret_cast<const unsigned*>(codes + (std::int64_t) row * KT + k);
+    if (!inj) {
+        for (int k = z * KC + lane * 16; k < (z + 1) * KC; k += 512) {
+            const uint4 q4 = __ldg(reinterpret_cast<const uint4*>(codes + (std::int64_t) row * KT + k));
+            const unsigned qw[4] = {q4.x, q4.y, q4.z, q4.w};
+            float w[16];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) w[i] = e4m3_f32((q >> (8 * i)) & 0xffu);
-        } else {
-            const uint2 q = *reinterpret_cast<const uint2*>(a.w_inject + (std::int64_t) (row - RK) * KT + k);
-            w[0] = bf16f(q.x & 0xffffu); w[1] = bf16f(q.x >> 16); w[2] = bf16f(q.y & 0xffffu); w[3] = bf16f(q.y >> 16);
-        }
+            for (int g = 0; g < 4; ++g) {
 #pragma unroll
-        for (int t = 0; t < TG; ++t)
-            if (t < nt) {
-                const float4 x = *reinterpret_cast<const float4*>(xn + (std::int64_t) (t0 + t) * KT + k);
-                acc[t] = fmaf(w[0], x.x, fmaf(w[1], x.y, fmaf(w[2], x.z, fmaf(w[3], x.w, acc[t]))));
+                for (int i = 0; i < 4; ++i) w[g * 4 + i] = e4m3_f32((qw[g] >> (8 * i)) & 0xffu);
             }
+#pragma unroll
+            for (int t = 0; t < TG; ++t)
+                if (t < nt) {
+                    const float4* xp = reinterpret_cast<const float4*>(xn + (std::int64_t) (t0 + t) * KT + k);
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        const float4 x = __ldg(xp + g);
+                        acc[t] = fmaf(w[g * 4 + 0], x.x, fmaf(w[g * 4 + 1], x.y, fmaf(w[g * 4 + 2], x.z, fmaf(w[g * 4 + 3], x.w, acc[t]))));
+                    }
+                }
+        }
+    } else {
+        for (int k = z * KC + lane * 8; k < (z + 1) * KC; k += 256) {
+            const uint4 q4 = __ldg(reinterpret_cast<const uint4*>(a.w_inject + (std::int64_t) (row - RK) * KT + k));
+            const unsigned qw[4] = {q4.x, q4.y, q4.z, q4.w};
+            float w[8];
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                w[g * 2 + 0] = bf16f(qw[g] & 0xffffu);
+                w[g * 2 + 1] = bf16f(qw[g] >> 16);
+            }
+#pragma unroll
+            for (int t = 0; t < TG; ++t)
+                if (t < nt) {
+                    const float4* xp = reinterpret_cast<const float4*>(xn + (std::int64_t) (t0 + t) * KT + k);
+                    const float4 x0 = __ldg(xp), x1 = __ldg(xp + 1);
+                    acc[t] = fmaf(w[0], x0.x, fmaf(w[1], x0.y, fmaf(w[2], x0.z, fmaf(w[3], x0.w, acc[t]))));
+                    acc[t] = fmaf(w[4], x1.x, fmaf(w[5], x1.y, fmaf(w[6], x1.z, fmaf(w[7], x1.w, acc[t]))));
+                }
+        }
     }
 #pragma unroll
     for (int t = 0; t < TG; ++t) acc[t] = warp_sum(acc[t]);
@@ -138,19 +163,19 @@ __global__ __launch_bounds__(256) void up_mix(HcFusedArgs a, const std::uint8_t*
 #pragma unroll
     for (int c = 0; c < S; ++c) {
         const int row = c * H + d;
-        const uint2 q = *reinterpret_cast<const uint2*>(codes + (std::int64_t) row * RK + lane * 8);
+        const uint2 q = __ldg(reinterpret_cast<const uint2*>(codes + (std::int64_t) row * RK + lane * 8));
         float w[8];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             w[i] = e4m3_f32((q.x >> (8 * i)) & 0xffu);
             w[i + 4] = e4m3_f32((q.y >> (8 * i)) & 0xffu);
         }
-        const float sc = bf16f(scales[row]);
+        const float sc = bf16f(__ldg(scales + row));
 #pragma unroll
         for (int t = 0; t < TG; ++t)
             if (t < nt) {
                 const float* l = lo + (std::int64_t) (t0 + t) * RK + lane * 8;
-                const float4 l0 = *reinterpret_cast<const float4*>(l), l1 = *reinterpret_cast<const float4*>(l + 4);
+                const float4 l0 = __ldg(reinterpret_cast<const float4*>(l)), l1 = __ldg(reinterpret_cast<const float4*>(l + 4));
                 float p = w[0] * l0.x;
                 p = fmaf(w[1], l0.y, p); p = fmaf(w[2], l0.z, p); p = fmaf(w[3], l0.w, p);
                 p = fmaf(w[4], l1.x, p); p = fmaf(w[5], l1.y, p); p = fmaf(w[6], l1.z, p); p = fmaf(w[7], l1.w, p);

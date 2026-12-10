@@ -1,0 +1,670 @@
+#include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/pdl.hpp"
+
+#include <cuda_runtime.h>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+namespace basalt::kernels {
+namespace {
+
+// The FP32-activation MMVF implementation below is adapted from llama.cpp
+// 3cf03257f219afbe7334045ff7c6a06ac68c627d, ggml/src/ggml-cuda/{mmvf.cu,common.cuh}.
+// Scope: ordinary contiguous BF16 matrix, one FP32 activation vector, no fusion/ids/channels.
+//
+// MIT License
+// Copyright (c) 2023-2026 The ggml authors
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+__device__ __forceinline__ float mmvf_warp_sum(float value) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
+    return value;
+}
+
+template <int P>
+__device__ __forceinline__ float mmvf_warp_scatter(float (&a)[P]) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int off = 16; off >= P; off >>= 1)
+#pragma unroll
+        for (int i = 0; i < P; ++i) a[i] += __shfl_xor_sync(0xffffffffu, a[i], off, 32);
+#pragma unroll
+    for (int half = P / 2; half >= 1; half >>= 1) {
+        const bool up = (lane & half) != 0;
+#pragma unroll
+        for (int i = 0; i < half; ++i) {
+            const float mine = up ? a[i + half] : a[i];
+            const float other = up ? a[i] : a[i + half];
+            a[i] = mine + __shfl_xor_sync(0xffffffffu, other, half, 32);
+        }
+    }
+    return a[0];
+}
+
+template <int P>
+__device__ __forceinline__ float mmvf_reduce_scatter(float (&v)[P], int lane) {
+    static_assert(P >= 1 && P <= 32 && (P & (P - 1)) == 0, "a power of two up to 32");
+    int o = 16;
+#pragma unroll
+    for (int m = P; m > 1; m >>= 1, o >>= 1) {
+        const bool upper = (lane & o) != 0;
+#pragma unroll
+        for (int i = 0; i < m / 2; ++i) {
+            const float send = upper ? v[i] : v[i + m / 2];
+            const float keep = upper ? v[i + m / 2] : v[i];
+            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+        }
+    }
+    float x = v[0];
+#pragma unroll
+    for (; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
+    return x;
+}
+
+template <int BLOCK_SIZE>
+__global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+                                    float* __restrict__ y, int n_in) {
+    pdl_wait();
+    const int t = threadIdx.x;
+    const uint16_t* row = w + (size_t) blockIdx.x * n_in;
+    const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
+    const float2* inputs2 = reinterpret_cast<const float2*>(x);
+    float acc = 0.0f;
+    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+        const uint32_t weight = weights2[pair];
+        const float2 input = inputs2[pair];
+        acc = __fmaf_rn(f32_from_bf16((uint16_t) weight), input.x, acc);
+        acc = __fmaf_rn(f32_from_bf16((uint16_t) (weight >> 16)), input.y, acc);
+    }
+    acc = mmvf_warp_sum(acc);
+    if constexpr (BLOCK_SIZE > 32) {
+        constexpr int NW = BLOCK_SIZE / 32;
+        __shared__ float partials[NW];
+        if ((t & 31) == 0) partials[t >> 5] = acc;
+        __syncthreads();
+        if (t < 32) {
+            const float p = t < NW ? partials[t] : 0.0f;
+            acc = mmvf_warp_sum(p);
+        }
+    }
+    if (t == 0) y[blockIdx.x] = acc;
+}
+
+// Single-token register-cached multi-row kernel for n_in == 512 * PPT: x is loaded once into registers for RB rows.
+template <int PPT, int RB>
+__global__ void __launch_bounds__(256) bf16_f32_mmvf_1tok_reg_kernel(const float* x, const uint16_t* __restrict__ w,
+                                                                     float* __restrict__ y, int n_out) {
+    constexpr int BS = 256;
+    constexpr int N_IN = 512 * PPT;
+    pdl_wait();
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    float2 in[PPT];
+#pragma unroll
+    for (int ii = 0; ii < PPT; ++ii) in[ii] = reinterpret_cast<const float2*>(x)[t + ii * BS];
+    __shared__ float partials[RB][8];
+    const int r0 = blockIdx.x * RB;
+#pragma unroll
+    for (int r = 0; r < RB; ++r) {
+        if (r0 + r >= n_out) break;
+        float acc = 0.0f;
+        const uint32_t* row = reinterpret_cast<const uint32_t*>(w + (size_t) (r0 + r) * N_IN);
+        uint32_t wd[PPT];
+#pragma unroll
+        for (int ii = 0; ii < PPT; ++ii) wd[ii] = __ldg(row + t + ii * BS);
+#pragma unroll
+        for (int ii = 0; ii < PPT; ++ii) {
+            acc = __fmaf_rn(f32_from_bf16((uint16_t) wd[ii]), in[ii].x, acc);
+            acc = __fmaf_rn(f32_from_bf16((uint16_t) (wd[ii] >> 16)), in[ii].y, acc);
+        }
+        acc = mmvf_warp_sum(acc);
+        if (lane == 0) partials[r][warp] = acc;
+    }
+    __syncthreads();
+    if (warp < RB && r0 + warp < n_out) {
+        float q[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) q[i] = partials[warp][i] + 0.0f;
+        const float e = ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]));
+        if (lane == 0) y[r0 + warp] = e;
+    }
+}
+
+template <int BLOCK_SIZE, int NT, int R>
+__global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+                                          float* __restrict__ y, int64_t ldy, int n_in, int n_tok, int n_out) {
+    pdl_wait();
+    const int t = threadIdx.x;
+    const int r0 = blockIdx.x * R, k0 = blockIdx.y * NT;
+    x += (size_t) k0 * ldx;
+    y += (size_t) k0 * ldy;
+    n_tok = min(n_tok - k0, NT);
+    float acc[R][NT];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+        float2 in[NT];
+#pragma unroll
+        for (int k = 0; k < NT; ++k)
+            in[k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair] : make_float2(0.f, 0.f);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r0 + r >= n_out) break;
+            const uint32_t weight = reinterpret_cast<const uint32_t*>(w + (size_t) (r0 + r) * n_in)[pair];
+            const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                acc[r][k] = __fmaf_rn(w0, in[k].x, acc[r][k]);
+                acc[r][k] = __fmaf_rn(w1, in[k].y, acc[r][k]);
+            }
+        }
+    }
+    constexpr int P = R * NT;
+    static_assert(P <= 32 && (P & (P - 1)) == 0, "the items of a block reduce as one warp's scatter");
+    float* flat = &acc[0][0];
+    float sum = mmvf_warp_scatter<P>(*reinterpret_cast<float(*)[P]>(flat));
+    if constexpr (BLOCK_SIZE > 32) {
+        constexpr int NW = BLOCK_SIZE / 32;
+        __shared__ float partials[P][NW];
+        if ((t & 31) < P) partials[t & 31][t >> 5] = sum;
+        __syncthreads();
+        if (t < 32) {
+            float p[P];
+#pragma unroll
+            for (int i = 0; i < P; ++i) p[i] = t < NW ? partials[i][t] : 0.0f;
+            sum = mmvf_warp_scatter<P>(p);
+        }
+    }
+    if (t < P) {
+        const int r = t / NT, k = t % NT;
+        if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = sum;
+    }
+}
+
+// Register-cached multi-token kernel for n_in == 512 * PPT (BS = 256): x is loaded once per tile of NT tokens and
+// reused across RB weight rows (one group of RB = G rows, no loop-carried barrier). Bit-identical to bf16_f32_mmvf_kernel.
+// x is the launch before's output: no __restrict__, so its loads stay below pdl_wait.
+template <int PPT, int NT, int RB>
+__global__ void __launch_bounds__(256) bf16_f32_mmvf_reg_kernel(const float* x, int64_t ldx,
+                                                                     const uint16_t* __restrict__ w, float* __restrict__ y,
+                                                                     int64_t ldy, int n_tok, int n_out) {
+    constexpr int BS = 256;
+    constexpr int N_IN = 512 * PPT;
+    static_assert(RB * NT <= 32, "block items fit one warp");
+    pdl_wait();
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int k0 = blockIdx.y * NT;
+    x += (size_t) k0 * ldx;
+    y += (size_t) k0 * ldy;
+    n_tok = min(n_tok - k0, NT);
+    float2 in[PPT][NT];
+#pragma unroll
+    for (int ii = 0; ii < PPT; ++ii)
+#pragma unroll
+        for (int k = 0; k < NT; ++k)
+            in[ii][k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[t + ii * BS] : make_float2(0.f, 0.f);
+    const int r0 = blockIdx.x * RB;
+    float acc[RB * NT];
+#pragma unroll
+    for (int i = 0; i < RB * NT; ++i) acc[i] = 0.0f;
+#pragma unroll
+    for (int r = 0; r < RB; ++r) {
+        if (r0 + r >= n_out) break;
+        uint32_t wd[PPT];
+#pragma unroll
+        for (int ii = 0; ii < PPT; ++ii) wd[ii] = __ldg(reinterpret_cast<const uint32_t*>(w + (size_t) (r0 + r) * N_IN) + t + ii * BS);
+#pragma unroll
+        for (int ii = 0; ii < PPT; ++ii) {
+            const float w0 = f32_from_bf16((uint16_t) wd[ii]), w1 = f32_from_bf16((uint16_t) (wd[ii] >> 16));
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                acc[r * NT + k] = __fmaf_rn(w0, in[ii][k].x, acc[r * NT + k]);
+                acc[r * NT + k] = __fmaf_rn(w1, in[ii][k].y, acc[r * NT + k]);
+            }
+        }
+    }
+    __shared__ float partials[RB * NT][9];
+    if constexpr (RB * NT == 32) {
+        partials[lane][warp] = mmvf_reduce_scatter<32>(acc, lane);
+    } else {
+        const float s = mmvf_warp_scatter<RB * NT>(acc);
+        if (lane < RB * NT) partials[lane][warp] = s;
+    }
+    __syncthreads();
+    if (warp == 0 && lane < RB * NT) {
+        float q[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) q[i] = partials[lane][i] + 0.0f;
+        const float e = ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]));
+        const int r = lane / NT, k = lane % NT;
+        if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = e;
+    }
+}
+
+// 2-pairs-per-chunk register-cached kernel for n_in % 1024 == 0 (BS = 256): keeps register pressure low enough for
+// 4+ blocks/SM at NT = 8 while still caching x across RB rows per chunk. Bit-identical to bf16_f32_mmvf_kernel.
+template <int NT, int RB>
+__global__ void __launch_bounds__(256, 4) bf16_f32_mmvf_chunk_kernel(
+    const float* x, int64_t ldx, const uint16_t* __restrict__ w, float* __restrict__ y, int64_t ldy, int n_in,
+    int n_tok, int n_out) {
+    constexpr int BS = 256;
+    static_assert(RB * NT <= 32, "block items fit one warp");
+    pdl_wait();
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int k0 = blockIdx.y * NT;
+    x += (size_t) k0 * ldx;
+    y += (size_t) k0 * ldy;
+    n_tok = min(n_tok - k0, NT);
+    const int r0 = blockIdx.x * RB;
+    float acc[RB * NT];
+#pragma unroll
+    for (int i = 0; i < RB * NT; ++i) acc[i] = 0.0f;
+    const int npairs = n_in / 2;
+    for (int pair_base = 0; pair_base < npairs; pair_base += BS * 2) {
+        float2 in[2][NT];
+#pragma unroll
+        for (int ii = 0; ii < 2; ++ii)
+#pragma unroll
+            for (int k = 0; k < NT; ++k)
+                in[ii][k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair_base + t + ii * BS]
+                                      : make_float2(0.f, 0.f);
+#pragma unroll
+        for (int r = 0; r < RB; ++r) {
+            if (r0 + r >= n_out) break;
+            uint32_t wd[2];
+#pragma unroll
+            for (int ii = 0; ii < 2; ++ii)
+                wd[ii] = __ldg(reinterpret_cast<const uint32_t*>(w + (size_t) (r0 + r) * n_in) + pair_base + t + ii * BS);
+#pragma unroll
+            for (int ii = 0; ii < 2; ++ii) {
+                const float w0 = f32_from_bf16((uint16_t) wd[ii]), w1 = f32_from_bf16((uint16_t) (wd[ii] >> 16));
+#pragma unroll
+                for (int k = 0; k < NT; ++k) {
+                    acc[r * NT + k] = __fmaf_rn(w0, in[ii][k].x, acc[r * NT + k]);
+                    acc[r * NT + k] = __fmaf_rn(w1, in[ii][k].y, acc[r * NT + k]);
+                }
+            }
+        }
+    }
+    __shared__ float partials[RB * NT][9];
+    if constexpr (RB * NT == 32) {
+        partials[lane][warp] = mmvf_reduce_scatter<32>(acc, lane);
+    } else {
+        const float s = mmvf_warp_scatter<RB * NT>(acc);
+        if (lane < RB * NT) partials[lane][warp] = s;
+    }
+    __syncthreads();
+    if (warp == 0 && lane < RB * NT) {
+        float q[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) q[i] = partials[lane][i] + 0.0f;
+        const float e = ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]));
+        const int r = lane / NT, k = lane % NT;
+        if (k < n_tok && r0 + r < n_out) y[(size_t) k * ldy + r0 + r] = e;
+    }
+}
+
+template <int BLOCK_SIZE, int NT, int R>
+__global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w0,
+                                         float* __restrict__ y0, int64_t ldy0, int n0, const uint16_t* __restrict__ w1,
+                                         float* __restrict__ y1, int64_t ldy1, int n1, int n_in, int n_tok) {
+    const int t = threadIdx.x;
+    const int r0 = blockIdx.x * R, k0 = blockIdx.y * NT;
+    x += (size_t) k0 * ldx;
+    n_tok = min(n_tok - k0, NT);
+    const int n_out = n0 + n1;
+    const uint32_t* wr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int g = min(r0 + r, n_out - 1);
+        wr[r] = reinterpret_cast<const uint32_t*>(g < n0 ? w0 + (size_t) g * n_in : w1 + (size_t) (g - n0) * n_in);
+    }
+    const int npairs = n_in / 2;
+    uint32_t first_weight[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        first_weight[r] = t < npairs ? wr[r][t] : 0u;
+        for (int pair = t + BLOCK_SIZE; pair < npairs; pair += BLOCK_SIZE)
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[r] + pair));
+    }
+    pdl_wait();
+    float acc[R][NT];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+    for (int pair = t; pair < npairs; pair += BLOCK_SIZE) {
+        float2 in[NT];
+#pragma unroll
+        for (int k = 0; k < NT; ++k)
+            in[k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair] : make_float2(0.f, 0.f);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r0 + r >= n_out) break;
+            const uint32_t weight = pair == t ? first_weight[r] : wr[r][pair];
+            const float a = f32_from_bf16((uint16_t) weight), b = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                acc[r][k] = __fmaf_rn(a, in[k].x, acc[r][k]);
+                acc[r][k] = __fmaf_rn(b, in[k].y, acc[r][k]);
+            }
+        }
+    }
+    constexpr int P = R * NT;
+    static_assert(P <= 32 && (P & (P - 1)) == 0, "the items of a block reduce as one warp's scatter");
+    float* flat = &acc[0][0];
+    float sum = mmvf_warp_scatter<P>(*reinterpret_cast<float(*)[P]>(flat));
+    if constexpr (BLOCK_SIZE > 32) {
+        constexpr int NW = BLOCK_SIZE / 32;
+        __shared__ float partials[P][NW];
+        if ((t & 31) < P) partials[t & 31][t >> 5] = sum;
+        __syncthreads();
+        if (t < 32) {
+            float p[P];
+#pragma unroll
+            for (int i = 0; i < P; ++i) p[i] = t < NW ? partials[i][t] : 0.0f;
+            sum = mmvf_warp_scatter<P>(p);
+        }
+    }
+    if (t < P) {
+        const int r = t / NT, k = t % NT;
+        const int g = r0 + r;
+        if (g < n_out && k < n_tok) {
+            if (g < n0) y0[(size_t) (k0 + k) * ldy0 + g] = sum;
+            else y1[(size_t) (k0 + k) * ldy1 + (g - n0)] = sum;
+        }
+    }
+}
+
+template <int PPT, int NT, int RB>
+__global__ void __launch_bounds__(256) bf16_f32_mmvf_pair_reg_kernel(
+    const float* x, int64_t ldx, const uint16_t* __restrict__ w0, float* __restrict__ y0, int64_t ldy0, int n0,
+    const uint16_t* __restrict__ w1, float* __restrict__ y1, int64_t ldy1, int n1, int n_tok) {
+    constexpr int BS = 256;
+    constexpr int N_IN = 512 * PPT;
+    static_assert(RB * NT <= 32, "block items fit one warp");
+    pdl_wait();
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int k0 = blockIdx.y * NT;
+    const int n_out = n0 + n1;
+    x += (size_t) k0 * ldx;
+    n_tok = min(n_tok - k0, NT);
+    float2 in[PPT][NT];
+#pragma unroll
+    for (int ii = 0; ii < PPT; ++ii)
+#pragma unroll
+        for (int k = 0; k < NT; ++k)
+            in[ii][k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[t + ii * BS] : make_float2(0.f, 0.f);
+    const int r0 = blockIdx.x * RB;
+    float acc[RB * NT];
+#pragma unroll
+    for (int i = 0; i < RB * NT; ++i) acc[i] = 0.0f;
+#pragma unroll
+    for (int r = 0; r < RB; ++r) {
+        const int row = r0 + r;
+        if (row >= n_out) break;
+        const uint32_t* wr = reinterpret_cast<const uint32_t*>(row < n0 ? w0 + (size_t) row * N_IN : w1 + (size_t) (row - n0) * N_IN);
+        uint32_t wd[PPT];
+#pragma unroll
+        for (int ii = 0; ii < PPT; ++ii) wd[ii] = wr[t + ii * BS];
+#pragma unroll
+        for (int ii = 0; ii < PPT; ++ii) {
+            const float a = f32_from_bf16((uint16_t) wd[ii]), b = f32_from_bf16((uint16_t) (wd[ii] >> 16));
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                acc[r * NT + k] = __fmaf_rn(a, in[ii][k].x, acc[r * NT + k]);
+                acc[r * NT + k] = __fmaf_rn(b, in[ii][k].y, acc[r * NT + k]);
+            }
+        }
+    }
+    __shared__ float partials[RB * NT][9];
+    if constexpr (RB * NT == 32) {
+        partials[lane][warp] = mmvf_reduce_scatter<32>(acc, lane);
+    } else {
+        const float s = mmvf_warp_scatter<RB * NT>(acc);
+        if (lane < RB * NT) partials[lane][warp] = s;
+    }
+    __syncthreads();
+    if (warp == 0 && lane < RB * NT) {
+        float q[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) q[i] = partials[lane][i] + 0.0f;
+        const float e = ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]));
+        const int r = lane / NT, k = lane % NT;
+        const int row = r0 + r;
+        if (row < n_out && k < n_tok) {
+            if (row < n0) y0[(size_t) (k0 + k) * ldy0 + row] = e;
+            else y1[(size_t) (k0 + k) * ldy1 + (row - n0)] = e;
+        }
+    }
+}
+
+int sm_count() {
+    static int sms[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) return 1;
+    if (sms[dev] == 0) {
+        int v = 0;
+        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+        sms[dev] = v > 0 ? v : 1;
+    }
+    return sms[dev];
+}
+
+template <int PPT>
+void launch_multi_reg(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_out, int n_tok,
+                      unsigned tiles, cudaStream_t st) {
+    const int64_t fill = (int64_t) sm_count();
+    if (n_tok <= 4) {
+        const int rb = ((n_out + 3) / 4) * tiles >= fill ? 4 : ((n_out + 1) / 2) * tiles >= fill ? 2 : 1;
+        const dim3 g2((unsigned) ((n_out + rb - 1) / rb), tiles);
+        if (rb == 4) launch_pdl((bf16_f32_mmvf_reg_kernel<PPT, 4, 4>), g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
+        else if (rb == 2) launch_pdl((bf16_f32_mmvf_reg_kernel<PPT, 4, 2>), g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
+        else launch_pdl((bf16_f32_mmvf_reg_kernel<PPT, 4, 1>), g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
+    } else {
+        const int rb = ((n_out + 1) / 2) * tiles >= fill ? 2 : 1;
+        const dim3 g2((unsigned) ((n_out + rb - 1) / rb), tiles);
+        if (rb == 2) launch_pdl((bf16_f32_mmvf_reg_kernel<PPT, 8, 2>), g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
+        else launch_pdl((bf16_f32_mmvf_reg_kernel<PPT, 8, 1>), g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
+    }
+}
+
+template <int PPT>
+void launch_pair_reg(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t ldy0, int n0,
+                     const uint16_t* w1, float* y1, int64_t ldy1, int n1, int n_tok, unsigned tiles, cudaStream_t st) {
+    const int n_out = n0 + n1;
+    const int64_t fill = (int64_t) sm_count();
+    if (n_tok <= 4) {
+        const int rb = ((n_out + 3) / 4) * tiles >= fill ? 4 : ((n_out + 1) / 2) * tiles >= fill ? 2 : 1;
+        const dim3 g2((unsigned) ((n_out + rb - 1) / rb), tiles);
+        if (rb == 4) launch_pdl((bf16_f32_mmvf_pair_reg_kernel<PPT, 4, 4>), g2, dim3(256), 0, st, x, ldx, w0, y0, ldy0, n0, w1, y1, ldy1, n1, n_tok);
+        else if (rb == 2) launch_pdl((bf16_f32_mmvf_pair_reg_kernel<PPT, 4, 2>), g2, dim3(256), 0, st, x, ldx, w0, y0, ldy0, n0, w1, y1, ldy1, n1, n_tok);
+        else launch_pdl((bf16_f32_mmvf_pair_reg_kernel<PPT, 4, 1>), g2, dim3(256), 0, st, x, ldx, w0, y0, ldy0, n0, w1, y1, ldy1, n1, n_tok);
+    } else {
+        const int rb = ((n_out + 1) / 2) * tiles >= fill ? 2 : 1;
+        const dim3 g2((unsigned) ((n_out + rb - 1) / rb), tiles);
+        if (rb == 2) launch_pdl((bf16_f32_mmvf_pair_reg_kernel<PPT, 8, 2>), g2, dim3(256), 0, st, x, ldx, w0, y0, ldy0, n0, w1, y1, ldy1, n1, n_tok);
+        else launch_pdl((bf16_f32_mmvf_pair_reg_kernel<PPT, 8, 1>), g2, dim3(256), 0, st, x, ldx, w0, y0, ldy0, n0, w1, y1, ldy1, n1, n_tok);
+    }
+}
+
+}  // namespace
+
+void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                               int64_t n_in, int64_t n_out, int n_tok, void* stream) {
+    if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
+    if (n_tok < 1 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
+        w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: even n_in/ldx, aligned pointers");
+    const cudaStream_t st = (cudaStream_t) stream;
+    const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
+    if (n_tok > 4 && (n_in & 1023) == 0 && mmvf_block_size(n_in) == 256) {
+        const int64_t fill = (int64_t) sm_count();
+        const int rb = ((n_out + 1) / 2) * tiles >= fill ? 2 : 1;
+        const dim3 g2((unsigned) ((n_out + rb - 1) / rb), tiles);
+        if (rb == 2) launch_pdl((bf16_f32_mmvf_chunk_kernel<8, 2>), g2, dim3(256), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out);
+        else launch_pdl((bf16_f32_mmvf_chunk_kernel<8, 1>), g2, dim3(256), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out);
+        goto check;
+    }
+    if (mmvf_block_size(n_in) == 256) {
+        if (n_in == 2560) { launch_multi_reg<5>(x, ldx, w, y, ldy, n_out, n_tok, tiles, st); goto check; }
+        if (n_in == 2048) { launch_multi_reg<4>(x, ldx, w, y, ldy, n_out, n_tok, tiles, st); goto check; }
+        if (n_in == 3072 && n_tok <= 4) { launch_multi_reg<6>(x, ldx, w, y, ldy, n_out, n_tok, tiles, st); goto check; }
+        if (n_in == 1024) { launch_multi_reg<2>(x, ldx, w, y, ldy, n_out, n_tok, tiles, st); goto check; }
+        if (n_in == 512)  { launch_multi_reg<1>(x, ldx, w, y, ldy, n_out, n_tok, tiles, st); goto check; }
+        if (n_in == 4096 && n_tok <= 4) { launch_multi_reg<8>(x, ldx, w, y, ldy, n_out, n_tok, tiles, st); goto check; }
+    }
+    {
+        const int sms = sm_count();
+        const int rows = (n_tok <= 4)
+                       ? (n_out / 4 >= sms ? 4 : n_out / 2 >= sms ? 2 : 1)
+                       : (n_out / 2 >= sms ? 2 : 1);
+        const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
+#define MMVF_M(N) case N: \
+        if (rows == 4) { \
+            if (n_tok <= 4) launch_pdl((bf16_f32_mmvf_multi_kernel<N, 4, 4>), grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out); \
+            else launch_pdl((bf16_f32_mmvf_multi_kernel<N, 8, 4>), grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out); \
+        } else if (rows == 2) { \
+            if (n_tok <= 4) launch_pdl((bf16_f32_mmvf_multi_kernel<N, 4, 2>), grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out); \
+            else launch_pdl((bf16_f32_mmvf_multi_kernel<N, 8, 2>), grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out); \
+        } else { \
+            if (n_tok <= 4) launch_pdl((bf16_f32_mmvf_multi_kernel<N, 4, 1>), grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out); \
+            else launch_pdl((bf16_f32_mmvf_multi_kernel<N, 8, 1>), grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out); \
+        } \
+        break
+        switch (mmvf_block_size(n_in)) {
+            MMVF_M(32); MMVF_M(64); MMVF_M(96); MMVF_M(128);
+            MMVF_M(160); MMVF_M(192); MMVF_M(224); MMVF_M(256);
+        }
+#undef MMVF_M
+    }
+check:
+    const cudaError_t result = cudaGetLastError();
+    if (result != cudaSuccess)
+        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(result));
+}
+
+void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
+                         int64_t n_in, int64_t n_out, void* stream) {
+    if (n_in <= 0 || (n_in & 1) != 0 || n_in > std::numeric_limits<int>::max() ||
+        n_out <= 0 || n_out > std::numeric_limits<int>::max())
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf: require positive even n_in and positive n_out <= INT_MAX");
+    if (x == nullptr || w == nullptr || y == nullptr ||
+        (reinterpret_cast<uintptr_t>(x) & 7u) != 0 ||
+        (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
+        (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (mmvf_block_size(n_in) == 256 && n_out >= 8 * sm_count()) {
+        const unsigned grid_x = (unsigned) ((n_out + 7) / 8);
+        if (n_in == 2560) { launch_pdl((bf16_f32_mmvf_1tok_reg_kernel<5, 8>), dim3(grid_x), dim3(256), 0, st, x, w, y, (int) n_out); goto check1; }
+        if (n_in == 2048) { launch_pdl((bf16_f32_mmvf_1tok_reg_kernel<4, 8>), dim3(grid_x), dim3(256), 0, st, x, w, y, (int) n_out); goto check1; }
+        if (n_in == 3072) { launch_pdl((bf16_f32_mmvf_1tok_reg_kernel<6, 8>), dim3(grid_x), dim3(256), 0, st, x, w, y, (int) n_out); goto check1; }
+        if (n_in == 4096) { launch_pdl((bf16_f32_mmvf_1tok_reg_kernel<8, 8>), dim3(grid_x), dim3(256), 0, st, x, w, y, (int) n_out); goto check1; }
+        if (n_in == 1024) { launch_pdl((bf16_f32_mmvf_1tok_reg_kernel<2, 8>), dim3(grid_x), dim3(256), 0, st, x, w, y, (int) n_out); goto check1; }
+        if (n_in == 512)  { launch_pdl((bf16_f32_mmvf_1tok_reg_kernel<1, 8>), dim3(grid_x), dim3(256), 0, st, x, w, y, (int) n_out); goto check1; }
+    }
+    {
+#define MMVF_CASE(N) case N: \
+        launch_pdl(bf16_f32_mmvf_kernel<N>, dim3((unsigned) n_out), dim3(N), 0, st, x, w, y, (int) n_in); break
+        switch (mmvf_block_size(n_in)) {
+            MMVF_CASE(32);
+            MMVF_CASE(64);
+            MMVF_CASE(96);
+            MMVF_CASE(128);
+            MMVF_CASE(160);
+            MMVF_CASE(192);
+            MMVF_CASE(224);
+            MMVF_CASE(256);
+        }
+#undef MMVF_CASE
+    }
+check1:
+    const cudaError_t result = cudaGetLastError();
+    if (result != cudaSuccess)
+        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf launch: ") + cudaGetErrorString(result));
+}
+
+void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int ncols,
+                              void* stream) {
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+        if (nc == 1) bf16_gemv_fp32_mmvf(x + (size_t) c0 * n_in, w, y + (size_t) c0 * n_out, n_in, n_out, stream);
+        else bf16_gemv_fp32_mmvf_multi(x + (size_t) c0 * n_in, n_in, w, y + (size_t) c0 * n_out, n_out, n_in, n_out, nc,
+                                       stream);
+    }
+}
+
+void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t ldy0, int64_t n0,
+                              const uint16_t* w1, float* y1, int64_t ldy1, int64_t n1, int64_t n_in, int n_tok,
+                              void* stream) {
+    if (n_tok < 1 || n_in <= 0 || (n_in & 1) != 0 || n0 < 1 || n1 < 1 || n0 + n1 > std::numeric_limits<int>::max() ||
+        (ldx & 1) != 0 || !x || !w0 || !w1 || !y0 || !y1 || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 ||
+        (reinterpret_cast<uintptr_t>(w0) & 3u) != 0 || (reinterpret_cast<uintptr_t>(w1) & 3u) != 0)
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf_pair: even n_in/ldx, aligned pointers, rows in both");
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int n_out = (int) (n0 + n1);
+    const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
+    if (n_tok >= 2 && mmvf_block_size(n_in) == 256) {
+        if (n_in == 2560) { launch_pair_reg<5>(x, ldx, w0, y0, ldy0, (int) n0, w1, y1, ldy1, (int) n1, n_tok, tiles, st); goto checkp; }
+        if (n_in == 2048) { launch_pair_reg<4>(x, ldx, w0, y0, ldy0, (int) n0, w1, y1, ldy1, (int) n1, n_tok, tiles, st); goto checkp; }
+        if (n_in == 3072 && n_tok <= 4) { launch_pair_reg<6>(x, ldx, w0, y0, ldy0, (int) n0, w1, y1, ldy1, (int) n1, n_tok, tiles, st); goto checkp; }
+        if (n_in == 1024) { launch_pair_reg<2>(x, ldx, w0, y0, ldy0, (int) n0, w1, y1, ldy1, (int) n1, n_tok, tiles, st); goto checkp; }
+        if (n_in == 512)  { launch_pair_reg<1>(x, ldx, w0, y0, ldy0, (int) n0, w1, y1, ldy1, (int) n1, n_tok, tiles, st); goto checkp; }
+        if (n_in == 4096 && n_tok <= 4) { launch_pair_reg<8>(x, ldx, w0, y0, ldy0, (int) n0, w1, y1, ldy1, (int) n1, n_tok, tiles, st); goto checkp; }
+    }
+    {
+        const int sms = sm_count();
+        const int rows = (n_tok <= 4)
+                       ? (n_out / 4 >= sms ? 4 : n_out / 2 >= sms ? 2 : 1)
+                       : (n_out / 2 >= sms ? 2 : 1);
+        const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
+        const int ni = (int) n_in, n0i = (int) n0, n1i = (int) n1;
+#define MMVF_P(N, NT, R) launch_pdl((bf16_f32_mmvf_pair_kernel<N, NT, R>), grid, dim3(N), 0, st, x, ldx, w0, y0, ldy0, n0i, \
+                                    w1, y1, ldy1, n1i, ni, n_tok)
+#define MMVF_PR(N, NT) \
+        if (rows == 4) MMVF_P(N, NT, 4); \
+        else if (rows == 2) MMVF_P(N, NT, 2); \
+        else MMVF_P(N, NT, 1);
+#define MMVF_PC(N) case N: \
+        if (n_tok == 1) { MMVF_PR(N, 1) } \
+        else if (n_tok <= 4) { MMVF_PR(N, 4) } \
+        else { MMVF_PR(N, 8) } \
+        break
+        switch (mmvf_block_size(n_in)) {
+            MMVF_PC(32); MMVF_PC(64); MMVF_PC(96); MMVF_PC(128);
+            MMVF_PC(160); MMVF_PC(192); MMVF_PC(224); MMVF_PC(256);
+        }
+#undef MMVF_PC
+#undef MMVF_PR
+#undef MMVF_P
+    }
+checkp:
+    const cudaError_t result = cudaGetLastError();
+    if (result != cudaSuccess)
+        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_pair launch: ") + cudaGetErrorString(result));
+}
+
+}  // namespace basalt::kernels

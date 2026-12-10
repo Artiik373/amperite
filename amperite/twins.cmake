@@ -39,4 +39,13 @@ set(AMPERITE_TWINS
   src/models/qwen4exp/load/vision.cpp  models/qwen4exp/load/vision.cpp
   src/models/qwen4exp/prefill/gemm.cu  models/qwen4exp/prefill/gemm.cu
   tests/models/qwen4exp/kernels/ple_win_parity.cpp  tests/models/qwen4exp/kernels/ple_win_parity.cpp
+  src/kernels/cuda/native_bf16.cu  kernels/cuda/native_bf16.cu
+  src/program/tokenizer/bpe.cpp  program/tokenizer/bpe.cpp
+  src/spec/suffix_drafter.cpp  spec/suffix_drafter.cpp
+  src/prefill/moe_mxfp8.cu  prefill/moe_mxfp8.cu
+  src/platform/mapped_file.cpp  platform/mapped_file.cpp
+  src/models/qwen4exp/serve/tiers.cpp  models/qwen4exp/serve/tiers.cpp
+  src/kernels/cuda/ms_experts.cu  kernels/cuda/ms_experts.cu
+  src/kernels/cuda/exl3_kernels.cu  kernels/cuda/exl3_kernels.cu
+  src/kernels/cuda/row_norm.cu  kernels/cuda/row_norm.cu
 )

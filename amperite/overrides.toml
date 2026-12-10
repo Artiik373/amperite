@@ -446,3 +446,63 @@ ported_from = "2c7b02ca"
 path = "src/models/hy4flash/kernels/kernels_parity.cpp"
 kind = "patch"   # the FP4 batch check is skipped below sm_120
 ported_from = "2c7b02ca"
+
+[[file]]
+path = "src/kernels/cuda/native_bf16.cu"
+kind = "twin"
+twin = "amperite/sm86/kernels/cuda/native_bf16.cu"
+ported_from = "2c7b02ca"
+
+[[file]]
+path = "src/program/tokenizer/bpe.cpp"
+kind = "twin"
+twin = "amperite/sm86/program/tokenizer/bpe.cpp"
+ported_from = "2c7b02ca"
+
+[[file]]
+path = "src/spec/suffix_drafter.cpp"
+kind = "twin"
+twin = "amperite/sm86/spec/suffix_drafter.cpp"
+ported_from = "2c7b02ca"
+
+[[file]]
+path = "include/basalt/spec/suffix_drafter.hpp"
+kind = "twin"
+twin = "amperite/sm86/include/basalt/spec/suffix_drafter.hpp"
+ported_from = "2c7b02ca"
+
+[[file]]
+path = "src/prefill/moe_mxfp8.cu"
+kind = "twin"
+twin = "amperite/sm86/prefill/moe_mxfp8.cu"
+ported_from = "2c7b02ca"
+
+[[file]]
+path = "src/platform/mapped_file.cpp"
+kind = "twin"
+twin = "amperite/sm86/platform/mapped_file.cpp"
+ported_from = "2c7b02ca"
+
+[[file]]
+path = "src/models/qwen4exp/serve/tiers.cpp"
+kind = "twin"
+twin = "amperite/sm86/models/qwen4exp/serve/tiers.cpp"
+ported_from = "2c7b02ca"
+
+[[file]]
+path = "src/kernels/cuda/ms_experts.cu"
+kind = "twin"
+twin = "amperite/sm86/kernels/cuda/ms_experts.cu"
+ported_from = "2c7b02ca"
+
+[[file]]
+path = "src/kernels/cuda/exl3_kernels.cu"
+kind = "twin"
+twin = "amperite/sm86/kernels/cuda/exl3_kernels.cu"
+ported_from = "2c7b02ca"
+
+[[file]]
+path = "src/kernels/cuda/row_norm.cu"
+kind = "twin"
+twin = "amperite/sm86/kernels/cuda/row_norm.cu"
+ported_from = "2c7b02ca"
