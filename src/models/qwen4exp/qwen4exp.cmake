@@ -1,4 +1,4 @@
-# QFN (Qwen3.8-Flash-Next) targets. Per-file flags (--use_fast_math) are set in CMakeLists.txt by source path.
+# Qwen4 (Qwen3.8 Flash-Next and Qwen4-35B-A3B) targets. Per-file flags (--use_fast_math) are set in CMakeLists.txt by source path.
 
 # The model's CUDA kernels: GDN, gated residual, QSA, heads, router, shared expert, verify, KV, control vectors.
 add_library(model_qwen4exp_kernels STATIC
@@ -39,6 +39,8 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/cvec.cu
   src/models/qwen4exp/kernels/qsa_decode_attn.cu
   src/models/qwen4exp/kernels/qsa_dec_attn.cu
+  src/models/qwen4exp/kernels/dec_moe_peer_t_m0.cu
+  src/models/qwen4exp/kernels/dec_moe_peer_t_m1.cu
   src/models/qwen4exp/kernels/qsa_dec_fused.cu
   src/models/qwen4exp/kernels/q5k_head.cu
   src/models/qwen4exp/kernels/q6k_head.cu
@@ -54,6 +56,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/dense_tc.cu
   src/models/qwen4exp/kernels/dense_w8a8.cu
   src/models/qwen4exp/kernels/dense_sk.cu
+  src/models/qwen4exp/kernels/dense_sk_q8.cu
   src/models/qwen4exp/kernels/qsa_mid.cu
   src/models/qwen4exp/kernels/hc_fused.cu
   src/models/qwen4exp/kernels/hc8_gr.cu
@@ -64,7 +67,7 @@ add_library(model_qwen4exp_hc_fp8_mix STATIC src/models/qwen4exp/kernels/hc_fp8_
 target_include_directories(model_qwen4exp_hc_fp8_mix PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model_qwen4exp_hc_fp8_mix PUBLIC fp8_tma $<LINK_ONLY:kernels>)   # native_quantize_q8_1 (not its compile flags)
 target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu model_qwen4exp_hc_fp8_mix prefill_i8)
-# qsa_prompt_attn.cu includes kernels/cuda/fp4_cvt.cuh (upstream moved that header out of expert_tile.cuh)
+# the attention and peer tile kernels include kernels/cuda/fp4_cvt.cuh
 target_include_directories(model_qwen4exp_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 # The composed layer: layer and session, the verify windows, the MTP drafter, the conversation state.
@@ -89,7 +92,6 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/verify/hc8.cpp
   src/models/qwen4exp/decode/verify/head_split.cpp
   src/models/qwen4exp/decode/verify/lifecycle.cpp
-  src/models/qwen4exp/decode/verify/pipeline.cpp
   src/models/qwen4exp/decode/verify/profile.cpp
   src/models/qwen4exp/decode/verify/projection.cpp
   src/models/qwen4exp/decode/verify/record.cpp

@@ -186,7 +186,8 @@ public:
 
 /// Queues in `reads` the copies of the pairs' blobs into the cache's slots (`slots[i]` for `pairs[i]`) on `device`: a
 /// blob the source holds in the file is read with the pass, one held in RAM is copied from there after the pass's reads.
-/// The cache counts the slots as filled.
+/// Either way the blob's bytes count as placed on `device`: the complement's reads of the GPU cache's experts count
+/// nothing, so a card's copies of them are counted here.  The cache counts the slots as filled.
 bool plan_cache_slots(LoadPlan& reads, ExpertSource& src, ExpertCache& cache, int device, const std::pair<int32_t, int32_t>* pairs,
                       const int32_t* slots, int64_t n, std::string& err);
 
@@ -348,8 +349,8 @@ public:
     // Call between verify windows (the pool reads the offsets during one).
     void set_spares(int64_t n) { spares_want_ = n; }
     int64_t spares_free() const { return (int64_t) spare_free_.size(); }
-    /// A free place for `layer`'s blob (its host address; `off` its offset), or nullptr.
-    uint8_t* spare_take(int64_t layer, uint64_t& off);
+    /// A free place for `layer`'s blob (or `expert`'s exact v8 size when `expert >= 0`), or nullptr.
+    uint8_t* spare_take(int64_t layer, uint64_t& off, int64_t expert = -1);
     /// `out` (held by no place) is read from the place at `off` from now on.
     bool spare_land(int64_t layer, int64_t out, uint64_t off);
     /// `in`'s place is free (it is resident on the GPU now).
@@ -510,7 +511,7 @@ private:
     int64_t exchanges_ = 0;
     uint64_t places_gen_ = 0;   ///< places_generation
     int64_t spares_want_ = 0;
-    std::vector<std::pair<uint64_t, uint64_t>> spare_free_;   // (offset, bytes) of free places
+    std::vector<std::pair<uint64_t, uint64_t>> spare_free_;   // (offset, capacity bytes) of free places
     struct RamPiece {
         bool out = false;                                    // given back: its addresses have no memory
         std::vector<std::pair<size_t, uint64_t>> experts;    // (expert index, offset) it held
@@ -518,6 +519,7 @@ private:
     };
     std::vector<RamPiece> ram_pieces_;   // the RAM copy's host-VMM pieces, empty when it is not host VMM
     uint64_t ram_piece_bytes_ = 0;
+    std::unordered_map<uint64_t, uint64_t> spare_cap_;        // offset -> true slot capacity while taken or landed
     std::atomic<int64_t> file_reads_{0};
     int64_t reads_ = 0;
     int fd_ = -1;

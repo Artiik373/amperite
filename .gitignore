@@ -16,6 +16,7 @@ __pycache__/
 /mtp/
 /tmp/
 /.ccache/
+/data/profiles/qwen4exp-dq6k.prof
 .DS_Store
 
 # local downloads, notes and reports (kept, not public)

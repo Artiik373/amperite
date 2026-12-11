@@ -94,6 +94,22 @@ What the merge changes on sm_86. None of it is measured on Ampere yet.
 | Qwen4exp staged expert share | Kept: upstream removed it. | None against the earlier build. |
 | Prompt FP4 experts and dense rows | Not carried (FP4 block-scaled MMA). | None against the earlier build. |
 
+## Upstream Basalt 0.7.3 merge
+
+Upstream commit `0d61bea7`. Nothing here is measured on Ampere yet, and no GPU parity test has run on this merge.
+
+| Path | Change | Numerics |
+|---|---|---|
+| Qwen4exp wide Q8_0 projections (`dense_sk_q8`) | New upstream; its sm_90 gate is lowered to sm_80 (int8 MMA and `cp.async` only). `dense_tc` launches it past eight tokens. | Intended exact (`dense_tc`'s sum order); `dense_tc_parity` covers it. |
+| Expert tiles (`expert_tile.cuh`) | Upstream split gate/up and down into per-item functions; the kernels keep the sm_80 gate. | None intended. |
+| NVFP4 experts on tiles, main and peer card | Upstream runs them on the tensor-core tiles in every tier, and on peer cards. Here both stay on the grouped kernels; `AMPERITE_TILE=1` selects the tiles. | None by default. With the switch, activations are f16 in place of q8_1. |
+| Staged GPU expert rows | A window can hold more entries per expert: the shared-memory kernel runs a group in tiles, as upstream's does. | None: every entry's rows are its own dot products. |
+| STQ-PAIR1 experts | New upstream format, carried in the EXL3 kernel twin and the grouped kernels. | New format; other formats unchanged. |
+| NVFP4 K/V verify and batch attention | Upstream's tensor-core NVFP4 attention (`qsa_dec_attn`), converted with the fp4_cvt fallback. | Changed for `--kv nvfp4` only. |
+| Hy4-flash Q8_0 dense projections and FP8 prompt attend | Upstream's `prefill::q8` products; the attend accumulates QK and PV in fp32. | Changed, as upstream. |
+| `hc_fp8` stream-route combine | Not carried: it speeds up the TMA kernel, and `hc_fp8` packs are refused here. | None. |
+| `basalt-probe` | Removed upstream and here. | None. |
+
 ## Qwen4exp packs kept as stored
 
 `python amperite/sm86/tools/convert/convert.py --exl3 DIR --as-stored --out PACK` packs a BF16-cored EXL3 checkpoint

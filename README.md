@@ -44,7 +44,7 @@
 ```sh
 git clone https://github.com/Artiik373/amperite && cd amperite
 cmake --preset amperite                 # sm_86, Release, Ninja -> build/
-cmake --build --preset amperite         # bin/basalt, basalt-bench, basalt-probe, basalt-vision
+cmake --build --preset amperite         # bin/basalt, basalt-bench, basalt-vision
 pip install -r requirements.txt
 hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-NVFP4-DQ6_K.basalt --local-dir models
 ```
