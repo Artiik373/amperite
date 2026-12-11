@@ -177,7 +177,7 @@ runs:
         # One key a job. The action saves under <key>-<timestamp> and restores the newest cache whose name starts with
         # <key>-, so a build starts from the last saved build's objects whatever has changed since. The key ends in
         # the architecture so that no job's key is the start of another's (ubuntu-24.04, ubuntu-24.04-arm).
-        key: ${{ inputs.cache-key }}-${{ runner.arch }}
+        key: ${{ inputs.cache-key }}-${{ runner.arch }}-v2
         max-size: 2G
         # objects no build has used for three days leave the cache before it is saved: a cache holds what the current
         # builds compile, and the caches a push saves stay far below the repository's cache quota
@@ -185,3 +185,7 @@ runs:
         # only main, the nightly run and releases save: a pull request restores main's cache and saves none, so pull
         # requests can't fill the repository's cache quota and evict the caches every build restores from
         save: ${{ github.event_name != 'pull_request' }}
+
+    - name: Disable ccache direct mode for overlay header shadowing
+      shell: bash
+      run: echo "CCACHE_NODIRECT=1" >> "$GITHUB_ENV"
