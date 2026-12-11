@@ -107,7 +107,7 @@ Upstream commit `0d61bea7`. Nothing here is measured on Ampere yet, and no GPU p
 | STQ-PAIR1 experts | New upstream format, carried in the EXL3 kernel twin and the grouped kernels. | New format; other formats unchanged. |
 | NVFP4 K/V verify and batch attention | Upstream's tensor-core NVFP4 attention (`qsa_dec_attn`), converted with the fp4_cvt fallback. | Changed for `--kv nvfp4` only. |
 | Hy4-flash Q8_0 dense projections and FP8 prompt attend | Upstream's `prefill::q8` products; the attend accumulates QK and PV in fp32. | Changed, as upstream. |
-| `hc_fp8` stream-route combine | Not carried: it speeds up the TMA kernel, and `hc_fp8` packs are refused here. | None. |
+| `hc_fp8` stream-route combine | Not carried: it speeds up the TMA kernel, while `sm_86` runs the CUDA-core `hc_fp8_mix` twin (which already handles `a.c_parts` via `Mode::Parts`). | None. |
 | `basalt-probe` | Removed upstream and here. | None. |
 
 ## Qwen4exp packs kept as stored

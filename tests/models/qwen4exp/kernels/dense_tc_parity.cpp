@@ -191,7 +191,7 @@ void ggml_row(int type, const uint8_t* row, int n_in, float* out) {
 
 // One reference row: random blocks with the formats' fp16 scales rewritten as normal values, as make_weights does.
 std::vector<uint8_t> make_row(const Case& c, std::mt19937& rng) {
-    const std::size_t row_bytes = basalt::kernels::native_mmvq_weight_bytes(c.type, c.n_in, 1);
+    const std::size_t row_bytes = c.type == 1001 ? (std::size_t) c.n_in : basalt::kernels::native_mmvq_weight_bytes(c.type, c.n_in, 1);
     std::vector<uint8_t> row(row_bytes);
     for (auto& b : row) b = (uint8_t) (rng() & 0xff);
     for (std::size_t k = 0; k * (std::size_t) c.block_bytes < row_bytes; ++k)
@@ -206,6 +206,7 @@ std::vector<uint8_t> make_row(const Case& c, std::mt19937& rng) {
 // The two references against each other on one row of a format.  Both are existing code, so this is a check of the
 // pair the test relies on, run once per format: a disagreement is a finding, not a tolerance question.
 bool ref_cross_check(const Case& c, std::mt19937& rng) {
+    if (c.type == 1001) return true;
     if (c.type == 21) {
         std::printf("ref cross-check %-10s %5d values: ggml's to_float only (the project has no IQ3_S dequantizer)\n",
                     c.name, c.n_in);
@@ -238,14 +239,20 @@ bool ref_cross_check(const Case& c, std::mt19937& rng) {
 std::vector<double> cpu_ref(const Case& c, const std::vector<uint8_t>& w, const std::vector<uint8_t>& xq, int cols) {
     const int nb = c.n_in / 32;
     const std::size_t qcol = (std::size_t) nb * 36;
-    const std::size_t row_bytes = basalt::kernels::native_mmvq_weight_bytes(c.type, c.n_in, 1);
+    const std::size_t row_bytes = c.type == 1001 ? (std::size_t) c.n_in : basalt::kernels::native_mmvq_weight_bytes(c.type, c.n_in, 1);
     std::vector<double> y((std::size_t) cols * c.n_out), row((std::size_t) c.n_in);
     std::vector<float> rowf((std::size_t) c.n_in);
     for (int r = 0; r < c.n_out; ++r) {
         const uint8_t* rp = &w[(std::size_t) r * row_bytes];
-        if (c.type == 21) ggml_row(c.type, rp, c.n_in, rowf.data());
-        else artifact_row(c.type, rp, c.n_in, rowf.data());
-        for (int i = 0; i < c.n_in; ++i) row[(std::size_t) i] = (double) rowf[(std::size_t) i];
+        if (c.type == 1001) {
+            float sc = 0.0f;
+            std::memcpy(&sc, &w[(std::size_t) c.n_out * c.n_in + (std::size_t) r * 4], 4);
+            for (int i = 0; i < c.n_in; ++i) row[(std::size_t) i] = (double) (int8_t) rp[i] * (double) sc;
+        } else {
+            if (c.type == 21) ggml_row(c.type, rp, c.n_in, rowf.data());
+            else artifact_row(c.type, rp, c.n_in, rowf.data());
+            for (int i = 0; i < c.n_in; ++i) row[(std::size_t) i] = (double) rowf[(std::size_t) i];
+        }
         for (int j = 0; j < cols; ++j) {
             double sum = 0;
             for (int b = 0; b < nb; ++b) {
@@ -708,10 +715,10 @@ int main(int argc, char** argv) {
     if (!only_bench) {
         {   // the reference itself: the project's scalar dequantizers against ggml's, once per format
             std::mt19937 rng(20260101u);
-            bool seen[64] = {};
+            std::vector<int> seen;
             for (const Case& c : CASES)
-                if (!seen[c.type]) {
-                    seen[c.type] = true;
+                if (std::find(seen.begin(), seen.end(), c.type) == seen.end()) {
+                    seen.push_back(c.type);
                     ok = ref_cross_check(c, rng) && ok;
                 }
         }

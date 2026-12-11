@@ -1,8 +1,4 @@
 #pragma once
-
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cstdint>
 // src/kernels/cuda/fp4_cvt.cuh - the E2M1 / E4M3 -> FP16 conversions, shared by the tile experts (expert_tile.cuh) and
 // the v3 prompt attention (qsa_prompt_attn.cu) and the decode verify attention (qsa_dec_attn.cu).
 //
