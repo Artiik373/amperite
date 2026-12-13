@@ -3,6 +3,7 @@
 // IQ expert computes what llama.cpp's CPU backend computes for it.
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/fitq_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
@@ -298,6 +299,38 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         }
         return true;
     }
+    if (fitq_supported(gu_type) || fitq_supported(d_type) || fitq_supported(up_type)) {
+        if (!fitq_supported(gu_type) || !fitq_supported(up_type) || !fitq_supported(d_type)) {
+            err = "native experts: a FITQ layer needs FITQ gate, up and down types";
+            return false;
+        }
+        if (n_embd <= 0 || n_ff <= 0 || (n_embd % 128) != 0 || (n_ff % 128) != 0) {
+            err = "native experts: FITQ expert geometry must be positive multiples of 128";
+            return false;
+        }
+        f.gu_type = gu_type;
+        f.up_type = up_type;
+        f.d_type = d_type;
+        f.gu_act = f.d_act = kNativeActF32;
+        f.n_embd = n_embd;
+        f.n_ff = f.n_ffk = n_ff;
+        f.swiglu_limit = swiglu_limit > 0.f ? swiglu_limit : 0.f;
+        f.gate_softcap = f.up_softcap = 0.f;
+        f.gu_row = fitq_row_bytes(gu_type, n_embd);
+        f.up_row = fitq_row_bytes(up_type, n_embd);
+        f.d_row = fitq_row_bytes(d_type, n_ff);
+        f.up_off = f.gu_row * (size_t) n_ff;
+        f.down_off = f.up_off + f.up_row * (size_t) n_ff;
+        f.tail = 0;
+        f.bytes = f.down_off + f.d_row * (size_t) n_embd;
+        f.act_bytes = sizeof(float) * (size_t) n_embd;
+        f.h_bytes = sizeof(float) * (size_t) n_ff;
+        if (f.h_bytes > kNativeHBytes || n_ff > kNativeMaxFF) {
+            err = "native experts: FITQ activation larger than the pool's buffers";
+            return false;
+        }
+        return true;
+    }
     const bool pair = stq_pair_supported(gu_type) || stq_pair_supported(d_type);
     if (exl3_supported(gu_type) || exl3_supported(d_type) || pair) {
         if constexpr (platform::kArm64) {
@@ -519,6 +552,10 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         ms_gu_rows(f, blob, act, nt, ff, r0, r1);
         return;
     }
+    if (fitq_supported(f.gu_type)) {
+        fitq_gu_rows(f, blob, (const float* const*) act, nt, ff, r0, r1);
+        return;
+    }
     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {
         // no loader sets a softcap or limit on an EXL3 layer; the kernels have none, so this guards a caller bug
         if (f.gate_softcap > 0.f || f.up_softcap > 0.f || f.swiglu_limit > 0.f || f.gelu) {
@@ -635,6 +672,10 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
                       int r0, int r1) {
     if (f.ms_k) {
         ms_down_rows(f, blob, hq, nt, out, r0, r1);
+        return;
+    }
+    if (fitq_supported(f.d_type)) {
+        fitq_down_rows(f, blob, (const float* const*) hq, nt, out, r0, r1);
         return;
     }
     if (exl3_supported(f.d_type) || stq_pair_supported(f.d_type)) {

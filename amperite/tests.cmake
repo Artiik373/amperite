@@ -70,3 +70,10 @@ target_include_directories(offload_overlays_test PRIVATE ${AMPERITE_ROOT}/sm86/i
 target_link_libraries(offload_overlays_test PRIVATE ${_gpu_runtime_target})
 basalt_gpu_test(NAME offload_overlays_test COMMAND offload_overlays_test)
 set_tests_properties(offload_overlays_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
+# FITQ (types 58-63) codec conformance, CPU AVX2 vs scalar, GPU dequant + grouped experts + MMVQ parity & microbench
+add_executable(fitq_parity ${_amp_tests}/kernels/fitq_parity.cpp)
+target_include_directories(fitq_parity PRIVATE ${AMPERITE_ROOT}/sm86/include ${_gpu_include_directories})
+target_link_libraries(fitq_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+basalt_gpu_test(NAME fitq_parity COMMAND fitq_parity)
+set_tests_properties(fitq_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
