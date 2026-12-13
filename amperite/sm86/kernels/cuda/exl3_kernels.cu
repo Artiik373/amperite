@@ -234,21 +234,20 @@ struct LaneWin {
 
 // In place over a block of 128 threads: the normalized Sylvester-Hadamard transform of the block's values, the
 // butterflies of the scalar hadamard128. Stages 1..16 stay within a 32-thread warp (bit-exact shuffle, 0 barriers);
-// only stages 32 and 64 exchange across warps via shared memory (4 barriers total instead of 14).
+// stages 32 and 64 exchange across the 4 warps in one shared-memory round (2 barriers total instead of 4).
 __device__ __forceinline__ float fwht128(float v, float* sm, int i) {
 #pragma unroll
     for (int len = 1; len < 32; len <<= 1) {
         const float o = __shfl_xor_sync(0xffffffffu, v, len);
         v = (i & len) ? o - v : v + o;
     }
-#pragma unroll
-    for (int len = 32; len < kHad; len <<= 1) {
-        sm[i] = v;
-        __syncthreads();
-        const float o = sm[i ^ len];
-        v = (i & len) ? o - v : v + o;
-        __syncthreads();
-    }
+    sm[i] = v;
+    __syncthreads();
+    const int lane = i & 31, w = i >> 5;
+    const float a0 = sm[lane], a1 = sm[lane + 32], a2 = sm[lane + 64], a3 = sm[lane + 96];
+    const float s0 = a0 + a1, s1 = a0 - a1, s2 = a2 + a3, s3 = a2 - a3;
+    v = (w == 0) ? (s0 + s2) : ((w == 1) ? (s1 + s3) : ((w == 2) ? (s0 - s2) : (s1 - s3)));
+    __syncthreads();
     return v * 0.08838834764831845f;
 }
 
@@ -394,7 +393,7 @@ __device__ __forceinline__ void exl3_mid_stage(unsigned bx, unsigned by, unsigne
         gv = fminf(gv, swiglu_limit);
         uv = fmaxf(fminf(uv, swiglu_limit), -swiglu_limit);
     }
-    const float h = (gv / (1.f + expf(-gv))) * uv;
+    const float h = (gv / (1.f + __expf(-gv))) * uv;
     split128(fwht128(h * __half2float(__ldg(vec + 2 * (n_embd + n_ff) + i)), sm, tx), smax, ha, (size_t) e, n_ff, bx, tx);
 }
 
@@ -623,7 +622,7 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
 template<int K2, int N, int NWARP>
 __device__ __forceinline__ void band_entries(const uint32_t* __restrict__ tiles, const ActRef& x, size_t row0, int nc,
                                              int n_in, float* __restrict__ out, int n_out, int band,
-                                             float (*part)[8][16]) {
+                                             float (*part)[8][16], bool more) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = n_in / kHad;
     if (nc <= 4) band_rows<K2, N, true>(tiles, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in, part[warp], lane);
     else band_rows<K2, N, false>(tiles, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in, part[warp], lane);
@@ -635,7 +634,7 @@ __device__ __forceinline__ void band_entries(const uint32_t* __restrict__ tiles,
         for (int w = 1; w < NWARP; ++w) v += part[w][c][o];
         out[(size_t) c * n_out + 16 * band + o] = v;
     }
-    __syncthreads();
+    if (more) __syncthreads();
 }
 
 // The tile words of output band `band` of a matrix of kt_n input tiles: mul1 stores [OT][IT][tile]; PAIR1 stores
@@ -657,6 +656,7 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
                     a.x.inv + (size_t) m * a.cap * (a.n_in / kHad)};
     float* om = a.out + (size_t) m * a.cap * a.n_out;
     const int ng = a.grp_idx ? a.bucket_n : *a.n_groups;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     pdl_launch_dependents();
     if ((int) by < ng && (N == 0 || (band & 1) == 0)) {   // PAIR1 pair-row (2*W) covers bands 2k and 2k+1 together
         const int g0 = a.grp_idx ? a.grp_idx[by] : (int) by;
@@ -667,15 +667,17 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
             asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
     }
     pdl_wait();
+#endif
     for (int bi = by; bi < ng; bi += gridDim.y) {
         const int g = a.grp_idx ? a.grp_idx[bi] : bi;
         const size_t moff = a.grp_mat_off ? (size_t) a.grp_mat_off[g] : a.mat_off;
         const uint32_t* tiles = (const uint32_t*) (a.grp_ptr[g] + moff + m * a.mat_stride) +
                                 band_words<K2, N>(band, kt_n);
         const int e1 = a.grp_start[g + 1];
+        const bool more_groups = bi + (int) gridDim.y < ng;
         for (int e = a.grp_start[g]; e < e1; e += 8)
             band_entries<K2, N, NWARP>(tiles, xm, (size_t) e, min(8, e1 - e), a.n_in, om + (size_t) e * a.n_out, a.n_out,
-                                       band, part);
+                                       band, part, e + 8 < e1 || more_groups);
     }
 }
 
@@ -856,6 +858,7 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
     const ActRef xm{a.x.hi + (size_t) m * a.cap * a.n_in, a.x.lo + (size_t) m * a.cap * a.n_in,
                     a.x.inv + (size_t) m * a.cap * (a.n_in / kHad)};
     float* om = a.out + (size_t) m * a.cap * a.n_out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     pdl_launch_dependents();
     if ((int) blockIdx.y < a.total_groups && (band & 1) == 0) {
         int b0 = 0;
@@ -869,6 +872,7 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
             asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
     }
     pdl_wait();
+#endif
     for (int gi = (int) blockIdx.y; gi < a.total_groups; gi += (int) gridDim.y) {
         int bi = 0;
         while (bi + 1 < a.n_buckets && gi >= a.buckets[bi].end) ++bi;
@@ -916,6 +920,7 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
     const ActRef xm{a.x.hi + (size_t) m * a.cap * a.n_in, a.x.lo + (size_t) m * a.cap * a.n_in,
                     a.x.inv + (size_t) m * a.cap * (a.n_in / kHad)};
     float* om = a.out + (size_t) m * a.cap * a.n_out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     pdl_launch_dependents();
     // Prefetch the first active group's band weights into L2 while waiting for exl3_in / exl3_mid to finish; the plan
     // arrays (n_groups, grp_start, ent_dst, ent_expert_ids, grp_ptr) and descriptors are immutable during the chain.
@@ -938,6 +943,7 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
         }
     }
     pdl_wait();
+#endif
     const int ng = *a.n_groups;
     for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
         const int e0 = a.grp_start[g], e1 = a.grp_start[g + 1];
@@ -1151,7 +1157,8 @@ void launch_pair_rows_w(int n, dim3 grid, cudaStream_t s, const RowsArgs& a) {
 
 void launch_rows(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     const int nb = a.n_in / kHad;
-    if (nb % 5 == 0) launch_rows_w<5>(k2, grid, s, a);
+    if (nb % 4 == 0) launch_rows_w<4>(k2, grid, s, a);
+    else if (nb % 5 == 0) launch_rows_w<5>(k2, grid, s, a);
     else launch_rows_w<8>(k2, grid, s, a);
 }
 
