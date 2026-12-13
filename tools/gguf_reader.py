@@ -24,6 +24,7 @@ GGML_TYPES: dict[int, str] = {
     28: "F64", 29: "IQ1_M", 30: "BF16", 31: "Q4_0_4_4", 32: "Q4_0_4_8", 33: "Q4_0_8_8",
     34: "TQ1_0", 35: "TQ2_0", 36: "IQ4_NL_4_4", 37: "IQ4_NL_4_8", 38: "IQ4_NL_8_8",
     39: "MXFP4", 40: "NVFP4", 41: "Q4_0_8_8", 42: "Q2_0", 43: "F8_E4M3_RAW", 44: "F8_E4M3", 45: "NVFP4_PLANES", 46: "MXFP8",
+    58: "FITQ_T2", 59: "FITQ_T2P5", 60: "FITQ_T3", 61: "FITQ_T3P5", 62: "FITQ_T4", 63: "FITQ_T5",
 }
 
 # GGUF metadata value type ids
@@ -44,6 +45,8 @@ BLOCK_GEOMETRY: dict[str, tuple[int, int]] = {
     "IQ4_NL": (32, 18), "IQ3_S": (256, 110), "IQ2_S": (256, 82), "IQ4_XS": (256, 136),
     "IQ1_M": (256, 56), "Q2_0": (64, 18), "MXFP4": (32, 17), "NVFP4": (64, 36), "F8_E4M3": (1, 1), "F8_E4M3_RAW": (1, 1),
     "NVFP4_PLANES": (64, 36), "MXFP8": (128, 132),
+    "FITQ_T2": (128, 34), "FITQ_T2P5": (128, 42), "FITQ_T3": (128, 50),
+    "FITQ_T3P5": (128, 58), "FITQ_T4": (128, 66), "FITQ_T5": (128, 82),
 }
 
 

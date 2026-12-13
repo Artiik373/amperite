@@ -61,6 +61,20 @@ inline int ms_hadamard_block(uint64_t n_in) {
     return b;
 }
 
+// FITQ (Fewest-Instruction Trellis Quantization) self-contained 128-element superblock codecs (types 58..63).
+inline bool fitq_tensor_type(uint32_t t) { return t >= 58 && t <= 63; }
+inline int fitq_block_bytes(uint32_t t) {
+    switch (t) {
+    case 58: return 34;
+    case 59: return 42;
+    case 60: return 50;
+    case 61: return 58;
+    case 62: return 66;
+    case 63: return 82;
+    default: return 0;
+    }
+}
+
 inline const char* ggml_type_name(uint32_t t) {
     if (exl3_tensor_type(t)) return "EXL3";
     switch (t) {
@@ -144,6 +158,18 @@ inline const char* ggml_type_name(uint32_t t) {
         return "MXFP8";
     case 47:
         return "F8_B128";
+    case 58:
+        return "FITQ_T2";
+    case 59:
+        return "FITQ_T2P5";
+    case 60:
+        return "FITQ_T3";
+    case 61:
+        return "FITQ_T3P5";
+    case 62:
+        return "FITQ_T4";
+    case 63:
+        return "FITQ_T5";
     // EXL3 mul1 experts (kernels/cpu/exl3_cpu.hpp): 160 + 2 K
     case 162:
         return "EXL3_1";
@@ -334,6 +360,30 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 46:   // MXFP8: 128 values in four 32-value sub-blocks (4 UE8M0 scales + 128 E4M3 codes)
         elems = 128;
         bytes = 132;
+        return true;
+    case 58:   // FITQ_T2: 128 rotated weights (fp16 d + 8 u32 SyAv kS=8)
+        elems = 128;
+        bytes = 34;
+        return true;
+    case 59:   // FITQ_T2P5: 128 rotated weights (fp16 d + 10 u32 SyAv kS=10)
+        elems = 128;
+        bytes = 42;
+        return true;
+    case 60:   // FITQ_T3: 128 rotated weights (fp16 d + 12 u32 SyAv kS=12)
+        elems = 128;
+        bytes = 50;
+        return true;
+    case 61:   // FITQ_T3P5: 128 rotated weights (fp16 d + 6 u32 Q2 + 8 u32 f=2)
+        elems = 128;
+        bytes = 58;
+        return true;
+    case 62:   // FITQ_T4: 128 rotated weights (fp16 d + 8 u32 Q3 + 8 u32 f=2)
+        elems = 128;
+        bytes = 66;
+        return true;
+    case 63:   // FITQ_T5: 128 rotated weights (fp16 d + 8 u32 Q3 + 12 u32 f=3)
+        elems = 128;
+        bytes = 82;
         return true;
     case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188:   // EXL3 n-gram row: fp16 scale + 160 steps of K bits
         elems = 160;

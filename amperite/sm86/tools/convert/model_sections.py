@@ -69,7 +69,7 @@ ROLES = ("gate", "up", "down")
 ALIGN = 64                      # between the tensors of `dense`
 EXPERT_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down|gate_up)_exps\.(weight|scale|input_scale)$")
 EXPERT_ANY_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down|gate_up)_exps\.")
-STANDARD_META_PREFIXES = frozenset({"general", "tokenizer", "split", "quantize", "imatrix"})
+STANDARD_META_PREFIXES = frozenset({"general", "tokenizer", "split", "quantize", "imatrix", "vx", "fitq"})
 KIND = {"BF16": "4", "F16": "5", "F32": "2"}
 QWEN = for_architecture("qwen4exp")
 # llama.cpp's merged projections (Qwen4) -> the tensors they hold, in row order
@@ -115,8 +115,9 @@ def check_split(files) -> None:
     total = meta0.get("split.tensors.count")
     for i, g in enumerate(files):
         md = g.metadata
-        if md.get("split.count") != n or md.get("split.no") != i or \
-                (total is not None and md.get("split.tensors.count") != total):
+        is_shared_ple = (i == n - 1 and len(g.tensors) == 1 and g.tensors[0].name == "per_layer_token_embd.weight")
+        if not is_shared_ple and (md.get("split.count") != n or md.get("split.no") != i or
+                (total is not None and md.get("split.tensors.count") != total)):
             raise ConvertError(f"{g.path.name} does not declare itself shard {i + 1} of {n} of this model "
                                "(split.count / split.no / split.tensors.count)")
     if total is not None and sum(len(g.tensors) for g in files) != total:
@@ -745,21 +746,39 @@ class MtpGguf:
             self.dense_lines.append(f"{name} {kind} {rows} {cols} {off} {len(raw)}")
             off += len(raw)
 
-    def dense_index(self) -> bytes:
-        n, ff = (int(x) for x in self.where["ffn_gate_exps.weight"][1].shape[:2])
-        return ("\n".join(self.dense_lines + [f"#experts gguf 8 8 {3 * n * ff // 32 * 34}"]) + "\n").encode("utf-8")
+    def _expert_info(self):
+        ts = [self.where[f"ffn_{p}_exps.weight"][1] for p in ("gate", "up", "down")]
+        ne = int(ts[0].shape[2])
+        if all(t.type_name == "BF16" for t in ts):
+            n, ff = int(ts[0].shape[0]), int(ts[0].shape[1])
+            return True, 8, 8, ne, 3 * n * ff // 32 * 34
+        per = [t.expected_bytes() // ne for t in ts]
+        return False, ts[0].type_id, ts[2].type_id, ne, sum(per)
 
-    def expert_chunks(self):
-        """One blob per expert: the gate rows, the up rows, then the down rows, each Q8_0."""
-        parts = []
-        for p in ("gate", "up", "down"):
-            n = f"ffn_{p}_exps.weight"
-            t = self.where[n][1]
-            if t.type_name != "BF16":
-                raise ConvertError(f"next-n {n} is {t.type_name}, expected BF16")
-            parts.append(self.model.entry_bytes(self.where[n]).view("<u2").reshape([int(x) for x in reversed(t.shape)]))
-        for e in range(parts[0].shape[0]):
-            yield b"".join(q8_0(_bf16_to_f32(np.asarray(w[e]))) for w in parts)
+    @property
+    def expert_bytes(self) -> int:
+        _, _, _, ne, blob = self._expert_info()
+        return ne * blob
+
+    def dense_index(self) -> bytes:
+        _, gt, dt, _, blob = self._expert_info()
+        return ("\n".join(self.dense_lines + [f"#experts gguf {gt} {dt} {blob}"]) + "\n").encode("utf-8")
+
+    def expert_chunks(self, pool=None):
+        """One blob per expert: [gate | up | down]. BF16 sources are quantized to Q8_0; quantized sources stay as stored."""
+        is_bf16, _, _, ne, _ = self._expert_info()
+        if is_bf16:
+            parts = []
+            for p in ("gate", "up", "down"):
+                n = f"ffn_{p}_exps.weight"
+                t = self.where[n][1]
+                parts.append(self.model.entry_bytes(self.where[n]).view("<u2").reshape([int(x) for x in reversed(t.shape)]))
+            for e in range(ne):
+                yield b"".join(q8_0(_bf16_to_f32(np.asarray(w[e]))) for w in parts)
+            return
+        parts = [self.model.entry_bytes(self.where[f"ffn_{p}_exps.weight"]).reshape(ne, -1) for p in ("gate", "up", "down")]
+        for e in range(ne):
+            yield b"".join(w[e].tobytes() for w in parts)
 
 
 def draft_vocab_bytes(path, n_vocab: int | None = None) -> bytes:
