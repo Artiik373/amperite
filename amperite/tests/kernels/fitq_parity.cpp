@@ -11,6 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -459,25 +460,81 @@ void run_microbench(cudaStream_t st) {
         ck(cudaStreamSynchronize(st), "mb warm");
 
         constexpr int kIters = 50;
-        ck(cudaEventRecord(t0, st), "mb t0");
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "mb cap begin");
         for (int it = 0; it < kIters; ++it)
             native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, c.ng, c.entries, d_x, d_scr, d_out, st, 0);
-        ck(cudaEventRecord(t1, st), "mb t1");
-        ck(cudaStreamSynchronize(st), "mb sync");
+        ck(cudaStreamEndCapture(st, &graph), "mb cap end");
+        ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "mb graph inst");
+        ck(cudaGraphLaunch(exec, st), "mb graph warm");
+        ck(cudaStreamSynchronize(st), "mb graph warm sync");
 
-        float ms = 0.0f;
-        ck(cudaEventElapsedTime(&ms, t0, t1), "mb elapsed");
-        const double us = (static_cast<double>(ms) * 1000.0) / kIters;
+        double best_us = 1e9;
+        for (int rep = 0; rep < 3; ++rep) {
+            ck(cudaEventRecord(t0, st), "mb t0");
+            ck(cudaGraphLaunch(exec, st), "mb graph run");
+            ck(cudaEventRecord(t1, st), "mb t1");
+            ck(cudaStreamSynchronize(st), "mb sync");
+            float ms = 0.0f;
+            ck(cudaEventElapsedTime(&ms, t0, t1), "mb elapsed");
+            const double us = (static_cast<double>(ms) * 1000.0) / kIters;
+            if (us < best_us) best_us = us;
+        }
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+
         const double gb = static_cast<double>(c.ng) * static_cast<double>(L.bytes) / 1e9;
-        const double gbps = gb / (us * 1e-6);
-        std::printf("[BENCH] %-32s %.1f us/layer  (%.2f MB -> %.1f GB/s effective)\n",
-                    c.name, us, gb * 1e3, gbps);
+        const double gbps = gb / (best_us * 1e-6);
+        std::printf("[BENCH-GPU] %-32s %.1f us/layer  (%.2f MB -> %.1f GB/s effective)\n",
+                    c.name, best_us, gb * 1e3, gbps);
 
         cudaFree(d_blobs); cudaFree(d_x); cudaFree(d_out); cudaFree(d_scr);
         cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
     }
     cudaEventDestroy(t0);
     cudaEventDestroy(t1);
+}
+
+void run_cpu_microbench() {
+    struct CpuCfg { int gu, dn; int64_t H, FF; int T; const char* name; };
+    const CpuCfg cfgs[] = {
+        {fq::kFITQ_T3, fq::kFITQ_T3P5, 2560, 640, 1, "CPU VX-P6 T3/T3P5 2560x640 T1"},
+        {fq::kFITQ_T3, fq::kFITQ_T3P5, 2560, 640, 4, "CPU VX-P6 T3/T3P5 2560x640 T4"},
+        {fq::kFITQ_T5, fq::kFITQ_T5,   2048, 512, 1, "CPU VX-Qwen4 T5/T5 2048x512 T1"},
+        {fq::kFITQ_T5, fq::kFITQ_T5,   2048, 512, 4, "CPU VX-Qwen4 T5/T5 2048x512 T4"},
+    };
+    for (const auto& c : cfgs) {
+        const NativeExpertLayout L = native_expert_layout(c.gu, c.dn, c.H, c.FF);
+        cpu::NativeFmt f{};
+        std::string err;
+        if (!cpu::native_fmt(c.gu, c.dn, c.H, c.FF, f, err)) continue;
+        std::vector<uint8_t> blob(L.bytes, 0x3Cu);
+        std::vector<float> x(static_cast<size_t>(c.T * c.H), 0.125f);
+        std::vector<float> ff(static_cast<size_t>(c.T * c.FF), 0.0f);
+        std::vector<float> out(static_cast<size_t>(c.T * c.H), 0.0f);
+        std::vector<const void*> xp(static_cast<size_t>(c.T)), fcp(static_cast<size_t>(c.T));
+        std::vector<float*> fp(static_cast<size_t>(c.T)), op(static_cast<size_t>(c.T));
+        for (int t = 0; t < c.T; ++t) {
+            xp[t] = x.data() + static_cast<size_t>(t * c.H);
+            fp[t] = ff.data() + static_cast<size_t>(t * c.FF);
+            fcp[t] = fp[t];
+            op[t] = out.data() + static_cast<size_t>(t * c.H);
+        }
+        cpu::native_gu_rows(f, blob.data(), xp.data(), c.T, fp.data(), 0, static_cast<int>(c.FF));
+        cpu::native_down_rows(f, blob.data(), fcp.data(), c.T, op.data(), 0, static_cast<int>(c.H));
+        constexpr int kIters = 20;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < kIters; ++it) {
+            cpu::native_gu_rows(f, blob.data(), xp.data(), c.T, fp.data(), 0, static_cast<int>(c.FF));
+            cpu::native_down_rows(f, blob.data(), fcp.data(), c.T, op.data(), 0, static_cast<int>(c.H));
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kIters;
+        const double gbps = (static_cast<double>(L.bytes) / 1e9) / (us * 1e-6);
+        std::printf("[BENCH-CPU] %-32s %.1f us/expert (%.2f MB -> %.2f GB/s 1-thread)\n",
+                    c.name, us, static_cast<double>(L.bytes) / 1e6, gbps);
+    }
 }
 
 }  // namespace
@@ -497,7 +554,10 @@ int main() {
     ok = test_dequant_parity(st) && ok;
     ok = test_cpu_and_gpu_experts(st) && ok;
     ok = test_mmvq_parity(st) && ok;
-    if (ok) run_microbench(st);
+    if (ok) {
+        run_microbench(st);
+        run_cpu_microbench();
+    }
 
     cudaStreamDestroy(st);
     return ok ? 0 : 1;

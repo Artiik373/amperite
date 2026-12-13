@@ -274,13 +274,16 @@ __device__ __forceinline__ void fitq_smem_w3(
     c2 = __byte_perm(d0, d1, sel);
 }
 
-// Vectorized 4-step SMEM decoder for steps [4*sub .. 4*sub+3] (sub in 0..7).
+// Vectorized 4-step SMEM decoder for steps [4*sub .. 4*sub+3] (sub = lane & 7, 8 consecutive lanes per block).
 template <int FTYPE>
 __device__ __forceinline__ void decode_4steps_smem(const uint32_t* sm_u32, int base_w, bool odd, int sub, uint32_t (&q)[4]) {
     using namespace fitq;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int grp_base = lane & ~7;
+    const unsigned gmask = 0xFFu << grp_base;
     if constexpr (FTYPE == kFITQ_T2) {
-        uint32_t w_prev, w_cur;
-        fitq_smem_w2(sm_u32, base_w, odd, (sub + 7) & 7, sub, w_prev, w_cur);
+        const uint32_t w_cur = fitq_smem_w(sm_u32, base_w, odd, sub);
+        const uint32_t w_prev = __shfl_sync(gmask, w_cur, grp_base | ((sub + 7) & 7));
         const uint32_t xs[4] = {
             __byte_perm(w_cur, w_prev, 0x6543u),
             __byte_perm(w_cur, w_prev, 0x5432u),
@@ -357,8 +360,8 @@ __device__ __forceinline__ void decode_4steps_smem(const uint32_t* sm_u32, int b
             q[st] = cv + (fv << 2);
         }
     } else if constexpr (FTYPE == kFITQ_T4) {
-        uint32_t w_prev, w_cur;
-        fitq_smem_w2(sm_u32, base_w, odd, (sub + 7) & 7, sub, w_prev, w_cur);
+        const uint32_t w_cur = fitq_smem_w(sm_u32, base_w, odd, sub);
+        const uint32_t w_prev = __shfl_sync(gmask, w_cur, grp_base | ((sub + 7) & 7));
         const uint32_t fw = fitq_smem_w(sm_u32, base_w, odd, 8 + sub);
         const uint32_t xs[4] = {
             __byte_perm(w_cur, w_prev, 0x6543u),
@@ -376,8 +379,8 @@ __device__ __forceinline__ void decode_4steps_smem(const uint32_t* sm_u32, int b
         }
     } else {
         // kFITQ_T5
-        uint32_t w_prev, w_cur;
-        fitq_smem_w2(sm_u32, base_w, odd, (sub + 7) & 7, sub, w_prev, w_cur);
+        const uint32_t w_cur = fitq_smem_w(sm_u32, base_w, odd, sub);
+        const uint32_t w_prev = __shfl_sync(gmask, w_cur, grp_base | ((sub + 7) & 7));
         const int wf0 = 8 + 3 * (sub >> 1);
         uint32_t f0, f1;
         fitq_smem_w2(sm_u32, base_w, odd, wf0 + 0, wf0 + 1, f0, f1);
@@ -458,13 +461,18 @@ fitq_quant_x_tokens_kernel(const int32_t* __restrict__ grp_start, const int32_t*
 }
 
 // Branchless 16-byte cp.async.cg stager for interior weight chunks.
+template <bool ONE_PASS = false>
 __device__ __forceinline__ int stage_fitq_cg16_fast(const uint8_t* src, int nbytes, int lane, uint32_t* sm_u32) {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
     const int lead16 = static_cast<int>(addr & 15u);
     const uint8_t* base16 = reinterpret_cast<const uint8_t*>(addr & ~uintptr_t(15));
     const int nv16 = (lead16 + nbytes + 15) >> 4;
-    for (int v = lane; v < nv16; v += 32) {
-        cp_async_cg_16B(sm_u32 + (v << 2), base16 + (v << 4));
+    if constexpr (ONE_PASS) {
+        if (lane < nv16) cp_async_cg_16B(sm_u32 + (lane << 2), base16 + (lane << 4));
+    } else {
+        for (int v = lane; v < nv16; v += 32) {
+            cp_async_cg_16B(sm_u32 + (v << 2), base16 + (v << 4));
+        }
     }
     return lead16;
 }
@@ -474,14 +482,14 @@ __device__ __forceinline__ int stage_fitq_cg16_fast(const uint8_t* src, int nbyt
 // ============================================================================
 
 template <int FTYPE, bool SINGLE_TOK, int GRP_NC_MAX = 4>
-__global__ void __launch_bounds__(128, SINGLE_TOK ? 6 : 4)
+__global__ void __launch_bounds__(128, SINGLE_TOK ? 8 : 6)
 fitq_gu_swiglu_ampere_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
                              const int32_t* __restrict__ n_groups_ptr, const int32_t* __restrict__ ent_tok,
                              const FitqAct128* __restrict__ xq, size_t up_off, size_t gu_row,
                              int n_ff, int n_embd, float* __restrict__ hbuf_entries) {
     using Tr = fitq::Traits<FTYPE>;
     constexpr int BB = Tr::kBlockBytes;
-    constexpr int kSmW = (((8 * BB + 32) >> 4) << 2);
+    constexpr int kSmW = (((4 * BB + 32) >> 4) << 2);
     constexpr int kRowsPerW = SINGLE_TOK ? 1 : 4;
 
     __shared__ alignas(16) uint32_t sm_w[4][2][2][kSmW];
@@ -497,7 +505,7 @@ fitq_gu_swiglu_ampere_kernel(const unsigned long long* __restrict__ grp_ptr, con
     const int bi = lane >> 3;
     const int sub = lane & 7;
     const int nb = n_embd >> 7;
-    const int nchunks = (nb + 7) >> 3;
+    const int nchunks = (nb + 3) >> 2;
     const int total_steps = kRowsPerW * nchunks;
 
     for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
@@ -512,10 +520,10 @@ fitq_gu_swiglu_ampere_kernel(const unsigned long long* __restrict__ grp_ptr, con
             if (SINGLE_TOK || nc == 1) {
                 const FitqAct128* xq0 = xq + static_cast<int64_t>(ent_tok[ec]) * nb;
                 float acc_g = 0.0f, acc_u = 0.0f;
-                int lg_cur = stage_fitq_cg16_fast(base + static_cast<size_t>(j_base) * gu_row,
-                                                  min(8, nb) * BB, lane, sm_w[warp][0][0]);
-                int lu_cur = stage_fitq_cg16_fast(base + up_off + static_cast<size_t>(j_base) * gu_row,
-                                                  min(8, nb) * BB, lane, sm_w[warp][0][1]);
+                int lg_cur = stage_fitq_cg16_fast<true>(base + static_cast<size_t>(j_base) * gu_row,
+                                                        min(4, nb) * BB, lane, sm_w[warp][0][0]);
+                int lu_cur = stage_fitq_cg16_fast<true>(base + up_off + static_cast<size_t>(j_base) * gu_row,
+                                                        min(4, nb) * BB, lane, sm_w[warp][0][1]);
                 cp_async_commit();
 
                 int rw = 0, ch = 0;
@@ -523,19 +531,19 @@ fitq_gu_swiglu_ampere_kernel(const unsigned long long* __restrict__ grp_ptr, con
                 for (int step = 0; step < total_steps; ++step) {
                     const int cur = step & 1;
                     const int nxt = cur ^ 1;
-                    const int b0 = ch * 8;
-                    const int rem = min(8, nb - b0);
+                    const int b0 = ch * 4;
+                    const int rem = min(4, nb - b0);
                     int lg_nxt = 0, lu_nxt = 0;
                     if (step + 1 < total_steps) {
                         const int ch_n = (ch + 1 < nchunks) ? (ch + 1) : 0;
                         const int rw_n = (ch + 1 < nchunks) ? rw : (rw + 1);
-                        const int bn = ch_n * 8;
-                        const int rem_n = min(8, nb - bn);
+                        const int bn = ch_n * 4;
+                        const int rem_n = min(4, nb - bn);
                         const int jn = j_base + rw_n;
-                        lg_nxt = stage_fitq_cg16_fast(base + static_cast<size_t>(jn) * gu_row + static_cast<size_t>(bn) * BB,
-                                                      rem_n * BB, lane, sm_w[warp][nxt][0]);
-                        lu_nxt = stage_fitq_cg16_fast(base + up_off + static_cast<size_t>(jn) * gu_row + static_cast<size_t>(bn) * BB,
-                                                      rem_n * BB, lane, sm_w[warp][nxt][1]);
+                        lg_nxt = stage_fitq_cg16_fast<true>(base + static_cast<size_t>(jn) * gu_row + static_cast<size_t>(bn) * BB,
+                                                            rem_n * BB, lane, sm_w[warp][nxt][0]);
+                        lu_nxt = stage_fitq_cg16_fast<true>(base + up_off + static_cast<size_t>(jn) * gu_row + static_cast<size_t>(bn) * BB,
+                                                            rem_n * BB, lane, sm_w[warp][nxt][1]);
                         cp_async_commit();
                         cp_async_wait<1>();
                     } else {
@@ -543,51 +551,47 @@ fitq_gu_swiglu_ampere_kernel(const unsigned long long* __restrict__ grp_ptr, con
                     }
                     __syncwarp();
 
-#pragma unroll
-                    for (int bs = 0; bs < 8; bs += 4) {
-                        const int b_idx = bs + bi;
-                        float sc_g = 0.0f, sc_u = 0.0f;
-                        int32_t ig = 0, iu = 0;
-                        const FitqAct128* ax = nullptr;
-                        if (b_idx < rem) {
-                            ax = xq0 + (b0 + b_idx);
-                            const int4 xq4 = __ldg(reinterpret_cast<const int4*>(ax->qs) + sub);
-                            {
-                                const int boff = lg_cur + b_idx * BB;
-                                const int bw = boff >> 2;
-                                const bool odd = (boff & 2) != 0;
-                                sc_g = fitq_smem_d(sm_w[warp][cur][0], bw, odd);
-                                uint32_t q[4];
-                                decode_4steps_smem<FTYPE>(sm_w[warp][cur][0], bw, odd, sub, q);
-                                ig = dp4a_u8s8(q[0], xq4.x, 0);
-                                ig = dp4a_u8s8(q[1], xq4.y, ig);
-                                ig = dp4a_u8s8(q[2], xq4.z, ig);
-                                ig = dp4a_u8s8(q[3], xq4.w, ig);
-                            }
-                            {
-                                const int boff = lu_cur + b_idx * BB;
-                                const int bw = boff >> 2;
-                                const bool odd = (boff & 2) != 0;
-                                sc_u = fitq_smem_d(sm_w[warp][cur][1], bw, odd);
-                                uint32_t q[4];
-                                decode_4steps_smem<FTYPE>(sm_w[warp][cur][1], bw, odd, sub, q);
-                                iu = dp4a_u8s8(q[0], xq4.x, 0);
-                                iu = dp4a_u8s8(q[1], xq4.y, iu);
-                                iu = dp4a_u8s8(q[2], xq4.z, iu);
-                                iu = dp4a_u8s8(q[3], xq4.w, iu);
-                            }
+                    float sc_g = 0.0f, sc_u = 0.0f;
+                    int32_t ig = 0, iu = 0;
+                    const FitqAct128* ax = nullptr;
+                    if (bi < rem) {
+                        ax = xq0 + (b0 + bi);
+                        const int4 xq4 = __ldg(reinterpret_cast<const int4*>(ax->qs) + sub);
+                        {
+                            const int boff = lg_cur + bi * BB;
+                            const int bw = boff >> 2;
+                            const bool odd = (boff & 2) != 0;
+                            sc_g = fitq_smem_d(sm_w[warp][cur][0], bw, odd);
+                            uint32_t q[4];
+                            decode_4steps_smem<FTYPE>(sm_w[warp][cur][0], bw, odd, sub, q);
+                            ig = dp4a_u8s8(q[0], xq4.x, 0);
+                            ig = dp4a_u8s8(q[1], xq4.y, ig);
+                            ig = dp4a_u8s8(q[2], xq4.z, ig);
+                            ig = dp4a_u8s8(q[3], xq4.w, ig);
                         }
-                        ig += __shfl_xor_sync(0xFFFFFFFFu, ig, 1);
-                        ig += __shfl_xor_sync(0xFFFFFFFFu, ig, 2);
-                        ig += __shfl_xor_sync(0xFFFFFFFFu, ig, 4);
-                        iu += __shfl_xor_sync(0xFFFFFFFFu, iu, 1);
-                        iu += __shfl_xor_sync(0xFFFFFFFFu, iu, 2);
-                        iu += __shfl_xor_sync(0xFFFFFFFFu, iu, 4);
-                        if (b_idx < rem && sub == 0) {
-                            const float2 ss = __ldg(reinterpret_cast<const float2*>(&ax->scale));
-                            acc_g = __fmaf_rn(__fmaf_rn(-Tr::kCentre, ss.y, static_cast<float>(ig)), sc_g * ss.x, acc_g);
-                            acc_u = __fmaf_rn(__fmaf_rn(-Tr::kCentre, ss.y, static_cast<float>(iu)), sc_u * ss.x, acc_u);
+                        {
+                            const int boff = lu_cur + bi * BB;
+                            const int bw = boff >> 2;
+                            const bool odd = (boff & 2) != 0;
+                            sc_u = fitq_smem_d(sm_w[warp][cur][1], bw, odd);
+                            uint32_t q[4];
+                            decode_4steps_smem<FTYPE>(sm_w[warp][cur][1], bw, odd, sub, q);
+                            iu = dp4a_u8s8(q[0], xq4.x, 0);
+                            iu = dp4a_u8s8(q[1], xq4.y, iu);
+                            iu = dp4a_u8s8(q[2], xq4.z, iu);
+                            iu = dp4a_u8s8(q[3], xq4.w, iu);
                         }
+                    }
+                    ig += __shfl_xor_sync(0xFFFFFFFFu, ig, 1);
+                    ig += __shfl_xor_sync(0xFFFFFFFFu, ig, 2);
+                    ig += __shfl_xor_sync(0xFFFFFFFFu, ig, 4);
+                    iu += __shfl_xor_sync(0xFFFFFFFFu, iu, 1);
+                    iu += __shfl_xor_sync(0xFFFFFFFFu, iu, 2);
+                    iu += __shfl_xor_sync(0xFFFFFFFFu, iu, 4);
+                    if (bi < rem && sub == 0) {
+                        const float2 ss = __ldg(reinterpret_cast<const float2*>(&ax->scale));
+                        acc_g = __fmaf_rn(__fmaf_rn(-Tr::kCentre, ss.y, static_cast<float>(ig)), sc_g * ss.x, acc_g);
+                        acc_u = __fmaf_rn(__fmaf_rn(-Tr::kCentre, ss.y, static_cast<float>(iu)), sc_u * ss.x, acc_u);
                     }
                     __syncwarp();
                     if (ch + 1 == nchunks) {
@@ -616,10 +620,10 @@ fitq_gu_swiglu_ampere_kernel(const unsigned long long* __restrict__ grp_ptr, con
 #pragma unroll
                 for (int c = 0; c < GRP_NC_MAX; ++c) { acc_g[c] = 0.0f; acc_u[c] = 0.0f; }
 
-                int lg_cur = stage_fitq_cg16_fast(base + static_cast<size_t>(j_base) * gu_row,
-                                                  min(8, nb) * BB, lane, sm_w[warp][0][0]);
-                int lu_cur = stage_fitq_cg16_fast(base + up_off + static_cast<size_t>(j_base) * gu_row,
-                                                  min(8, nb) * BB, lane, sm_w[warp][0][1]);
+                int lg_cur = stage_fitq_cg16_fast<true>(base + static_cast<size_t>(j_base) * gu_row,
+                                                        min(4, nb) * BB, lane, sm_w[warp][0][0]);
+                int lu_cur = stage_fitq_cg16_fast<true>(base + up_off + static_cast<size_t>(j_base) * gu_row,
+                                                        min(4, nb) * BB, lane, sm_w[warp][0][1]);
                 cp_async_commit();
 
                 int rw = 0, ch = 0;
@@ -627,19 +631,19 @@ fitq_gu_swiglu_ampere_kernel(const unsigned long long* __restrict__ grp_ptr, con
                 for (int step = 0; step < total_steps; ++step) {
                     const int cur = step & 1;
                     const int nxt = cur ^ 1;
-                    const int b0 = ch * 8;
-                    const int rem = min(8, nb - b0);
+                    const int b0 = ch * 4;
+                    const int rem = min(4, nb - b0);
                     int lg_nxt = 0, lu_nxt = 0;
                     if (step + 1 < total_steps) {
                         const int ch_n = (ch + 1 < nchunks) ? (ch + 1) : 0;
                         const int rw_n = (ch + 1 < nchunks) ? rw : (rw + 1);
-                        const int bn = ch_n * 8;
-                        const int rem_n = min(8, nb - bn);
+                        const int bn = ch_n * 4;
+                        const int rem_n = min(4, nb - bn);
                         const int jn = j_base + rw_n;
-                        lg_nxt = stage_fitq_cg16_fast(base + static_cast<size_t>(jn) * gu_row + static_cast<size_t>(bn) * BB,
-                                                      rem_n * BB, lane, sm_w[warp][nxt][0]);
-                        lu_nxt = stage_fitq_cg16_fast(base + up_off + static_cast<size_t>(jn) * gu_row + static_cast<size_t>(bn) * BB,
-                                                      rem_n * BB, lane, sm_w[warp][nxt][1]);
+                        lg_nxt = stage_fitq_cg16_fast<true>(base + static_cast<size_t>(jn) * gu_row + static_cast<size_t>(bn) * BB,
+                                                            rem_n * BB, lane, sm_w[warp][nxt][0]);
+                        lu_nxt = stage_fitq_cg16_fast<true>(base + up_off + static_cast<size_t>(jn) * gu_row + static_cast<size_t>(bn) * BB,
+                                                            rem_n * BB, lane, sm_w[warp][nxt][1]);
                         cp_async_commit();
                         cp_async_wait<1>();
                     } else {
@@ -647,61 +651,57 @@ fitq_gu_swiglu_ampere_kernel(const unsigned long long* __restrict__ grp_ptr, con
                     }
                     __syncwarp();
 
-#pragma unroll 1
-                    for (int bs = 0; bs < 8; bs += 4) {
-                        const int b_idx = bs + bi;
-                        float sc_g = 0.0f, sc_u = 0.0f;
-                        int32_t ig[GRP_NC_MAX], iu[GRP_NC_MAX];
+                    float sc_g = 0.0f, sc_u = 0.0f;
+                    int32_t ig[GRP_NC_MAX], iu[GRP_NC_MAX];
 #pragma unroll
-                        for (int c = 0; c < GRP_NC_MAX; ++c) { ig[c] = 0; iu[c] = 0; }
-                        if (b_idx < rem) {
-                            uint32_t qg[4], qu[4];
-                            {
-                                const int boff = lg_cur + b_idx * BB;
-                                const int bw = boff >> 2;
-                                const bool odd = (boff & 2) != 0;
-                                sc_g = fitq_smem_d(sm_w[warp][cur][0], bw, odd);
-                                decode_4steps_smem<FTYPE>(sm_w[warp][cur][0], bw, odd, sub, qg);
-                            }
-                            {
-                                const int boff = lu_cur + b_idx * BB;
-                                const int bw = boff >> 2;
-                                const bool odd = (boff & 2) != 0;
-                                sc_u = fitq_smem_d(sm_w[warp][cur][1], bw, odd);
-                                decode_4steps_smem<FTYPE>(sm_w[warp][cur][1], bw, odd, sub, qu);
-                            }
-#pragma unroll
-                            for (int c = 0; c < GRP_NC_MAX; ++c) {
-                                if (c < nc) {
-                                    const FitqAct128* ax = xq + static_cast<int64_t>(toks[c]) * nb + (b0 + b_idx);
-                                    const int4 xq4 = __ldg(reinterpret_cast<const int4*>(ax->qs) + sub);
-                                    int32_t sg = dp4a_u8s8(qg[0], xq4.x, 0);
-                                    sg = dp4a_u8s8(qg[1], xq4.y, sg);
-                                    sg = dp4a_u8s8(qg[2], xq4.z, sg);
-                                    ig[c] = dp4a_u8s8(qg[3], xq4.w, sg);
-                                    int32_t su = dp4a_u8s8(qu[0], xq4.x, 0);
-                                    su = dp4a_u8s8(qu[1], xq4.y, su);
-                                    su = dp4a_u8s8(qu[2], xq4.z, su);
-                                    iu[c] = dp4a_u8s8(qu[3], xq4.w, su);
-                                }
-                            }
+                    for (int c = 0; c < GRP_NC_MAX; ++c) { ig[c] = 0; iu[c] = 0; }
+                    if (bi < rem) {
+                        uint32_t qg[4], qu[4];
+                        {
+                            const int boff = lg_cur + bi * BB;
+                            const int bw = boff >> 2;
+                            const bool odd = (boff & 2) != 0;
+                            sc_g = fitq_smem_d(sm_w[warp][cur][0], bw, odd);
+                            decode_4steps_smem<FTYPE>(sm_w[warp][cur][0], bw, odd, sub, qg);
+                        }
+                        {
+                            const int boff = lu_cur + bi * BB;
+                            const int bw = boff >> 2;
+                            const bool odd = (boff & 2) != 0;
+                            sc_u = fitq_smem_d(sm_w[warp][cur][1], bw, odd);
+                            decode_4steps_smem<FTYPE>(sm_w[warp][cur][1], bw, odd, sub, qu);
                         }
 #pragma unroll
                         for (int c = 0; c < GRP_NC_MAX; ++c) {
                             if (c < nc) {
-                                int32_t sg = ig[c], su = iu[c];
-                                sg += __shfl_xor_sync(0xFFFFFFFFu, sg, 1);
-                                sg += __shfl_xor_sync(0xFFFFFFFFu, sg, 2);
-                                sg += __shfl_xor_sync(0xFFFFFFFFu, sg, 4);
-                                su += __shfl_xor_sync(0xFFFFFFFFu, su, 1);
-                                su += __shfl_xor_sync(0xFFFFFFFFu, su, 2);
-                                su += __shfl_xor_sync(0xFFFFFFFFu, su, 4);
-                                if (b_idx < rem && sub == 0) {
-                                    const FitqAct128* ax = xq + static_cast<int64_t>(toks[c]) * nb + (b0 + b_idx);
-                                    const float2 ss = __ldg(reinterpret_cast<const float2*>(&ax->scale));
-                                    acc_g[c] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, ss.y, static_cast<float>(sg)), sc_g * ss.x, acc_g[c]);
-                                    acc_u[c] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, ss.y, static_cast<float>(su)), sc_u * ss.x, acc_u[c]);
-                                }
+                                const FitqAct128* ax = xq + static_cast<int64_t>(toks[c]) * nb + (b0 + bi);
+                                const int4 xq4 = __ldg(reinterpret_cast<const int4*>(ax->qs) + sub);
+                                int32_t sg = dp4a_u8s8(qg[0], xq4.x, 0);
+                                sg = dp4a_u8s8(qg[1], xq4.y, sg);
+                                sg = dp4a_u8s8(qg[2], xq4.z, sg);
+                                ig[c] = dp4a_u8s8(qg[3], xq4.w, sg);
+                                int32_t su = dp4a_u8s8(qu[0], xq4.x, 0);
+                                su = dp4a_u8s8(qu[1], xq4.y, su);
+                                su = dp4a_u8s8(qu[2], xq4.z, su);
+                                iu[c] = dp4a_u8s8(qu[3], xq4.w, su);
+                            }
+                        }
+                    }
+#pragma unroll
+                    for (int c = 0; c < GRP_NC_MAX; ++c) {
+                        if (c < nc) {
+                            int32_t sg = ig[c], su = iu[c];
+                            sg += __shfl_xor_sync(0xFFFFFFFFu, sg, 1);
+                            sg += __shfl_xor_sync(0xFFFFFFFFu, sg, 2);
+                            sg += __shfl_xor_sync(0xFFFFFFFFu, sg, 4);
+                            su += __shfl_xor_sync(0xFFFFFFFFu, su, 1);
+                            su += __shfl_xor_sync(0xFFFFFFFFu, su, 2);
+                            su += __shfl_xor_sync(0xFFFFFFFFu, su, 4);
+                            if (bi < rem && sub == 0) {
+                                const FitqAct128* ax = xq + static_cast<int64_t>(toks[c]) * nb + (b0 + bi);
+                                const float2 ss = __ldg(reinterpret_cast<const float2*>(&ax->scale));
+                                acc_g[c] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, ss.y, static_cast<float>(sg)), sc_g * ss.x, acc_g[c]);
+                                acc_u[c] = __fmaf_rn(__fmaf_rn(-Tr::kCentre, ss.y, static_cast<float>(su)), sc_u * ss.x, acc_u[c]);
                             }
                         }
                     }
@@ -1558,7 +1558,7 @@ void fitq_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
                 launch_down_ampere_v2<true, 4, true, 2>(L.d_type, gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq,
                                                         L.down_off, L.d_row, static_cast<int>(L.n_ff), static_cast<int>(L.n_embd), out);
             } else {
-                launch_down_ampere_v2<false, 2, true, 4>(L.d_type, gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq,
+                launch_down_ampere_v2<false, 4, true, 2>(L.d_type, gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq,
                                                          L.down_off, L.d_row, static_cast<int>(L.n_ff), static_cast<int>(L.n_embd), out);
             }
         } else {
