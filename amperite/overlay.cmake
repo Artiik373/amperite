@@ -27,8 +27,8 @@ function(amperite_apply)
       DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>")
   endif()
   # FITQ1 prompt experts: a member of the prefill's expert group, whose private header sits beside its sources
-  if(TARGET model_qwen4exp)
-    target_sources(model_qwen4exp PRIVATE ${AMPERITE_ROOT}/sm86/prefill/fitq1_prefill.cpp)
+  if(TARGET model_qwen4exp_prefill)
+    target_sources(model_qwen4exp_prefill PRIVATE ${AMPERITE_ROOT}/sm86/prefill/fitq1_prefill.cpp)
     set_source_files_properties(${AMPERITE_ROOT}/sm86/prefill/fitq1_prefill.cpp
       DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTIES INCLUDE_DIRECTORIES ${CMAKE_SOURCE_DIR}/src/models/qwen4exp/prefill)
   endif()

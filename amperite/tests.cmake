@@ -75,7 +75,7 @@ set_tests_properties(offload_overlays_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOU
 add_executable(fitq1_cpu_parity ${_amp_tests}/kernels/fitq1_cpu_parity.cpp)
 target_include_directories(fitq1_cpu_parity PRIVATE ${AMPERITE_ROOT}/sm86/include)
 target_link_libraries(fitq1_cpu_parity PRIVATE kernels_cpu)
-add_test(NAME fitq1_cpu_parity COMMAND fitq1_cpu_parity)
+basalt_cpu_test(NAME fitq1_cpu_parity COMMAND fitq1_cpu_parity)
 # needs the files of kernels/vision_int8_mmproj.py: not a ctest
 add_executable(vision_int8_parity ${_amp_tests}/kernels/vision_int8_parity.cpp)
 target_link_libraries(vision_int8_parity PRIVATE vision_core vision_cuda)

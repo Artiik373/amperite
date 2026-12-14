@@ -12,6 +12,7 @@ in `basalt` itself and in `basalt-bench`.
 | `gpu-mode` | `peer`, `split`, `tensor` | none; required when `gpu` names two or more cards, an error with one |
 | `gpu-share` | one positive number per card, in the order of `gpu` (`3,1`) | by the mode ([shares](#shares)); an error with one card |
 
+- `gpu-mode peer`: the main card runs every layer and each peer card helps it ([peer mode](#peer-mode)).
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
   GPU 0 is the main card. When `CUDA_VISIBLE_DEVICES` is set, the numbers count within its list.
 - Every card must be Ampere (sm_86); any other card stops the start with an error.

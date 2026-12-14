@@ -5,6 +5,9 @@ import os
 import sys
 import unittest
 
+# converter tests fork worker processes; a forked child that runs threaded BLAS can deadlock
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+
 # the guard: converter tests start worker processes, which import this script again on Windows
 if __name__ == "__main__":
     root = os.getcwd()
