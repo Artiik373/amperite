@@ -53,6 +53,9 @@ public:
     const TensorRef* find(const std::string& name) const;
     /// A required tensor of the given type and element count (ne product); null with `err` set otherwise.
     const TensorRef* need(const std::string& name, uint32_t type, int64_t elems, std::string& err) const;
+    /// A linear weight [rows][cols] held as int8 rows with fp16 row scales (`name`.scale): `w` gets the int8 values
+    /// as bf16, which is exact, and `scale` the rows' factors for the product's output.  False with `err` otherwise.
+    bool int8_rows(const std::string& name, int64_t rows, int64_t cols, uint16_t* w, float* scale, std::string& err) const;
 
 private:
     void* map_ = nullptr;

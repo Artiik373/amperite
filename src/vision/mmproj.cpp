@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
@@ -265,7 +266,7 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         r.name = t.name;
         r.type = t.type;
         r.ne = t.ne;
-        const size_t esz = t.type == 0 ? 4 : (t.type == 1 || t.type == 30) ? 2 : 0;
+        const size_t esz = t.type == 0 ? 4 : (t.type == 1 || t.type == 30) ? 2 : t.type == 24 ? 1 : 0;
         if (esz == 0) return fail("tensor " + t.name + " has an unsupported type " + std::to_string(t.type));
         uint64_t elems = 1;
         for (int64_t d : r.ne) {
@@ -295,6 +296,25 @@ const TensorRef* Mmproj::need(const std::string& name, uint32_t type, int64_t el
         return nullptr;
     }
     return t;
+}
+
+bool Mmproj::int8_rows(const std::string& name, int64_t rows, int64_t cols, uint16_t* w, float* scale, std::string& err) const {
+    const TensorRef* q = need(name, 24, rows * cols, err);
+    const TensorRef* s = q ? need(name + ".scale", 1, rows, err) : nullptr;
+    if (!s) return false;
+    for (int64_t i = 0; i < rows * cols; ++i) {
+        const float v = static_cast<const int8_t*>(q->data)[i];   // 8 significant bits: bf16 holds it exactly
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        w[i] = static_cast<uint16_t>(u >> 16);
+    }
+    for (int64_t r = 0; r < rows; ++r) {
+        const uint16_t h = static_cast<const uint16_t*>(s->data)[r];
+        const int e = (h >> 10) & 31, m = h & 1023;
+        const float v = e ? std::ldexp(static_cast<float>(1024 + m), e - 25) : std::ldexp(static_cast<float>(m), -24);
+        scale[r] = (h & 0x8000) ? -v : v;
+    }
+    return true;
 }
 
 }  // namespace basalt::vision

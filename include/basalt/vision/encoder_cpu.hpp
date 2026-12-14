@@ -37,6 +37,7 @@ private:
         const float *ln1w, *ln1b, *ln2w, *ln2b, *bqkv, *bo, *bup, *bdown;
         const uint16_t *wqkv, *wo, *wup, *wdown;
         const float *ls1 = nullptr, *ls2 = nullptr;   ///< the class-token tower's layer scales
+        const float *sqkv = nullptr, *so = nullptr, *sup = nullptr, *sdown = nullptr;   ///< row scales of int8 matrices
     };
     bool init_cls(const Mmproj& mp, std::string& err);
     const Mmproj* mp_ = nullptr;
@@ -60,6 +61,7 @@ private:
     std::vector<std::vector<uint16_t>> own_w_;
     std::vector<std::vector<float>> own_b_;
     const uint16_t *wm0_ = nullptr, *wm2_ = nullptr;
+    const float *sm0_ = nullptr, *sm2_ = nullptr;   ///< row scales of int8 projector matrices
 };
 
 }  // namespace basalt::vision

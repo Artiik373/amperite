@@ -647,6 +647,12 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
         raise S.ConvertError("config.json: the vision tower's activation or temporal patch differs from Qwen3-VL's")
 
     def put(gname, src, ty):
+        rows = ck.int8_rows(src) if ty == "BF16" and hasattr(ck, "int8_rows") else None
+        if rows:      # a matrix the source holds as int8 rows: kept, with its fp16 row scales
+            q, scale, shape = rows
+            w.add_raw(gname, list(reversed(shape)), "I8", q)
+            w.add_raw(gname + ".scale", [shape[0]], "F16", scale)
+            return
         x = ck.values(src)
         if ty == "BF16":
             u = x.astype(np.float32).view(np.uint32) >> 16

@@ -71,6 +71,10 @@ target_link_libraries(offload_overlays_test PRIVATE ${_gpu_runtime_target})
 basalt_gpu_test(NAME offload_overlays_test COMMAND offload_overlays_test)
 set_tests_properties(offload_overlays_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
+# needs the files of kernels/vision_int8_mmproj.py: not a ctest
+add_executable(vision_int8_parity ${_amp_tests}/kernels/vision_int8_parity.cpp)
+target_link_libraries(vision_int8_parity PRIVATE vision_core vision_cuda)
+
 # FITQ (types 58-63) codec conformance, CPU AVX2 vs scalar, GPU dequant + grouped experts + MMVQ parity & microbench
 add_executable(fitq_parity ${_amp_tests}/kernels/fitq_parity.cpp)
 target_include_directories(fitq_parity PRIVATE ${AMPERITE_ROOT}/sm86/include ${_gpu_include_directories})
