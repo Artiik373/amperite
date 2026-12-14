@@ -4,6 +4,8 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/hc_mean.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
@@ -198,7 +200,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the block drafter's taps of layer l - 1: layer l's block input (the hc read's mixed rows), what the drafter was
     // trained on
     for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
-        if (v_.df_layers_[k] + 1 == l)
+        if (v_.df_layers_[k] + 1 == l && v_.df_mean_)
+            basalt::kernels::hc_mean(Rt(0), (int) HC, N, n, v_.df_taps_ + k * N, v_.df_ld_, cs);
+        else if (v_.df_layers_[k] + 1 == l)
             cudaMemcpy2DAsync(v_.df_taps_ + k * N, (size_t) v_.df_ld_ * sizeof(float), v_.mixed_, (size_t) N * sizeof(float),
                               (size_t) N * sizeof(float), (size_t) n, cudaMemcpyDeviceToDevice, cs);
     if (gs_ring) {

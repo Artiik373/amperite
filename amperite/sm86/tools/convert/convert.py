@@ -2143,6 +2143,8 @@ def main():
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
                     "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
                          "that section in place of PACK's")
+    ap.add_argument("--tap-mean", action="store_true", help="with --drafter and --into: the drafter was trained on its "
+                    "target layers' outputs (the mean of the hyper-connection streams), not the next layers' inputs")
     ap.add_argument("--dmtp", metavar="DIR", help="with --into a qwen4exp pack: the DMTP block drafter (a DFlash2DraftModel over hyper-connections with the T1 conditioner: model.safetensors and config.json) stored whole as dmtp; the pack's model must be one a published draft exists for")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
@@ -2217,6 +2219,8 @@ def main():
     if a.into or a.roll_back or a.undo_dir:
         if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + bool(a.dmtp) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
             ap.error("--into takes --undo-dir and one of --dspark, --dfly, --drafter, --dmtp or --roll-back, and nothing else")
+        if a.tap_mean and not a.drafter:
+            ap.error("--tap-mean goes with --drafter")
         if a.drafter:
             from dflash2_attach import add_dflash2
             add_dflash2(a, source_record)

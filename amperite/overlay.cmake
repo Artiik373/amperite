@@ -19,7 +19,8 @@ function(amperite_apply)
   endforeach()
   # FITQ kernels (Amperite-only: CPU scalar + AVX2 in kernels_cpu, CUDA in kernels)
   if(TARGET kernels)
-    target_sources(kernels PRIVATE ${AMPERITE_ROOT}/sm86/kernels/cuda/fitq_kernels.cu)
+    target_sources(kernels PRIVATE ${AMPERITE_ROOT}/sm86/kernels/cuda/fitq_kernels.cu
+                                   ${AMPERITE_ROOT}/sm86/kernels/cuda/hc_mean.cu)
     set_source_files_properties(${AMPERITE_ROOT}/sm86/kernels/cuda/fitq_kernels.cu
       DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>")
   endif()

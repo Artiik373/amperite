@@ -7,7 +7,8 @@ Q8_0 (one FP16 scale per 32 values), the convolutions' kernel projections, the s
 stored.  The drafter only shapes drafts (each is verified exactly), so its rounding changes speed, never output.
 meta.dflash2 records each tensor's type, where it lies (offsets from the start of the section), and the settings the engine runs it by: the
 block width, the mask token, the target layers whose completed outputs it reads, the sliding window, the attention's
-causality and the selector's rank and candidates.  The embedding and the head are the target's.  No other section moves,
+causality and the selector's rank and candidates.  A tap is the next layer's block input; with --tap-mean (tap_mean) it
+is the target layer's output, the mean of its hyper-connection streams, for a drafter trained on that.  The embedding and the head are the target's.  No other section moves,
 and --roll-back restores the pack bit for bit.
 """
 from __future__ import annotations
@@ -182,6 +183,8 @@ def add_dflash2(a, source_record=None) -> None:
     vocab = len(kv["tokenizer.ggml.tokens"]) if isinstance(kv.get("tokenizer.ggml.tokens"), list) else int(kv.get("qwen4exp.vocab_size", 0))
     rec = dflash2_record(src, json.loads(cfg_path.read_text()), int(kv["qwen4exp.embedding_length"]), vocab,
                          int(kv["qwen4exp.block_count"]))
+    if a.tap_mean:
+        rec["tap_mean"] = True
     if source_record is not None:
         meta.setdefault("sources", []).append(source_record(src))
     with staged_file(pack.parent, ".dflash2-") as tmp:

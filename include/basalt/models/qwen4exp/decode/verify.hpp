@@ -479,7 +479,8 @@ public:
     /// The block drafter's taps: once the attention read of layer l + 1 has completed layer l (one of `layers`, slot k),
     /// the mean of each window row's streams goes to taps + r * ld + k * n_embd.  Set before the windows are captured.
     /// The last layer of `layers` (the model's last) reads the final norm's mix instead (the head's read).
-    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers) {
+    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers, bool mean = false) {
+        df_mean_ = mean;
         df_taps_ = taps;
         df_ld_ = ld;
         df_layers_ = std::move(layers);
@@ -582,6 +583,7 @@ private:
         std::chrono::steady_clock::time_point wait_t0, last_flush;
     } fl_;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
+    bool df_mean_ = false;       ///< a tap is the layer's output (its streams' mean), not the next layer's block input
     int64_t df_ld_ = 0;
     std::vector<int> df_layers_;
     cudaEvent_t wait_ev_ = nullptr;

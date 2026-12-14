@@ -99,6 +99,8 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
     c.theta = (float) th->num();
     c.eps = (float) eps->num();
     c.causal = causal->b;
+    const Json* mean = d->get("tap_mean");
+    c.tap_mean = mean != nullptr && mean->b;
     c.targets.clear();
     if (t->count != t->items.size()) { err = "dflash2: more target layers than the engine reads"; return false; }
     for (const Json& x : t->items) {
