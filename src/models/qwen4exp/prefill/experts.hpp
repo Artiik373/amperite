@@ -1,5 +1,6 @@
 #pragma once
 
+#include "basalt/kernels/fitq1_batch.hpp"
 #include "run.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -131,6 +132,9 @@ struct Prefill::Run::Chunk::Experts::Group {
     bool compute_mx8(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_mmq(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_fp16(size_t j, const uint8_t* blob_dev, int slot);
+    basalt::kernels::Fitq1Batch fq;   // fitq1_prefill.cpp
+    bool fitq1_compute(size_t j, const uint8_t* blob_dev, int slot);
+    void fitq1_flush();
     const uint8_t* resident_blob(size_t j);
     bool walk();
     void wait_issued(size_t k) { experts.wait_issued(k); }

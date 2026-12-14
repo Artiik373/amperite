@@ -31,6 +31,7 @@
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/ms_kernels.hpp"
+#include "basalt/kernels/fitq1_gpu.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "native_mmvq_wide.hpp"
@@ -3136,13 +3137,18 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {
-    return basalt::ms_tensor_type((uint32_t) ggml_type) || ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
+    return basalt::fitq1_tensor_type((uint32_t) ggml_type) || basalt::ms_tensor_type((uint32_t) ggml_type) || ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
            ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == kNativeI8Row;
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
+    if (basalt::fitq1_tensor_type((uint32_t) ggml_type)) {   // the record without its reorder tables
+        if (n_in <= 0 || n_in % 32 || n_out <= 0 || n_out % 16)
+            throw std::invalid_argument("native MMVQ: a FITQ1 matrix needs n_in in 32s and n_out in 16s");
+        return fitq1::record_bytes(ggml_type - basalt::kFitq1Type0, (std::size_t) n_out, (std::size_t) n_in);
+    }
     if (basalt::ms_tensor_type((uint32_t) ggml_type)) {   // per-row trellis records, then the input signs
         if (n_in <= 0 || n_in % 32 || n_out <= 0)
             throw std::invalid_argument("native MMVQ: an MS matrix needs n_in a positive multiple of 32");
@@ -3182,6 +3188,10 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+    if (basalt::fitq1_tensor_type((uint32_t) ggml_type)) {
+        fitq1_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        return;
+    }
     if (basalt::ms_tensor_type((uint32_t) ggml_type)) {
         ms_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         return;

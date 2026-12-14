@@ -20,14 +20,33 @@ function(amperite_apply)
   # FITQ kernels (Amperite-only: CPU scalar + AVX2 in kernels_cpu, CUDA in kernels)
   if(TARGET kernels)
     target_sources(kernels PRIVATE ${AMPERITE_ROOT}/sm86/kernels/cuda/fitq_kernels.cu
+                                   ${AMPERITE_ROOT}/sm86/kernels/cuda/fitq1_dense.cu
+                                   ${AMPERITE_ROOT}/sm86/kernels/cuda/fitq1_expert.cu
                                    ${AMPERITE_ROOT}/sm86/kernels/cuda/hc_mean.cu)
     set_source_files_properties(${AMPERITE_ROOT}/sm86/kernels/cuda/fitq_kernels.cu
       DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>")
   endif()
+  # FITQ1 prompt experts: a member of the prefill's expert group, whose private header sits beside its sources
+  if(TARGET model_qwen4exp)
+    target_sources(model_qwen4exp PRIVATE ${AMPERITE_ROOT}/sm86/prefill/fitq1_prefill.cpp)
+    set_source_files_properties(${AMPERITE_ROOT}/sm86/prefill/fitq1_prefill.cpp
+      DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTIES INCLUDE_DIRECTORIES ${CMAKE_SOURCE_DIR}/src/models/qwen4exp/prefill)
+  endif()
   if(TARGET kernels_cpu)
-    target_sources(kernels_cpu PRIVATE ${AMPERITE_ROOT}/sm86/kernels/cpu/fitq_cpu.cpp)
+    target_sources(kernels_cpu PRIVATE ${AMPERITE_ROOT}/sm86/kernels/cpu/fitq_cpu.cpp
+                                       ${AMPERITE_ROOT}/sm86/kernels/cpu/fitq1_cpu.cpp
+                                       ${AMPERITE_ROOT}/sm86/kernels/cpu/fitq_native.cpp)
     if(NOT BASALT_ARM64)
-      target_sources(kernels_cpu PRIVATE ${AMPERITE_ROOT}/sm86/kernels/cpu/fitq_avx2.cpp)
+      target_sources(kernels_cpu PRIVATE ${AMPERITE_ROOT}/sm86/kernels/cpu/fitq_avx2.cpp
+                                         ${AMPERITE_ROOT}/sm86/kernels/cpu/fitq_avx2_vnni.cpp)
+      set_source_files_properties(${AMPERITE_ROOT}/sm86/kernels/cpu/fitq_avx2_vnni.cpp
+        DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
+      target_sources(kernels_cpu PRIVATE ${AMPERITE_ROOT}/sm86/kernels/cpu/fitq1_avx2.cpp
+                                         ${AMPERITE_ROOT}/sm86/kernels/cpu/fitq1_avx2_vnni.cpp)
+      set_source_files_properties(${AMPERITE_ROOT}/sm86/kernels/cpu/fitq1_avx2.cpp
+        DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+      set_source_files_properties(${AMPERITE_ROOT}/sm86/kernels/cpu/fitq1_avx2_vnni.cpp
+        DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
       set_source_files_properties(${AMPERITE_ROOT}/sm86/kernels/cpu/fitq_avx2.cpp
         DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
     endif()

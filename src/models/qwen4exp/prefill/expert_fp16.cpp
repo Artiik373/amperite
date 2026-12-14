@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/ms_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -24,6 +25,7 @@ const uint8_t* Prefill::Run::Chunk::Experts::Group::resident_blob(size_t j) {
 
 bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* blob_dev, int slot) {
     const int32_t e = order[j];
+    if (lay.native && basalt::fitq1_tensor_type((uint32_t) lay.fmt[(size_t) l].gu_type)) return fitq1_compute(j, blob_dev, slot);
     const int q = (int) (j % DQ);
     if (m.dq_of[q] != (int) j) {
         // The ring buffer holds another expert: dequantize this one, and the resident experts after it whose ring

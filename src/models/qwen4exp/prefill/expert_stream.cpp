@@ -155,6 +155,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
         }
         release_to(m.g->n_expert);
     }
+    fitq1_flush();
     return true;
 }
 

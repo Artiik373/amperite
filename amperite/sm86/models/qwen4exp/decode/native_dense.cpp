@@ -5,6 +5,7 @@
 #include "basalt/core/weights.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/fitq1_gpu.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -42,8 +43,20 @@ bool eligible(const basalt::TensorInfo& tensor, bool include_ple_key) {
 // BF16 (type 30) projections are served as stored and read with fp32 activations; the rest through native_mmvq
 constexpr uint32_t kBf16 = 30;
 bool served_type(uint32_t t) { return t == kBf16 || basalt::kernels::native_mmvq_supported((int) t); }
-uint64_t served_bytes(uint32_t t, int n_in, int n_out) {
-    return t == kBf16 ? (uint64_t) n_in * (uint64_t) n_out * 2 : basalt::kernels::native_mmvq_weight_bytes((int) t, n_in, n_out);
+// A FITQ1 record's size is in its header (its reorder tables); `r` receives it.
+uint64_t served_bytes(const basalt::GgufFile& gguf, const basalt::TensorInfo& t,
+                      basalt::kernels::fitq1::Record* r = nullptr) {
+    const int n_in = (int) t.shape[0], n_out = (int) t.shape[1];
+    if (basalt::fitq1_tensor_type(t.type)) {
+        basalt::kernels::fitq1::Record local;
+        basalt::kernels::fitq1::Record& rec = r != nullptr ? *r : local;
+        if (!basalt::kernels::fitq1_read_head(gguf.path().c_str(), gguf.data_start() + t.offset, rec) ||
+            rec.code != (int) t.type - (int) basalt::kFitq1Type0 || rec.cols != n_in || rec.rows != n_out)
+            throw std::runtime_error("not a FITQ1 record: " + t.name);
+        return rec.bytes;
+    }
+    return t.type == kBf16 ? (uint64_t) n_in * (uint64_t) n_out * 2
+                           : basalt::kernels::native_mmvq_weight_bytes((int) t.type, n_in, n_out);
 }
 struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
 using DevicePtr = std::unique_ptr<void, DeviceFree>;
@@ -90,8 +103,7 @@ bool NativeDense::plan_bytes(const std::vector<std::string>& shards, bool includ
                 if (!served_type(tensor.type) || tensor.shape.size() != 2 ||
                     tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX || tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
-                out += served_bytes(tensor.type, (int) tensor.shape[0],
-                                                                 (int) tensor.shape[1]);
+                out += served_bytes(gguf, tensor);
             }
         }
         return true;
@@ -114,8 +126,7 @@ bool NativeDense::plan_bytes_by_layer(const std::vector<std::string>& shards, bo
                     tensor.shape.size() != 2 || tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX ||
                     tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
-                const uint64_t bytes = served_bytes(tensor.type, (int) tensor.shape[0],
-                                                                                 (int) tensor.shape[1]);
+                const uint64_t bytes = served_bytes(gguf, tensor);
                 const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
                 if (tensor.name.find("ple") == std::string::npos && l >= 0 && l < n_layers) per_layer[(size_t) l] += bytes;
                 else shared += bytes;
@@ -229,7 +240,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             const uint64_t payload = gguf.file_size() - gguf.data_start();
             for (const auto& tensor : gguf.tensors()) {
                 uint64_t bytes = 0;
-                if (basalt::exl3_tensor_type(tensor.type) || basalt::ms_tensor_type(tensor.type)) {   // trellis + signs
+                if (basalt::fitq1_tensor_type(tensor.type) || basalt::exl3_tensor_type(tensor.type) ||
+                    basalt::ms_tensor_type(tensor.type)) {   // trellis + signs
                     bytes = basalt::tensor_payload_bytes(tensor);
                     if (bytes == 0) { err = "native dense: invalid trellis geometry " + tensor.name; return false; }
                 } else {
@@ -279,7 +291,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
-                const auto bytes = served_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1);
+                basalt::kernels::fitq1::Record record;
+                const auto bytes = served_bytes(gguf, tensor, &record);
                 void* where = nullptr;
                 DevicePtr own;
                 if (slab_base != nullptr && slab_used + bytes <= slab_bytes) {
@@ -297,6 +310,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     err = "native dense upload " + tensor.name + ": no device memory";
                     return false;
                 }
+                if (basalt::fitq1_tensor_type(tensor.type)) basalt::kernels::fitq1_register(where, record);
                 LoadItem it;
                 it.file = file_plan.file(gguf.path());
                 it.off = gguf.data_start() + tensor.offset;

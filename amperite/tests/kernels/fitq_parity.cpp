@@ -260,6 +260,32 @@ bool test_cpu_and_gpu_experts(cudaStream_t st) {
             cpu::fitq_gu_rows_avx2(f, exp1, x_ptrs, 1, ff1_p, 0, static_cast<int>(c.FF));
             cpu::fitq_down_rows_avx2(f, exp1, h1_p, 1, out1_p, 0, static_cast<int>(c.H));
 
+            // The engine's path (prepared once, then row parts; VNNI where the CPU has it) is bit-equal to AVX2.
+            std::vector<float> ff_p(ff_a.size()), out_p(out_a.size());
+            std::vector<std::vector<uint8_t>> px(kTok, std::vector<uint8_t>(cpu::fitq_prep_bytes(c.H))),
+                ph(kTok, std::vector<uint8_t>(cpu::fitq_prep_bytes(c.FF)));
+            const void* pxp[kTok];
+            const void* php[kTok];
+            float* ffp[kTok];
+            float* outp[kTok];
+            for (int t = 0; t < kTok; ++t) {
+                cpu::fitq_prep(x_ptrs[t], c.H, px[t].data());
+                pxp[t] = px[t].data();
+                php[t] = ph[t].data();
+                ffp[t] = ff_p.data() + static_cast<size_t>(t * c.FF);
+                outp[t] = out_p.data() + static_cast<size_t>(t * c.H);
+            }
+            for (int r = 0; r < c.FF; r += 13)
+                cpu::fitq_gu_rows_prepped(f, exp1, pxp, kTok, ffp, r, static_cast<int>((std::min<int64_t>)(r + 13, c.FF)));
+            for (int t = 0; t < kTok; ++t) cpu::fitq_prep(ffp[t], c.FF, ph[t].data());
+            for (int r = 0; r < c.H; r += 97)
+                cpu::fitq_down_rows_prepped(f, exp1, php, kTok, outp, r, static_cast<int>((std::min<int64_t>)(r + 97, c.H)));
+            if (std::memcmp(ff_p.data(), ff_a.data(), ff_a.size() * sizeof(float)) != 0 ||
+                std::memcmp(out_p.data(), out_a.data(), out_a.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "FAIL CPU prepared path %s: differs from AVX2\n", c.label);
+                return false;
+            }
+
             const double err_cpu = rel_l2(out_a, out_s);
             const bool bit_inv = (std::memcmp(out_a1.data(), out_a.data(), static_cast<size_t>(c.H) * sizeof(float)) == 0);
             if (err_cpu > 1e-4 || !bit_inv) {
@@ -521,19 +547,40 @@ void run_cpu_microbench() {
             fcp[t] = fp[t];
             op[t] = out.data() + static_cast<size_t>(t * c.H);
         }
+        std::vector<std::vector<uint8_t>> hq(static_cast<size_t>(c.T), std::vector<uint8_t>(f.h_bytes));
         cpu::native_gu_rows(f, blob.data(), xp.data(), c.T, fp.data(), 0, static_cast<int>(c.FF));
-        cpu::native_down_rows(f, blob.data(), fcp.data(), c.T, op.data(), 0, static_cast<int>(c.H));
-        constexpr int kIters = 20;
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < kIters; ++it) {
-            cpu::native_gu_rows(f, blob.data(), xp.data(), c.T, fp.data(), 0, static_cast<int>(c.FF));
-            cpu::native_down_rows(f, blob.data(), fcp.data(), c.T, op.data(), 0, static_cast<int>(c.H));
+        for (int t = 0; t < c.T; ++t) {
+            cpu::native_quant_h(f, fp[t], hq[t].data());
+            fcp[t] = hq[t].data();
         }
-        const auto t1 = std::chrono::steady_clock::now();
-        const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kIters;
-        const double gbps = (static_cast<double>(L.bytes) / 1e9) / (us * 1e-6);
-        std::printf("[BENCH-CPU] %-32s %.1f us/expert (%.2f MB -> %.2f GB/s 1-thread)\n",
-                    c.name, us, static_cast<double>(L.bytes) / 1e6, gbps);
+        cpu::native_down_rows(f, blob.data(), fcp.data(), c.T, op.data(), 0, static_cast<int>(c.H));
+        // Whole-expert calls, then the pool's task sizes (its per-task overhead shows only here).
+        for (const bool tasks : {false, true}) {
+            const int gstep = static_cast<int>(tasks ? 16 : c.FF), dstep = static_cast<int>(tasks ? 96 : c.H);
+            constexpr int kIters = 20;
+            const auto t0 = std::chrono::steady_clock::now();
+            std::vector<std::vector<uint8_t>> px(static_cast<size_t>(c.T),
+                                                 std::vector<uint8_t>(cpu::fitq_prep_bytes(c.H)));
+            std::vector<const void*> pxp(static_cast<size_t>(c.T));
+            for (int it = 0; it < kIters; ++it) {
+                for (int t = 0; t < c.T; ++t) {
+                    cpu::fitq_prep(static_cast<const float*>(xp[t]), c.H, px[t].data());
+                    pxp[t] = px[t].data();
+                }
+                for (int r = 0; r < static_cast<int>(c.FF); r += gstep)
+                    cpu::fitq_gu_rows_prepped(f, blob.data(), pxp.data(), c.T, fp.data(), r,
+                                              std::min(r + gstep, static_cast<int>(c.FF)));
+                for (int t = 0; t < c.T; ++t) cpu::native_quant_h(f, fp[t], hq[t].data());
+                for (int r = 0; r < static_cast<int>(c.H); r += dstep)
+                    cpu::native_down_rows(f, blob.data(), fcp.data(), c.T, op.data(), r,
+                                          std::min(r + dstep, static_cast<int>(c.H)));
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kIters;
+            const double gbps = (static_cast<double>(L.bytes) / 1e9) / (us * 1e-6);
+            std::printf("[BENCH-CPU] %-32s %-5s %.1f us/expert (%.2f GB/s 1-thread)\n",
+                        c.name, tasks ? "tasks" : "whole", us, gbps);
+        }
     }
 }
 

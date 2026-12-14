@@ -122,6 +122,11 @@ From an EXL3 checkpoint (--sections-from with --exl3)
                      its codes and its one scale; the drafter keeps its BF16 tensors and its block-FP8 experts as F8_B128
                      rows; the vision tower, metadata and tokenizer come from DIR. No draft vocabulary.
 
+A FITQ 1.0 .fitq model (Qwen4-35B-A3B), every stored value kept
+    python3 tools/convert/convert.py --fitq MODEL.fitq --checkpoint DIR --drafter-from PACK.basalt --out MODEL.basalt [--name NAME] [--workers N] [--force]
+  DIR holds the source model's config, generation_config, preprocessor_config and tokenizer files; the MTP and DFlash2
+  sections come from PACK, a pack of the same model (fitq_checkpoint.py).
+
 Qwen4 routed experts as MXFP8 (a qwen4exp pack spliced)
     python3 tools/convert/convert.py --splice BASE.basalt --experts-mxfp8 LAYERS --checkpoint DIR --out MODEL.basalt [--workers N] [--force]
   BASE is a qwen4exp pack built from DIR, a BF16 checkpoint. The routed experts of LAYERS (0-39 for every layer of
@@ -2160,7 +2165,21 @@ def main():
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
+    ap.add_argument("--fitq", metavar="FILE",
+                    help="a FITQ 1.0 .fitq model: with --checkpoint (the source model's config and tokenizer files) and "
+                         "--drafter-from, a whole qwen4exp pack")
+    ap.add_argument("--drafter-from", metavar="PACK.basalt", help="with --fitq: the pack whose MTP and DFlash2 sections to take")
     a = ap.parse_args()
+    if a.fitq or a.drafter_from:
+        if not (a.fitq and a.drafter_from and a.checkpoint and a.out):
+            ap.error("--fitq needs --checkpoint, --drafter-from and --out")
+        extra = [k for k, v in vars(a).items() if v not in (None, False, ap.get_default(k))
+                 and k not in ("fitq", "drafter_from", "checkpoint", "out", "name", "workers", "force")]
+        if extra:
+            ap.error("--fitq takes only --checkpoint, --drafter-from, --out, --name, --workers and --force")
+        import fitq_checkpoint
+        fitq_checkpoint.build(a, Job, fingerprint, model_license, die)
+        return
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k

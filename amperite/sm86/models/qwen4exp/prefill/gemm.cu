@@ -5,6 +5,7 @@
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/ms_kernels.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/kernels/fitq1_gpu.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -692,6 +693,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                   int64_t ldy, float beta) {
     if (ldy <= 0) ldy = N;
     if (ggml_type == 30) { bf16_x16(X, (const uint16_t*) W_blocks, Y, T, N, K, ldy, beta); return; }
+    if (basalt::fitq1_tensor_type((uint32_t) ggml_type)) {
+        if (beta != 0.0f) { basalt::log::error("basalt", "prefill gemm: FITQ1 does not accumulate"); std::exit(1); }
+        fitq1_product(X, W_blocks, Y, nullptr, T, N, K, ldy);
+        return;
+    }
     if (basalt::ms_tensor_type((uint32_t) ggml_type)) {   // the signs follow all N rows: the dequantizer needs N
         int64_t rows = scratch_elems_ / K;
         if (rows <= 0) { basalt::log::error("basalt", "prefill gemm: scratch too small for K=%lld", (long long) K); std::exit(1); }
@@ -821,10 +827,41 @@ __global__ void swiglu_pair_f16_kernel(const uint16_t* __restrict__ g, const uin
 unsigned blocks_of(int64_t n) { return (unsigned) ((n + 255) / 256); }
 }  // namespace
 
+// FITQ1: the record's int8 products of the FP16 rows, the rotated activations in the scratch.  Y: FP32 rows, or (null)
+// BF16 rows through the FP32 buffer, as many tokens at a time as it holds.
+void Gemm::fitq1_product(const uint16_t* X, const void* W, float* Y, uint16_t* Yb, int64_t T, int64_t N, int64_t K,
+                         int64_t ldy) {
+    if (T <= 0 || N <= 0) return;
+    const basalt::kernels::Fitq1Dense& m = basalt::kernels::fitq1_dense_of(W);
+    const int64_t bytes = scratch_ == nullptr ? 0 : scratch_elems_ * 2;
+    int64_t tb = std::min<int64_t>(T, (bytes - 16) / (K + 8));
+    if (Y == nullptr) tb = std::min(tb, nat_ == nullptr ? 0 : nat_elems_ / N);
+    if (m.rows != N || m.cols != K || tb <= 0) {
+        basalt::log::error("basalt", "prefill gemm: no buffer for a FITQ1 product of %lld x %lld", (long long) N, (long long) K);
+        std::exit(1);
+    }
+    int8_t* a = reinterpret_cast<int8_t*>(scratch_);
+    const size_t acts = (static_cast<size_t>(tb) * K + 15) & ~size_t(15);
+    float* scale = reinterpret_cast<float*>(a + acts);
+    int32_t* sum = reinterpret_cast<int32_t*>(scale + tb);
+    for (int64_t t0 = 0; t0 < T; t0 += tb) {
+        const int64_t n = std::min(tb, T - t0);
+        basalt::kernels::fitq1_prep_gpu(m, X + t0 * K, K, (int) n, a, scale, sum, stream_);
+        float* out = Y != nullptr ? Y + t0 * ldy : nat_;
+        basalt::kernels::fitq1_dense_gpu(m, a, scale, sum, out, Y != nullptr ? ldy : N, (int) n, stream_);
+        if (Y == nullptr)
+            narrow_bf16_kernel<<<blocks_of(n * N), 256, 0, (cudaStream_t) stream_>>>(nat_, Yb + t0 * ldy, n, N, ldy);
+    }
+}
+
 void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
                        int64_t ldy) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
+    if (basalt::fitq1_tensor_type((uint32_t) ggml_type)) {
+        fitq1_product(X, W_blocks, nullptr, Y, T, N, K, ldy);
+        return;
+    }
     if (ggml_type == 30) {   // BF16 rows as stored: the FP32 products in the bound buffer, then narrowed
         if (nat_ == nullptr || nat_elems_ < N) {
             basalt::log::error("basalt", "prefill gemm: no buffer for a BF16 product of %lld x %lld", (long long) N, (long long) K);

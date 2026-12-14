@@ -6,6 +6,7 @@
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/fitq_native.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 
 #include <algorithm>
@@ -682,6 +683,7 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
     }
     float* ff[MAXT];
     for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
+    if (fitq_native_gu_shared(jf, j.blob, j.nact, j.nt, ff, r0, r1, fused_[(size_t) e].fitq_x_state, sb.fitq_x)) return;
     native_gu_rows(jf, j.blob, j.nact, j.nt, ff, r0, r1);
 }
 
@@ -873,6 +875,7 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     for (int e = 0; e < nb; ++e) {
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
+        fused_[(size_t) e].fitq_x_state.store(0, std::memory_order_relaxed);
         if (f.ms_k != 0) fused_[(size_t) e].ms_gu_ready.store(0, std::memory_order_relaxed);
     }
     return nb * (fused_gu_parts_ + fused_d_parts_);

@@ -34,6 +34,7 @@
 #include "basalt/artifact/gguf_split.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/mapped_file.hpp"
+#include "basalt/kernels/fitq1_blob.hpp"
 
 namespace basalt {
 
@@ -61,6 +62,11 @@ inline int ms_hadamard_block(uint64_t n_in) {
     return b;
 }
 
+// FITQ 1.0 .fitq matrices (types 140..147: t2, t2p5, t3, t3p5, t4, t5, t6, plain8).  Not block formats: the tensor is one
+// self-describing matrix record (basalt/kernels/fitq1_blob.hpp).
+inline constexpr int kFitq1Type0 = 140;
+inline bool fitq1_tensor_type(uint32_t t) { return t >= 140 && t <= 147; }
+
 // FITQ (Fewest-Instruction Trellis Quantization) self-contained 128-element superblock codecs (types 58..63).
 inline bool fitq_tensor_type(uint32_t t) { return t >= 58 && t <= 63; }
 inline int fitq_block_bytes(uint32_t t) {
@@ -76,6 +82,7 @@ inline int fitq_block_bytes(uint32_t t) {
 }
 
 inline const char* ggml_type_name(uint32_t t) {
+    if (fitq1_tensor_type(t)) return "FITQ1";
     if (exl3_tensor_type(t)) return "EXL3";
     switch (t) {
     case 0:
@@ -718,6 +725,11 @@ private:
 // Bytes of a tensor's payload from its shape and block geometry; 0 when the type is unknown, a row is not whole
 // blocks, or the count overflows.
 inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
+    if (fitq1_tensor_type(t.type)) {   // [n_in, n_out]: the record without its reorder tables, which its header names
+        if (t.shape.size() != 2 || t.shape[0] == 0 || t.shape[1] == 0 || t.shape[0] % 32 || t.shape[1] % 16 ||
+            t.shape[0] > (1u << 20) || t.shape[1] > (1u << 24)) return 0;
+        return kernels::fitq1::record_bytes((int) (t.type - kFitq1Type0), t.shape[1], t.shape[0]);
+    }
     if (exl3_tensor_type(t.type)) {   // K, N whole 128-blocks (the Hadamard transform's size)
         if (t.shape.size() != 2 || t.shape[0] == 0 || t.shape[1] == 0 || t.shape[0] % 128 || t.shape[1] % 128) return 0;
         const uint64_t k = t.shape[0], n = t.shape[1], w = (uint64_t) (t.type - 96) * 8;

@@ -516,3 +516,113 @@ ported_from = "0d61bea7"
 path = "src/models/qwen4exp/kernels/dense_sk_q8.cu"
 kind = "patch"   # upstream gates the wide Q8_0 projections at sm_90; they use sm_80 instructions only, and dense_tc launches them
 ported_from = "0d61bea7"
+
+[[file]]
+path = "include/basalt/kernels/cpu/pool.hpp"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "include/basalt/models/qwen4exp/decode/verify.hpp"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "include/basalt/models/qwen4exp/prefill/prefill.hpp"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "include/basalt/vision/encoder_cpu.hpp"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "include/basalt/vision/mmproj.hpp"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "src/kernels/cpu/native_expert.cpp"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "src/kernels/cpu/pool.cpp"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "src/kernels/cuda/native_mmvq.cu"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "src/models/qwen4exp/decode/mtp/context.cpp"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "src/models/qwen4exp/decode/mtp/head.cpp"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "src/models/qwen4exp/load/engine_run.cpp"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "src/models/qwen4exp/prefill/expert_fp16.cpp"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "src/models/qwen4exp/prefill/expert_stream.cpp"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "src/models/qwen4exp/prefill/experts.hpp"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "src/models/qwen4exp/prefill/layer.cpp"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "src/models/qwen4exp/serve/verify.cpp"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "src/vision/encoder_cpu.cpp"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "src/vision/encoder_cuda.cu"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "src/vision/mmproj.cpp"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "tools/convert/checkpoint_qwen35.py"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "tools/convert/dflash2_attach.py"
+kind = "patch"
+ported_from = "0d61bea7"
+
+[[file]]
+path = "tools/gguf_reader.py"
+kind = "patch"
+ported_from = "0d61bea7"

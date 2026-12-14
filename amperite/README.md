@@ -33,3 +33,8 @@ exist only in Amperite stay in their own directories.
 The sync never runs on its own: start it from the Actions tab (Run workflow) or run `amperite/sync.sh` locally. CI does not run on a pull request opened with the
 default token; add a repository secret `SYNC_TOKEN` (a personal access token with contents and pull-requests write) so
 the sync branch is built and tested before you merge it.
+
+## Docs
+
+Amperite-only features are documented in [docs/](docs/), not in the Basalt pages:
+[FITQ packs](docs/fitq.md), [DFlash 2 on Qwen3.8-Flash-Next](docs/dflash2-flash-next.md).

@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
+#include "basalt/kernels/fitq1_gpu.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 
@@ -15,7 +16,10 @@ namespace {
 // through its map instead of a copy; the leading rows of these three are screened through a 2-bit copy where its
 // kernels cover the head's width
 constexpr int kI8Head = -1;   // NativeHead::type() of an int8 head (head_i8)
-bool draft_ctx_rows(int head_type) { return head_type == 13 || head_type == GGML_Q8_0 || head_type == kI8Head; }
+bool draft_ctx_rows(int head_type) {
+    return head_type == 13 || head_type == GGML_Q8_0 || head_type == kI8Head ||
+           basalt::fitq1_tensor_type((uint32_t) head_type);
+}
 // (a Q8_0 head only at the width its 2-bit copy and its mapped-row kernels are built for, 2560; at others its rows are
 // copied, read back from the bit planes when the head is in them)
 bool q80_planed(int64_t n_in) { return n_in == 2560 && basalt::kernels::q80p_supported((int) n_in, 1); }
@@ -218,13 +222,16 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             // a vocabulary row of the native head, or of a trellis head's Q8_0 copy
             const int64_t row_bytes = trellis ? (int64_t) q80_row_bytes(g_->n_embd) : (int64_t) head->row_bytes();
             const bool mapped = draft_rows_mapped(head->type(), g_->n_embd);
+            const bool record = basalt::fitq1_tensor_type((uint32_t) head->type());   // the subset is a record of its own
+            const size_t copy_bytes = record ? basalt::kernels::fitq1_sub_bytes(head->weights(), n_dvocab_)
+                                             : (size_t) (n_dvocab_ * row_bytes);
             if (cudaMalloc((void**) &dvocab_, map.size() * 4) != cudaSuccess ||
-                (!mapped && cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * row_bytes)) != cudaSuccess) ||
+                (!mapped && cudaMalloc((void**) &dhead_, copy_bytes) != cudaSuccess) ||
                 (n_xcap_ > 0 && cudaMalloc((void**) &dxids_, (size_t) n_xcap_ * 4) != cudaSuccess)) {
                 err = "mtp: the draft head does not fit";
                 // the map, the copy unless mapped, the context rows' ids and the leading rows' 2-bit copy
                 uint64_t need = map.size() * 4 + (uint64_t) n_xcap_ * 4;
-                if (!mapped) need += (uint64_t) (n_dvocab_ * row_bytes);
+                if (!mapped) need += (uint64_t) copy_bytes;
                 if (draft_proxy(head->type(), g_->n_embd))
                     need += basalt::kernels::q5k_proxy_bytes(n_base + n_xcap_) +
                             basalt::kernels::q5k_proxy_scratch_bytes(n_base + n_xcap_);
@@ -248,15 +255,18 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                         return false;
                     }
                     dhead_type_ = GGML_Q8_0;
+                } else if (record) {
+                    basalt::kernels::fitq1_sub_build(head->weights(), dhead_, n_dvocab_);
+                    basalt::kernels::fitq1_sub_rows(head->weights(), dhead_, dvocab_, 0, n_dvocab_, nullptr);
                 } else
                 basalt::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_,
                                              nullptr);
                 if (head->planes()) basalt::kernels::q80p_unpack(dhead_, (int) g_->n_embd, n_dvocab_, nullptr);   // Q8_0 rows
                 cudaDeviceSynchronize();
                 basalt::core::device_copy(dvocab_, map.data(), map.size() * 4, cudaMemcpyHostToDevice);
-                vram_ += (uint64_t) (n_dvocab_ * row_bytes) + map.size() * 4 + (uint64_t) n_xcap_ * 4;
+                vram_ += (uint64_t) copy_bytes + map.size() * 4 + (uint64_t) n_xcap_ * 4;
                 basalt::log::info("basalt mtp", "draft head over %lld tokens (%.1f MiB)", (long long) n_dvocab_,
-                             (double) (n_dvocab_ * row_bytes) / 1048576.0);
+                             (double) copy_bytes / 1048576.0);
                 if (q4) {   // the subset's rows in Q4_0, scored in their place
                     const size_t nb = (size_t) n_dvocab_ * (size_t) (g_->n_embd / 32);
                     if (cudaMalloc((void**) &q4_, nb * 18) != cudaSuccess) {

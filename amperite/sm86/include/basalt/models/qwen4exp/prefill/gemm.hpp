@@ -143,6 +143,8 @@ private:
     prefill::q8::Segment q8_planes(const void* W_blocks, int64_t r0, int64_t n, int64_t K, float* Y, int64_t ldy);
     void* i8_act_ = nullptr;      ///< the activations' int8 plane (bind_i8)
     size_t i8_act_bytes_ = 0;
+    void fitq1_product(const uint16_t* X, const void* W, float* Y, uint16_t* Yb, int64_t T, int64_t N, int64_t K,
+                       int64_t ldy);
 
     void* handle_ = nullptr;
     void* lt_ = nullptr;          ///< off the main card: the cublasLt handle the main card's algorithms run through

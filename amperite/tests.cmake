@@ -71,9 +71,28 @@ target_link_libraries(offload_overlays_test PRIVATE ${_gpu_runtime_target})
 basalt_gpu_test(NAME offload_overlays_test COMMAND offload_overlays_test)
 set_tests_properties(offload_overlays_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
+# FITQ 1.0 .fitq CPU kernels: specification vectors, ISA parity, microbench
+add_executable(fitq1_cpu_parity ${_amp_tests}/kernels/fitq1_cpu_parity.cpp)
+target_include_directories(fitq1_cpu_parity PRIVATE ${AMPERITE_ROOT}/sm86/include)
+target_link_libraries(fitq1_cpu_parity PRIVATE kernels_cpu)
+add_test(NAME fitq1_cpu_parity COMMAND fitq1_cpu_parity)
 # needs the files of kernels/vision_int8_mmproj.py: not a ctest
 add_executable(vision_int8_parity ${_amp_tests}/kernels/vision_int8_parity.cpp)
 target_link_libraries(vision_int8_parity PRIVATE vision_core vision_cuda)
+# needs converted experts from a .fitq file: not a ctest
+add_executable(fitq1_expert_check ${_amp_tests}/kernels/fitq1_expert_check.cpp)
+target_include_directories(fitq1_expert_check PRIVATE ${AMPERITE_ROOT}/sm86/include)
+target_link_libraries(fitq1_expert_check PRIVATE kernels_cpu)
+add_executable(fitq1_dense_parity ${_amp_tests}/kernels/fitq1_dense_parity.cpp)
+target_include_directories(fitq1_dense_parity PRIVATE ${AMPERITE_ROOT}/sm86/include ${_gpu_include_directories})
+target_link_libraries(fitq1_dense_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+basalt_gpu_test(NAME fitq1_dense_parity COMMAND fitq1_dense_parity)
+set_tests_properties(fitq1_dense_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+add_executable(fitq1_expert_parity ${_amp_tests}/kernels/fitq1_expert_parity.cpp)
+target_include_directories(fitq1_expert_parity PRIVATE ${AMPERITE_ROOT}/sm86/include ${_gpu_include_directories})
+target_link_libraries(fitq1_expert_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+basalt_gpu_test(NAME fitq1_expert_parity COMMAND fitq1_expert_parity)
+set_tests_properties(fitq1_expert_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
 
 # FITQ (types 58-63) codec conformance, CPU AVX2 vs scalar, GPU dequant + grouped experts + MMVQ parity & microbench
 add_executable(fitq_parity ${_amp_tests}/kernels/fitq_parity.cpp)

@@ -8,6 +8,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/prompt_stage.hpp"
 #include "basalt/core/shipped_profiles.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -360,6 +361,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                                           basalt::ggml_type_name((uint32_t) dt), basalt::ggml_type_name((uint32_t) ut));
                             return fatal_start_error(msg);
                         }
+                    } else if (basalt::fitq1_tensor_type((uint32_t) f.gu_type)) {   // each record names its own code
+                        if (!basalt::kernels::native_expert_supported(gt, dt, f.n_embd, f.n_ff, ut))
+                            return fatal_start_error("a FITQ1 layer's experts must all be FITQ1");
                     } else if (gt != f.gu_type || dt != f.d_type || ut != f.up_type ||
                                lay.blob_size(l, e) != lay.blob_bytes(l)) {
                         char msg[224];

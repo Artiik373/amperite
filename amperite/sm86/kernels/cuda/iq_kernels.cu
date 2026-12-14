@@ -7,6 +7,8 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/fitq_kernels.hpp"
+#include "basalt/kernels/fitq1_blob.hpp"
+#include "basalt/kernels/fitq1_gpu.hpp"
 #include "basalt/kernels/ms_kernels.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -3849,6 +3851,9 @@ void native_expert_act_rows(const cpu::NativeFmt& f, const float* x, int64_t row
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) noexcept {
+    if (basalt::fitq1_tensor_type((uint32_t) gu_type) || basalt::fitq1_tensor_type((uint32_t) d_type))
+        return basalt::fitq1_tensor_type((uint32_t) gu_type) && basalt::fitq1_tensor_type((uint32_t) d_type) &&
+               (up_type < 0 || up_type == gu_type) && n_embd > 0 && n_ff > 0 && n_embd % 128 == 0 && n_ff % 128 == 0;
     if (fitq::is_fitq(gu_type) || fitq::is_fitq(d_type) || (up_type >= 0 && fitq::is_fitq(up_type)))
         return fitq_expert_supported(gu_type, d_type, n_embd, n_ff, up_type);
     if (basalt::ms_expert_type((uint32_t) gu_type) || basalt::ms_expert_type((uint32_t) d_type))
@@ -3882,6 +3887,12 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     L.d_type = d_type;
     L.n_embd = n_embd;
     L.n_ff = n_ff;
+    if (basalt::fitq1_tensor_type((uint32_t) gu_type)) {   // two self-describing records: the kernels read them
+        namespace fq1 = basalt::kernels::fitq1;
+        L.down_off = fq1::record_bytes(gu_type - basalt::kFitq1Type0, 2 * (size_t) n_ff, (size_t) n_embd);
+        L.bytes = L.down_off + fq1::record_bytes(d_type - basalt::kFitq1Type0, (size_t) n_embd, (size_t) n_ff);
+        return L;
+    }
     if (basalt::ms_expert_type((uint32_t) gu_type)) {   // three MS payloads: rows, then the input signs
         // a mixed layer: the widest K's geometry, and the slot holds the blob's head too
         const bool mix = basalt::ms_mix_type((uint32_t) gu_type);
@@ -3926,6 +3937,7 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 }
 
 size_t native_expert_scratch_bytes(const NativeExpertLayout& L, int64_t cap) {
+    if (basalt::fitq1_tensor_type((uint32_t) L.gu_type)) return fitq1_expert_scratch_bytes(cap, L.n_embd, L.n_ff);
     if (fitq::is_fitq(L.gu_type)) return fitq_expert_scratch_bytes(cap, L.n_embd, L.n_ff);
     if (exl3_family(L.gu_type)) return exl3_expert_scratch_bytes(cap, L.n_embd, L.n_ff);
     return native_expert_scratch_bytes(cap, L.n_ff);
@@ -4122,6 +4134,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
+    if (basalt::fitq1_tensor_type((uint32_t) L.gu_type)) {   // x_q8_1 holds the tokens' float rows
+        if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f) {
+            basalt::log::error("basalt", "native_expert_grouped: FITQ1 has no GELU gate or softcap");
+            std::exit(1);
+        }
+        fitq1_expert_grouped(L.n_embd, L.n_ff, L.swiglu_limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups,
+                             cap_entries, (const float*) x_q8_1, scratch, out, stream, grid_groups);
+        return;
+    }
     if (fitq::is_fitq(L.gu_type)) {   // x_q8_1 holds the tokens' float rows (native_expert_act_rows)
         fitq_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
                             (const float*) x_q8_1, scratch, out, stream, grid_groups, L.swiglu_limit);
@@ -4154,6 +4175,11 @@ void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_lim
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                    const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                                    void* scratch, float* out, void* stream, int64_t grid_groups) {
+    if (basalt::fitq1_tensor_type((uint32_t) L.gu_type)) {
+        fitq1_expert_grouped(L.n_embd, L.n_ff, swiglu_limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups,
+                             cap_entries, (const float*) x_q8_1, scratch, out, stream, grid_groups);
+        return;
+    }
     if (fitq::is_fitq(L.gu_type)) {
         fitq_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
                             (const float*) x_q8_1, scratch, out, stream, grid_groups, swiglu_limit);

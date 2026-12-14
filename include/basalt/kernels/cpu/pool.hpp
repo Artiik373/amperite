@@ -266,6 +266,7 @@ private:
         MsAct ms_au[MAXT];
         MsAct ms_ad[MAXT];
         bool ms_same_u = false;
+        std::vector<uint8_t> fitq_x;   // FITQ: the tokens' activations, prepared once and read by every gate/up part
     };
     const NativeFmt* nfmt_ = nullptr;
     // run_split_multi_native's one batch per layer (mode 8): per expert, the gate/up parts left to do and whether its
@@ -274,6 +275,7 @@ private:
         std::atomic<int> gu_left{0};
         std::atomic<int> ready{0};
         std::atomic<int> ms_gu_ready{0};
+        std::atomic<int> fitq_x_state{0};   // 0 to prepare, 1 being prepared, 2 ready
     };
     std::unique_ptr<FusedExpert[]> fused_;
     // split_by_groups: the groups, each worker's, each logical processor's (-1: none), and per group the head of its

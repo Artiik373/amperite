@@ -93,27 +93,55 @@ inline void rot128_quant_i16_avx2(const float* src, int16_t* qdst, float& scale_
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(qdst + 8 * i), q16);
     }
     qsum_out = static_cast<float>(hsum8_i32(qs));
-}
-
-void prepare_x_avx2(const float* const* x, int nt, int ncols, int16_t* x_q, float* x_scale, float* x_qsum) {
-    const int nb = ncols / 128;
-    for (int r = 0; r < nt; ++r) {
-        const float* xt = x[r];
-        int16_t* xq = x_q + static_cast<size_t>(r) * static_cast<size_t>(ncols);
-        float* xsc = x_scale + static_cast<size_t>(r) * static_cast<size_t>(nb);
-        float* xqs = x_qsum + static_cast<size_t>(r) * static_cast<size_t>(nb);
-        for (int b = 0; b < nb; ++b) {
-            rot128_quant_i16_avx2(xt + static_cast<size_t>(b) * 128, xq + static_cast<size_t>(b) * 128, xsc[b], xqs[b]);
-        }
+    // Each 32 values are stored as the 16 even then the 16 odd ones: the dot takes the weight bytes that way with a
+    // mask and a shift, no cross-lane unpack.
+    const __m256i split = _mm256_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15,
+                                           0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
+    for (int g = 0; g < 4; ++g) {
+        __m256i* q = reinterpret_cast<__m256i*>(qdst + 32 * g);
+        const __m256i a = _mm256_permute4x64_epi64(_mm256_shuffle_epi8(_mm256_loadu_si256(q), split), 0xD8);
+        const __m256i b = _mm256_permute4x64_epi64(_mm256_shuffle_epi8(_mm256_loadu_si256(q + 1), split), 0xD8);
+        _mm256_storeu_si256(q, _mm256_permute2x128_si256(a, b, 0x20));
+        _mm256_storeu_si256(q + 1, _mm256_permute2x128_si256(a, b, 0x31));
     }
 }
 
+// 16 bytes in both lanes, one load.
+inline __m256i bcast128(const uint8_t* p) {
+    return _mm256_castps_si256(_mm256_broadcast_ps(reinterpret_cast<const __m128*>(p)));
+}
+
+// acc + the int16 products of a and b summed in pairs.
+inline __m256i add_madd(__m256i acc, __m256i a, __m256i b) {
+#if defined(BASALT_FITQ_VNNI)
+    return _mm256_dpwssd_avx_epi32(acc, a, b);
+#else
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(a, b));
+#endif
+}
+
+// One token's prepared activation: n int16 rotated values, then a scale and a sum for each 128-block.
+struct PrepX {
+    const int16_t* q;
+    const float* scale;
+    const float* qsum;
+};
+
+inline PrepX prep_view(const void* p, int ncols) {
+    const int16_t* q = static_cast<const int16_t*>(p);
+    const float* s = reinterpret_cast<const float*>(q + ncols);
+    return {q, s, s + ncols / 128};
+}
+
 template <int TYPE, int T>
-inline void dot_row_avx2(const uint8_t* row, int nb, const int16_t* x_q, int ncols, const float* x_scale,
-                         const float* x_qsum, float out[T]) {
+inline void dot_row_avx2(const uint8_t* row, int nb, const PrepX* x, float out[T]) {
     using Tr = fitq::Traits<TYPE>;
-    float sum_f[T];
-    for (int r = 0; r < T; ++r) sum_f[r] = 0.0f;
+    __m256 sum_v[T];
+    float centre[T];
+    for (int r = 0; r < T; ++r) {
+        sum_v[r] = _mm256_setzero_ps();
+        centre[r] = 0.0f;
+    }
 
     const __m256i vK_syav = _mm256_setr_epi32(
         static_cast<int>(0x229C08B7u), static_cast<int>(0x1721C301u), static_cast<int>(0x1CBE79B1u), static_cast<int>(0xEF93FDEDu),
@@ -188,6 +216,13 @@ inline void dot_row_avx2(const uint8_t* row, int nb, const int16_t* x_q, int nco
         _mm256_setr_epi32(18, 12, 6, 32, 26, 20, 14, 8),
         _mm256_setr_epi32(2, 28, 22, 16, 10, 4, 30, 24),
     };
+    const __m256i fine_idx[4] = {
+        _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1),
+        _mm256_setr_epi32(2, 2, 2, 2, 3, 3, 3, 3),
+        _mm256_setr_epi32(4, 4, 4, 4, 5, 5, 5, 5),
+        _mm256_setr_epi32(6, 6, 6, 6, 7, 7, 7, 7),
+    };
+    (void) fine_idx;
     // T5 fine-bit SIMD unpack tables: 3 words (u0, u1, u2) -> 8 x 3-bit lanes.
     const __m256i t5_p0 = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 0, 1);
     const __m256i t5_s0 = _mm256_setr_epi32(0, 3, 0, 3, 0, 3, 6, 7);
@@ -211,6 +246,13 @@ inline void dot_row_avx2(const uint8_t* row, int nb, const int16_t* x_q, int nco
             vw_all = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 2));
         }
 
+        __m256i fine_all = _mm256_setzero_si256();   // T3P5 and T4: the block's eight f=2 words
+        if constexpr (TYPE == fitq::kFITQ_T3P5) {
+            fine_all = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 26));
+        } else if constexpr (TYPE == fitq::kFITQ_T4) {
+            fine_all = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 34));
+        }
+
         __m256i acc[T];
         for (int r = 0; r < T; ++r) acc[r] = _mm256_setzero_si256();
 
@@ -231,9 +273,7 @@ inline void dot_row_avx2(const uint8_t* row, int nb, const int16_t* x_q, int nco
                     const __m256i v15 = _mm256_sub_epi32(_mm256_slli_epi32(vAh, 4), vAh);
                     const __m256i vcv = _mm256_add_epi32(_mm256_sub_epi32(vA, v15), _mm256_and_si256(vB, v0F));
                     if constexpr (TYPE == fitq::kFITQ_T4) {
-                        const int wf0 = static_cast<int>(rd32_u(blk + 34 + 8 * j));
-                        const int wf1 = static_cast<int>(rd32_u(blk + 34 + 8 * j + 4));
-                        const __m256i vwf = _mm256_setr_epi32(wf0, wf0, wf0, wf0, wf1, wf1, wf1, wf1);
+                        const __m256i vwf = _mm256_permutevar8x32_epi32(fine_all, fine_idx[j]);
                         const __m256i vfv = _mm256_and_si256(_mm256_srlv_epi32(vwf, vsh_f2), v03);
                         vq = _mm256_add_epi32(vcv, _mm256_slli_epi32(vfv, 2));
                     } else {
@@ -262,21 +302,16 @@ inline void dot_row_avx2(const uint8_t* row, int nb, const int16_t* x_q, int nco
                 const __m256i vAh = _mm256_and_si256(_mm256_srli_epi32(vA, 4), v0F);
                 const __m256i v15 = _mm256_sub_epi32(_mm256_slli_epi32(vAh, 4), vAh);
                 const __m256i vcv = _mm256_sub_epi32(vA, v15);
-                const int wf0 = static_cast<int>(rd32_u(blk + 26 + 8 * j));
-                const int wf1 = static_cast<int>(rd32_u(blk + 26 + 8 * j + 4));
-                const __m256i vwf = _mm256_setr_epi32(wf0, wf0, wf0, wf0, wf1, wf1, wf1, wf1);
+                const __m256i vwf = _mm256_permutevar8x32_epi32(fine_all, fine_idx[j]);
                 const __m256i vfv = _mm256_and_si256(_mm256_srlv_epi32(vwf, vsh_f2), v03);
                 vq = _mm256_add_epi32(vcv, _mm256_slli_epi32(vfv, 2));
             } else if constexpr (TYPE == fitq::kFITQ_T3) {
-                __m128i w4;
+                __m256i vw;   // words 3j-1 .. 3j+2 of the ring, in both lanes
                 if (j == 0) {
-                    const __m128i lo4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
-                    const __m128i hi4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 34));
-                    w4 = _mm_alignr_epi8(lo4, hi4, 12);
+                    vw = _mm256_alignr_epi8(bcast128(blk + 2), bcast128(blk + 34), 12);
                 } else {
-                    w4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2 + 4 * (3 * j - 1)));
+                    vw = bcast128(blk + 2 + 4 * (3 * j - 1));
                 }
-                const __m256i vw = _mm256_broadcastsi128_si256(w4);
                 const __m256i vx_hi = _mm256_permutevar8x32_epi32(vw, t3_wi);
                 const __m256i vx_lo = _mm256_permutevar8x32_epi32(vw, t3_wn);
                 const __m256i vx = _mm256_or_si256(_mm256_sllv_epi32(vx_hi, t3_shl), _mm256_srlv_epi32(vx_lo, t3_shr));
@@ -306,37 +341,39 @@ inline void dot_row_avx2(const uint8_t* row, int nb, const int16_t* x_q, int nco
                 vq = _mm256_add_epi32(_mm256_add_epi32(_mm256_slli_epi32(vm, 4), vm), vr1);
             }
 
-            const __m128i lo = _mm256_castsi256_si128(vq);
-            const __m128i hi = _mm256_extracti128_si256(vq, 1);
-            const __m256i w0 = _mm256_cvtepu8_epi16(lo);
-            const __m256i w1 = _mm256_cvtepu8_epi16(hi);
+            const __m256i w0 = _mm256_and_si256(vq, _mm256_set1_epi16(0x00FF));   // the even weights
+            const __m256i w1 = _mm256_srli_epi16(vq, 8);                             // the odd ones
             const int xoff = b * 128 + j * 32;
             for (int r = 0; r < T; ++r) {
-                const int16_t* xr = x_q + static_cast<size_t>(r) * static_cast<size_t>(ncols) + xoff;
-                const __m256i p0 = _mm256_madd_epi16(w0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xr)));
-                const __m256i p1 = _mm256_madd_epi16(w1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xr + 16)));
-                acc[r] = _mm256_add_epi32(acc[r], _mm256_add_epi32(p0, p1));
+                const int16_t* xr = x[r].q + xoff;
+                acc[r] = add_madd(acc[r], w0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xr)));
+                acc[r] = add_madd(acc[r], w1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xr + 16)));
             }
         }
+        // sum over blocks of d*s*(acc - centre*qsum): the lanes stay apart until the row ends.
         for (int r = 0; r < T; ++r) {
-            const size_t bi = static_cast<size_t>(r) * static_cast<size_t>(nb) + static_cast<size_t>(b);
-            const float dot_b = static_cast<float>(hsum8_i32(acc[r])) - Tr::kCentre * x_qsum[bi];
-            sum_f[r] += (d * x_scale[bi]) * dot_b;
+            const float w = d * x[r].scale[b];
+            sum_v[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[r]), _mm256_set1_ps(w), sum_v[r]);
+            centre[r] += w * x[r].qsum[b];
         }
     }
-    for (int r = 0; r < T; ++r) out[r] = sum_f[r];
+    for (int r = 0; r < T; ++r) {
+        __m128 v = _mm_add_ps(_mm256_castps256_ps128(sum_v[r]), _mm256_extractf128_ps(sum_v[r], 1));
+        v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+        v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 1));
+        out[r] = _mm_cvtss_f32(v) - Tr::kCentre * centre[r];
+    }
 }
 
 template <int T>
-inline void dot_row_dispatch(int type, const uint8_t* row, int nb, const int16_t* x_q, int ncols,
-                             const float* x_scale, const float* x_qsum, float out[T]) {
+inline void dot_row_dispatch(int type, const uint8_t* row, int nb, const PrepX* x, float out[T]) {
     switch (type) {
-    case fitq::kFITQ_T2:   dot_row_avx2<fitq::kFITQ_T2, T>(row, nb, x_q, ncols, x_scale, x_qsum, out); break;
-    case fitq::kFITQ_T2P5: dot_row_avx2<fitq::kFITQ_T2P5, T>(row, nb, x_q, ncols, x_scale, x_qsum, out); break;
-    case fitq::kFITQ_T3:   dot_row_avx2<fitq::kFITQ_T3, T>(row, nb, x_q, ncols, x_scale, x_qsum, out); break;
-    case fitq::kFITQ_T3P5: dot_row_avx2<fitq::kFITQ_T3P5, T>(row, nb, x_q, ncols, x_scale, x_qsum, out); break;
-    case fitq::kFITQ_T4:   dot_row_avx2<fitq::kFITQ_T4, T>(row, nb, x_q, ncols, x_scale, x_qsum, out); break;
-    case fitq::kFITQ_T5:   dot_row_avx2<fitq::kFITQ_T5, T>(row, nb, x_q, ncols, x_scale, x_qsum, out); break;
+    case fitq::kFITQ_T2:   dot_row_avx2<fitq::kFITQ_T2, T>(row, nb, x, out); break;
+    case fitq::kFITQ_T2P5: dot_row_avx2<fitq::kFITQ_T2P5, T>(row, nb, x, out); break;
+    case fitq::kFITQ_T3:   dot_row_avx2<fitq::kFITQ_T3, T>(row, nb, x, out); break;
+    case fitq::kFITQ_T3P5: dot_row_avx2<fitq::kFITQ_T3P5, T>(row, nb, x, out); break;
+    case fitq::kFITQ_T4:   dot_row_avx2<fitq::kFITQ_T4, T>(row, nb, x, out); break;
+    case fitq::kFITQ_T5:   dot_row_avx2<fitq::kFITQ_T5, T>(row, nb, x, out); break;
     default:
         basalt::log::error("basalt", "fitq_avx2: unsupported type %d", type);
         std::exit(1);
@@ -344,10 +381,8 @@ inline void dot_row_dispatch(int type, const uint8_t* row, int nb, const int16_t
 }
 
 template <int T>
-void gu_chunk_avx2(const NativeFmt& f, const uint8_t* blob, const int16_t* x_q, const float* x_scale,
-                   const float* x_qsum, float* const* ff, int r0, int r1) {
-    const int ncols = static_cast<int>(f.n_embd);
-    const int nb = ncols / 128;
+void gu_chunk_avx2(const NativeFmt& f, const uint8_t* blob, const PrepX* x, float* const* ff, int r0, int r1) {
+    const int nb = static_cast<int>(f.n_embd) / 128;
     const SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu};
     float gv[T], uv[T];
     for (int r = r0; r < r1; ++r) {
@@ -355,76 +390,73 @@ void gu_chunk_avx2(const NativeFmt& f, const uint8_t* blob, const int16_t* x_q, 
             pf_bytes(blob + static_cast<size_t>(r + 2) * f.gu_row, f.gu_row);
             pf_bytes(blob + f.up_off + static_cast<size_t>(r + 2) * f.up_row, f.up_row);
         }
-        dot_row_dispatch<T>(f.gu_type, blob + static_cast<size_t>(r) * f.gu_row, nb, x_q, ncols, x_scale, x_qsum, gv);
-        dot_row_dispatch<T>(f.up_type, blob + f.up_off + static_cast<size_t>(r) * f.up_row, nb, x_q, ncols, x_scale, x_qsum, uv);
+        dot_row_dispatch<T>(f.gu_type, blob + static_cast<size_t>(r) * f.gu_row, nb, x, gv);
+        dot_row_dispatch<T>(f.up_type, blob + f.up_off + static_cast<size_t>(r) * f.up_row, nb, x, uv);
         for (int t = 0; t < T; ++t) ff[t][r] = swiglu(glu, gv[t], uv[t]);
     }
 }
 
 template <int T>
-void down_chunk_avx2(const NativeFmt& f, const uint8_t* blob, const int16_t* h_q, const float* h_scale,
-                     const float* h_qsum, float* const* out, int r0, int r1) {
-    const int ncols = static_cast<int>(f.n_ff);
-    const int nb = ncols / 128;
+void down_chunk_avx2(const NativeFmt& f, const uint8_t* blob, const PrepX* h, float* const* out, int r0, int r1) {
+    const int nb = static_cast<int>(f.n_ff) / 128;
     const uint8_t* base = blob + f.down_off;
     float dv[T];
     for (int r = r0; r < r1; ++r) {
         if (r + 2 < r1) pf_bytes(base + static_cast<size_t>(r + 2) * f.d_row, f.d_row);
-        dot_row_dispatch<T>(f.d_type, base + static_cast<size_t>(r) * f.d_row, nb, h_q, ncols, h_scale, h_qsum, dv);
+        dot_row_dispatch<T>(f.d_type, base + static_cast<size_t>(r) * f.d_row, nb, h, dv);
         for (int t = 0; t < T; ++t) out[t][r] = dv[t];
     }
 }
 
 }  // namespace
 
-void fitq_gu_rows_avx2(const NativeFmt& f, const uint8_t* blob, const float* const* act, int nt, float* const* ff,
-                       int r0, int r1) {
-    if (nt <= 0 || r0 >= r1) return;
-    const int ncols = static_cast<int>(f.n_embd);
-    const int nb = ncols / 128;
-    thread_local std::vector<int16_t> x_q;
-    thread_local std::vector<float> x_scale, x_qsum;
+#if !defined(BASALT_FITQ_VNNI)
+#define BASALT_FITQ_EXPORT(name) name
+
+void fitq_prep_avx2(const float* x, int64_t n, void* dst) {
+    int16_t* q = static_cast<int16_t*>(dst);
+    float* scale = reinterpret_cast<float*>(q + n);
+    float* qsum = scale + n / 128;
+    for (int64_t b = 0; b < n / 128; ++b) rot128_quant_i16_avx2(x + b * 128, q + b * 128, scale[b], qsum[b]);
+}
+#endif
+
+void BASALT_FITQ_EXPORT(fitq_gu_rows_prepped_avx2)(const NativeFmt& f, const uint8_t* blob, const void* const* xp,
+                                                   int nt, float* const* ff, int r0, int r1) {
+    if (r0 >= r1) return;
+    PrepX x[8];
     for (int t0 = 0; t0 < nt; t0 += 8) {
         const int tn = (nt - t0 < 8) ? (nt - t0) : 8;
-        x_q.resize(static_cast<size_t>(tn) * static_cast<size_t>(ncols));
-        x_scale.resize(static_cast<size_t>(tn) * static_cast<size_t>(nb));
-        x_qsum.resize(static_cast<size_t>(tn) * static_cast<size_t>(nb));
-        prepare_x_avx2(act + t0, tn, ncols, x_q.data(), x_scale.data(), x_qsum.data());
+        for (int t = 0; t < tn; ++t) x[t] = prep_view(xp[t0 + t], static_cast<int>(f.n_embd));
         switch (tn) {
-        case 1: gu_chunk_avx2<1>(f, blob, x_q.data(), x_scale.data(), x_qsum.data(), ff + t0, r0, r1); break;
-        case 2: gu_chunk_avx2<2>(f, blob, x_q.data(), x_scale.data(), x_qsum.data(), ff + t0, r0, r1); break;
-        case 3: gu_chunk_avx2<3>(f, blob, x_q.data(), x_scale.data(), x_qsum.data(), ff + t0, r0, r1); break;
-        case 4: gu_chunk_avx2<4>(f, blob, x_q.data(), x_scale.data(), x_qsum.data(), ff + t0, r0, r1); break;
-        case 5: gu_chunk_avx2<5>(f, blob, x_q.data(), x_scale.data(), x_qsum.data(), ff + t0, r0, r1); break;
-        case 6: gu_chunk_avx2<6>(f, blob, x_q.data(), x_scale.data(), x_qsum.data(), ff + t0, r0, r1); break;
-        case 7: gu_chunk_avx2<7>(f, blob, x_q.data(), x_scale.data(), x_qsum.data(), ff + t0, r0, r1); break;
-        default: gu_chunk_avx2<8>(f, blob, x_q.data(), x_scale.data(), x_qsum.data(), ff + t0, r0, r1); break;
+        case 1: gu_chunk_avx2<1>(f, blob, x, ff + t0, r0, r1); break;
+        case 2: gu_chunk_avx2<2>(f, blob, x, ff + t0, r0, r1); break;
+        case 3: gu_chunk_avx2<3>(f, blob, x, ff + t0, r0, r1); break;
+        case 4: gu_chunk_avx2<4>(f, blob, x, ff + t0, r0, r1); break;
+        case 5: gu_chunk_avx2<5>(f, blob, x, ff + t0, r0, r1); break;
+        case 6: gu_chunk_avx2<6>(f, blob, x, ff + t0, r0, r1); break;
+        case 7: gu_chunk_avx2<7>(f, blob, x, ff + t0, r0, r1); break;
+        default: gu_chunk_avx2<8>(f, blob, x, ff + t0, r0, r1); break;
         }
     }
 }
 
-void fitq_down_rows_avx2(const NativeFmt& f, const uint8_t* blob, const float* const* h, int nt, float* const* out,
-                         int r0, int r1) {
-    if (nt <= 0 || r0 >= r1) return;
-    const int ncols = static_cast<int>(f.n_ff);
-    const int nb = ncols / 128;
-    thread_local std::vector<int16_t> h_q;
-    thread_local std::vector<float> h_scale, h_qsum;
+void BASALT_FITQ_EXPORT(fitq_down_rows_prepped_avx2)(const NativeFmt& f, const uint8_t* blob, const void* const* hp,
+                                                     int nt, float* const* out, int r0, int r1) {
+    if (r0 >= r1) return;
+    PrepX h[8];
     for (int t0 = 0; t0 < nt; t0 += 8) {
         const int tn = (nt - t0 < 8) ? (nt - t0) : 8;
-        h_q.resize(static_cast<size_t>(tn) * static_cast<size_t>(ncols));
-        h_scale.resize(static_cast<size_t>(tn) * static_cast<size_t>(nb));
-        h_qsum.resize(static_cast<size_t>(tn) * static_cast<size_t>(nb));
-        prepare_x_avx2(h + t0, tn, ncols, h_q.data(), h_scale.data(), h_qsum.data());
+        for (int t = 0; t < tn; ++t) h[t] = prep_view(hp[t0 + t], static_cast<int>(f.n_ff));
         switch (tn) {
-        case 1: down_chunk_avx2<1>(f, blob, h_q.data(), h_scale.data(), h_qsum.data(), out + t0, r0, r1); break;
-        case 2: down_chunk_avx2<2>(f, blob, h_q.data(), h_scale.data(), h_qsum.data(), out + t0, r0, r1); break;
-        case 3: down_chunk_avx2<3>(f, blob, h_q.data(), h_scale.data(), h_qsum.data(), out + t0, r0, r1); break;
-        case 4: down_chunk_avx2<4>(f, blob, h_q.data(), h_scale.data(), h_qsum.data(), out + t0, r0, r1); break;
-        case 5: down_chunk_avx2<5>(f, blob, h_q.data(), h_scale.data(), h_qsum.data(), out + t0, r0, r1); break;
-        case 6: down_chunk_avx2<6>(f, blob, h_q.data(), h_scale.data(), h_qsum.data(), out + t0, r0, r1); break;
-        case 7: down_chunk_avx2<7>(f, blob, h_q.data(), h_scale.data(), h_qsum.data(), out + t0, r0, r1); break;
-        default: down_chunk_avx2<8>(f, blob, h_q.data(), h_scale.data(), h_qsum.data(), out + t0, r0, r1); break;
+        case 1: down_chunk_avx2<1>(f, blob, h, out + t0, r0, r1); break;
+        case 2: down_chunk_avx2<2>(f, blob, h, out + t0, r0, r1); break;
+        case 3: down_chunk_avx2<3>(f, blob, h, out + t0, r0, r1); break;
+        case 4: down_chunk_avx2<4>(f, blob, h, out + t0, r0, r1); break;
+        case 5: down_chunk_avx2<5>(f, blob, h, out + t0, r0, r1); break;
+        case 6: down_chunk_avx2<6>(f, blob, h, out + t0, r0, r1); break;
+        case 7: down_chunk_avx2<7>(f, blob, h, out + t0, r0, r1); break;
+        default: down_chunk_avx2<8>(f, blob, h, out + t0, r0, r1); break;
         }
     }
 }

@@ -6,6 +6,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/fitq1_gpu.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
@@ -25,8 +26,20 @@ namespace {
 constexpr int kBf16 = 30;
 // a head the engine reads as stored: BF16 rows (read with fp32 activations) or native_mmvq blocks
 bool head_type_ok(int t) { return t == kBf16 || basalt::kernels::native_mmvq_supported(t); }
-uint64_t head_bytes(int t, int n_in, int n_out) {
-    return t == kBf16 ? (uint64_t) n_in * (uint64_t) n_out * 2 : basalt::kernels::native_mmvq_weight_bytes(t, n_in, n_out);
+// A FITQ1 record's size is in its header (its reorder tables); `r` receives it.
+uint64_t head_bytes(const basalt::GgufFile& gguf, const basalt::TensorInfo& t,
+                    basalt::kernels::fitq1::Record* r = nullptr) {
+    const int n_in = (int) t.shape[0], n_out = (int) t.shape[1];
+    if (basalt::fitq1_tensor_type(t.type)) {
+        basalt::kernels::fitq1::Record local;
+        basalt::kernels::fitq1::Record& rec = r != nullptr ? *r : local;
+        if (!basalt::kernels::fitq1_read_head(gguf.path().c_str(), gguf.data_start() + t.offset, rec) ||
+            rec.code != (int) t.type - (int) basalt::kFitq1Type0 || rec.cols != n_in || rec.rows != n_out)
+            throw std::runtime_error("not a FITQ1 record: " + t.name);
+        return rec.bytes;
+    }
+    return t.type == kBf16 ? (uint64_t) n_in * (uint64_t) n_out * 2
+                           : basalt::kernels::native_mmvq_weight_bytes((int) t.type, n_in, n_out);
 }
 }  // namespace
 
@@ -50,12 +63,13 @@ bool NativeHead::plan_bytes(const std::vector<std::string>& shards, const ModelF
     }
     try {
         const basalt::GgufModel model(shards);
-        const basalt::TensorInfo* tensor = model.find("output.weight");
+        size_t shard = 0;
+        const basalt::TensorInfo* tensor = model.find("output.weight", &shard);
         if (!tensor || !head_type_ok((int) tensor->type) || tensor->shape.size() != 2) {
             err = "native head: expected a natively supported output.weight";
             return false;
         }
-        out = head_bytes((int) tensor->type, (int) tensor->shape[0], (int) tensor->shape[1]);
+        out = head_bytes(model.shard(shard), *tensor);
         if (tensor->type == 14 && basalt::kernels::q6k_vhead_supported((int) tensor->shape[0], (int) tensor->shape[1], 1))
             out += basalt::kernels::q6k_vproxy_bytes((int) tensor->shape[0], (int64_t) tensor->shape[1]);
         return true;
@@ -87,7 +101,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& m
             err = "native head: expected a natively supported output.weight with the canonical head dimensions";
             return false;
         }
-        const uint64_t bytes = head_bytes((int) tensor->type, (int) n_in, (int) n_out);
+        basalt::kernels::fitq1::Record record;
+        const uint64_t bytes = head_bytes(gguf, *tensor, &record);
         const uint64_t payload = gguf.file_size() - gguf.data_start();
         if (tensor->offset > payload || bytes > payload - tensor->offset) {
             err = "native head: truncated output.weight payload";
@@ -106,6 +121,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& m
             err = std::string("native head upload: ") + cudaGetErrorString(status);
             return false;
         }
+        if (basalt::fitq1_tensor_type(tensor->type)) basalt::kernels::fitq1_register(weights, record);
         LoadItem it;   // read in the caller's pass; finish() rewrites the rows once they have landed
         it.file = reads.file(gguf.path());
         it.off = gguf.data_start() + tensor->offset;

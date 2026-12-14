@@ -139,28 +139,85 @@ void fitq_down_rows_scalar(const NativeFmt& f, const uint8_t* blob, const float*
     }
 }
 
-void fitq_gu_rows(const NativeFmt& f, const uint8_t* blob, const float* const* act, int nt, float* const* ff,
-                  int r0, int r1) {
-    if constexpr (!platform::kArm64) {
-        static const bool avx2 = cpu_avx2_ok();
-        if (avx2) {
-            fitq_gu_rows_avx2(f, blob, act, nt, ff, r0, r1);
-            return;
-        }
-    }
-    fitq_gu_rows_scalar(f, blob, act, nt, ff, r0, r1);
+namespace {
+
+bool use_avx2() {
+    static const bool ok = !platform::kArm64 && cpu_avx2_ok();
+    return ok;
 }
 
-void fitq_down_rows(const NativeFmt& f, const uint8_t* blob, const float* const* h, int nt, float* const* out,
-                    int r0, int r1) {
+// The fp32 activations prepared (into this thread's buffer), for the entry points that take them raw.
+template <typename Prep>
+std::vector<const void*>& prepped(const float* const* x, int nt, int64_t n, Prep prep) {
+    thread_local std::vector<uint8_t> buf;
+    thread_local std::vector<const void*> ptr;
+    const size_t stride = fitq_prep_bytes(n);
+    buf.resize(static_cast<size_t>(nt) * stride);
+    ptr.resize(static_cast<size_t>(nt));
+    for (int t = 0; t < nt; ++t) {
+        prep(x[t], n, buf.data() + static_cast<size_t>(t) * stride);
+        ptr[static_cast<size_t>(t)] = buf.data() + static_cast<size_t>(t) * stride;
+    }
+    return ptr;
+}
+
+}  // namespace
+
+void fitq_prep(const float* x, int64_t n, void* dst) {
     if constexpr (!platform::kArm64) {
-        static const bool avx2 = cpu_avx2_ok();
-        if (avx2) {
-            fitq_down_rows_avx2(f, blob, h, nt, out, r0, r1);
+        if (use_avx2()) {
+            fitq_prep_avx2(x, n, dst);
             return;
         }
     }
-    fitq_down_rows_scalar(f, blob, h, nt, out, r0, r1);
+    std::memcpy(dst, x, fitq_prep_bytes(n));   // the scalar rows rotate themselves
+}
+
+void fitq_gu_rows_prepped(const NativeFmt& f, const uint8_t* blob, const void* const* xp, int nt, float* const* ff,
+                          int r0, int r1) {
+    if constexpr (!platform::kArm64) {
+        if (use_avx2()) {
+            static const bool vnni = cpu_avxvnni_ok();
+            (vnni ? fitq_gu_rows_prepped_avx2_vnni : fitq_gu_rows_prepped_avx2)(f, blob, xp, nt, ff, r0, r1);
+            return;
+        }
+    }
+    fitq_gu_rows_scalar(f, blob, reinterpret_cast<const float* const*>(xp), nt, ff, r0, r1);
+}
+
+void fitq_down_rows_prepped(const NativeFmt& f, const uint8_t* blob, const void* const* hp, int nt, float* const* out,
+                            int r0, int r1) {
+    if constexpr (!platform::kArm64) {
+        if (use_avx2()) {
+            static const bool vnni = cpu_avxvnni_ok();
+            (vnni ? fitq_down_rows_prepped_avx2_vnni : fitq_down_rows_prepped_avx2)(f, blob, hp, nt, out, r0, r1);
+            return;
+        }
+    }
+    fitq_down_rows_scalar(f, blob, reinterpret_cast<const float* const*>(hp), nt, out, r0, r1);
+}
+
+void fitq_gu_rows(const NativeFmt& f, const uint8_t* blob, const float* const* act, int nt, float* const* ff,
+                  int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
+    const std::vector<const void*>& xp = prepped(act, nt, f.n_embd, fitq_prep);
+    fitq_gu_rows_prepped(f, blob, xp.data(), nt, ff, r0, r1);
+}
+
+void fitq_gu_rows_avx2(const NativeFmt& f, const uint8_t* blob, const float* const* act, int nt, float* const* ff,
+                       int r0, int r1) {
+    if constexpr (!platform::kArm64) {
+        if (nt <= 0 || r0 >= r1) return;
+        fitq_gu_rows_prepped_avx2(f, blob, prepped(act, nt, f.n_embd, fitq_prep_avx2).data(), nt, ff, r0, r1);
+    }
+}
+
+void fitq_down_rows_avx2(const NativeFmt& f, const uint8_t* blob, const float* const* h, int nt, float* const* out,
+                         int r0, int r1) {
+    if constexpr (!platform::kArm64) {
+        if (nt <= 0 || r0 >= r1) return;
+        fitq_down_rows_prepped_avx2(f, blob, prepped(h, nt, f.n_ff, fitq_prep_avx2).data(), nt, out, r0, r1);
+    }
 }
 
 }  // namespace basalt::kernels::cpu
