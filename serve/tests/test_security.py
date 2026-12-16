@@ -9,6 +9,7 @@ import os
 import socket
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -287,6 +288,25 @@ class OverHttp(unittest.TestCase):
             self.assertEqual(self.req("POST", path, body,
                                       {"Content-Type": "Application/JSON; charset=utf-8",
                                        "Origin": f"http://127.0.0.1:{self.port}"})[0], 200, path)
+
+    def test_a_refusal_reaches_a_client_that_already_sent_its_body(self):
+        # the refusal answers before reading the body; a body landing after that decision must not reset the
+        # connection past the refusal (closing over unread bytes does), so the client still sees its 403
+        self.start()
+        body = json.dumps({"tokens": [65]}).encode()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
+            s.sendall((f"POST /detokenize HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                       f"Content-Type: application/json\r\nOrigin: http://evil.example.com\r\n"
+                       f"Content-Length: {len(body)}\r\n\r\n").encode())
+            time.sleep(0.3)   # the server reaches its refusal decision before the body lands
+            s.sendall(body)
+            head = b""
+            while len(head) < 8192 and b"\r\n\r\n" not in head:
+                piece = s.recv(4096)
+                if not piece:
+                    break
+                head += piece
+        self.assertTrue(head.startswith(b"HTTP/1.0 403"), head[:80])
 
     def test_own_page_case_insensitive_and_scheme_checked(self):
         self.start(trusted_origins=["https://trusted.example.com"])

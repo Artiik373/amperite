@@ -97,6 +97,11 @@ TURN_POLL_S = 0.5                           # how soon a request waiting for its
 # per-read deadline, not a total one - a slow client that keeps sending bytes is never cut off. A header read that
 # expires is ended by handle_one_request itself; a body that stops arriving is the 408 in _body.
 HTTP_BODY_S = 60.0
+# A refusal answered before the body is read closes over a body still in flight, and the reset costs the client the
+# refusal; these bound the wait for such a body before the reply goes out, as _control_body's read does for the
+# control routes. A body over the cap is not waited for: the connection ends as it did before the wait.
+REFUSAL_BODY_S = 2.0
+REFUSAL_BODY_MAX = 1 << 26
 # Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
 # post /v1/v1/messages. These two paths mean the same as the real ones; nothing else is aliased.
 V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
@@ -214,6 +219,7 @@ def make_handler(target: Service | Router):
             print(f"[server] error: refused Host {host!r} from {self.client_address[0]} "
                   f"(--api-key KEY, or --allowed-host)",
                   flush=True)
+            self._drain_unused_body()
             self._json(403, {"error": {"type": "forbidden", "message":
                              f"Host {host!r} is not allowed (DNS rebinding protection). Reaching the server under this "
                              f"name on purpose? Start the server with --allowed-host NAME, "
@@ -298,6 +304,31 @@ def make_handler(target: Service | Router):
                 raise BadBody(400, "the request body ended before Content-Length bytes arrived")
             return body
 
+        def _drain_unused_body(self) -> None:
+            """Read a body a refusal will not use, so closing does not reset past the refusal. A stalled client or
+            a body over the cap ends the connection as it did before the wait."""
+            if self._chunked():
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return
+            if not 0 < length <= REFUSAL_BODY_MAX:
+                return
+            timeout = self.connection.gettimeout()
+            try:
+                self.connection.settimeout(REFUSAL_BODY_S)
+                left = length
+                while left > 0:
+                    piece = self.rfile.read(min(left, 1 << 20))
+                    if not piece:
+                        break
+                    left -= len(piece)
+            except (TimeoutError, OSError):
+                pass
+            finally:
+                self.connection.settimeout(timeout)
+
         def _is_json_content_type(self) -> bool:
             return (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() == "application/json"
 
@@ -311,11 +342,13 @@ def make_handler(target: Service | Router):
                                   [*shared.trusted_origins, *shared.cors_origins]):
                 print(f"[server] error: refused a request from web page {origin!r} "
                       f"(--api-key KEY, --allowed-host, --cors-origin)", flush=True)
+                self._drain_unused_body()
                 self._json(403, {"error": {"type": "forbidden", "message":
                                  f"web pages of {origin} may not use this server without an API key; start the server with --api-key KEY, "
                                  f"or add the page's host with --allowed-host (or its origin with --cors-origin)"}})
                 return True
             if not self._is_json_content_type():
+                self._drain_unused_body()
                 self._json(415, {"error": {"message": "send application/json"}})
                 return True
             return False
@@ -498,6 +531,7 @@ def make_handler(target: Service | Router):
             given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
             if key_matches(given, shared.api_key):
                 return True
+            self._drain_unused_body()
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
 
@@ -998,6 +1032,7 @@ def make_handler(target: Service | Router):
         def _own_page(self, what) -> bool:
             """Require a JSON body and no foreign Origin, so another site's page cannot control the model."""
             if not self._is_json_content_type():
+                self._drain_unused_body()
                 self._json(415, {"error": {"message": "send application/json"}})
                 return False
             # Origin must be this server's address (http/https) or a trusted origin; proxy-added headers prove nothing
@@ -1008,6 +1043,7 @@ def make_handler(target: Service | Router):
                 same_host = bool(sep and host and scheme in ("http", "https") and rest == host)
                 trusted = any(origin.lower() == t.strip().rstrip("/").lower() for t in shared.trusted_origins)
                 if not same_host and not trusted:
+                    self._drain_unused_body()
                     self._json(403, {"error": {"message": f"{what} only from the server's own page"}})
                     return False
             return True
