@@ -6,6 +6,7 @@ with no traceback to attach to it.
 """
 from __future__ import annotations
 
+import os
 import signal
 import subprocess
 import sys
@@ -14,21 +15,23 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# import the server the way the launcher does, then die of the signal a native crash raises
+# import the server the way the launcher does, then die of a native crash. os.kill(SIGSEGV) only terminates the
+# process on Windows without a dump, so there the crash is a null read instead
 CRASH = """
-import os
 import signal
 
 import serve.server
-
-os.kill(os.getpid(), signal.SIGSEGV)
-"""
+""" + ("import os\n\nos.kill(os.getpid(), signal.SIGSEGV)\n" if os.name != "nt"
+       else "import ctypes\n\nctypes.string_at(0)\n")
 
 
 class CrashTraceback(unittest.TestCase):
     def test_a_segfault_after_the_server_is_imported_dumps_a_python_traceback(self):
         proc = subprocess.run([sys.executable, "-c", CRASH], cwd=ROOT, capture_output=True, text=True,
                               timeout=120)
-        self.assertEqual(-signal.SIGSEGV, proc.returncode, proc.stderr)
-        self.assertIn("Fatal Python error: Segmentation fault", proc.stderr)
+        if os.name == "nt":
+            self.assertIn("access violation", proc.stderr)   # faulthandler's Windows wording for the crash
+        else:
+            self.assertEqual(-signal.SIGSEGV, proc.returncode, proc.stderr)
+            self.assertIn("Fatal Python error: Segmentation fault", proc.stderr)
         self.assertIn("<string>", proc.stderr)   # the Python frame that was running, not only the signal name
