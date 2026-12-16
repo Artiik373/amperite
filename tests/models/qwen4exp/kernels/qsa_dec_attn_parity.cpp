@@ -142,7 +142,7 @@ void run_shape(int iters, const k::QsaShapes& s) {
                         if (page < 0) continue;
                         const size_t row = ((size_t) page * H + kvh) * P + cell % P;
                         double dot = 0.0;
-                        for (int d = 0; d < D; ++d) dot += hq[offset + d] * dequant_q4(0, row, d);
+                        for (int d = 0; d < D; ++d) dot += hq[offset + d] * dequant_fp4(0, row, d);
                         scores.push_back(dot / std::sqrt((double) D));
                         selected.push_back(row);
                     }
@@ -153,7 +153,7 @@ void run_shape(int iters, const k::QsaShapes& s) {
                         for (size_t j = 0; j < scores.size(); ++j) {
                             const double weight = std::exp(scores[j] - max_score);
                             sum += weight;
-                            for (int d = 0; d < D; ++d) acc[d] += weight * dequant_q4(1, selected[j], d);
+                            for (int d = 0; d < D; ++d) acc[d] += weight * dequant_fp4(1, selected[j], d);
                         }
                     }
                     for (int d = 0; d < D; ++d) {
@@ -525,7 +525,7 @@ void run_shape(int iters, const k::QsaShapes& s) {
     }
     cudaFree(p.kq); cudaFree(p.vq); cudaFree(p.ks); cudaFree(p.vs);
     cudaFree(p.kp); cudaFree(p.vp); cudaFree(p.table);
-    cudaFree(q4_pool[0]); cudaFree(q4_pool[1]);
+    cudaFree(fp4_pool[0]); cudaFree(fp4_pool[1]);
     cudaFree(q); cudaFree(qfull); cudaFree(steps);
     cudaFree(out_ref); cudaFree(out_new); cudaFree(gated_ref); cudaFree(gated_new);
     cudaFree(out_fm); cudaFree(gated_fm); cudaFree(xq_ref); cudaFree(xq_fm);
