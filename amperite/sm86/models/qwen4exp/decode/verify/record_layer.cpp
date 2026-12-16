@@ -203,8 +203,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (v_.df_layers_[k] + 1 == l && v_.df_mean_)
             basalt::kernels::hc_mean(Rt(0), (int) HC, N, n, v_.df_taps_ + k * N, v_.df_ld_, cs);
         else if (v_.df_layers_[k] + 1 == l)
-            cudaMemcpy2DAsync(v_.df_taps_ + k * N, (size_t) v_.df_ld_ * sizeof(float), v_.mixed_, (size_t) N * sizeof(float),
-                              (size_t) N * sizeof(float), (size_t) n, cudaMemcpyDeviceToDevice, cs);
+            copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.mixed_, N, n, cs);
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
         const int64_t r = l - v_.lb_;
@@ -394,6 +393,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             }
             cudaEventRecord(v_.ev_ring_join_, v_.ring_hi_);
             ra.mode = 1;
+            if (v_.tile_type(l) != 0) ra.xq = nullptr;   // tile layers read mixed_ directly; skip unused q8_1 rows
         }
         if (!glue_on) dec_moe_route(ra, cs);
         if (ra.stage_src != nullptr) {   // the staged share's copy, beside the ring and CUDA0's own experts

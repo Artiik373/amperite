@@ -110,6 +110,19 @@ Upstream commit `0d61bea7`. Nothing here is measured on Ampere yet, and no GPU p
 | `hc_fp8` stream-route combine | Not carried: it speeds up the TMA kernel, while `sm_86` runs the CUDA-core `hc_fp8_mix` twin (which already handles `a.c_parts` via `Mode::Parts`). | None. |
 | `basalt-probe` | Removed upstream and here. | None. |
 
+## Upstream Basalt 0.8.0 merge
+
+Upstream commit `2e7b482a` (`basalt/main`). Nothing here is measured on Ampere yet, and no GPU parity test has run on this merge.
+
+| Path | Change | Numerics |
+|---|---|---|
+| `i8_gemm.cu` | Ported again to `sm_86`: keeps `cp.async` loads and carries upstream's `route()`, 16-byte stores, scales in shared memory and bit-plane decode. | Intended exact; `i8_gemm_epilogue_test` not yet run on `sm_86`. |
+| `hc_fused.cu` wide `hc8` | Upstream's wide-window `hc8` path (`T > 8` up to `kHcMaxWindow`) ported to `sm_86` (`Cfg` templates, `cp.async` router loads); `hc_fused_parity` wide tests added. | Intended bitwise identical to `T = 1` tiles; not yet run on `sm_86`. |
+| `native_bf16.cu` | Upstream's new `pair_x2048` kernel not carried; twin keeps its own `sm_86` chunk/register kernels for that shape. | Unchanged; open A/B on GPU. |
+| `hc_fp8_mix.cu`, `moe_fp4.cu` | Fork twins kept as-is; upstream's wide-window K-segment change in `hc_fp8_mix` does not affect the fork. | Unchanged. |
+| Inkling 2 DSpark (`dspark.cpp`) | Batched drafting now keeps upstream's D2H copies of draft ids and confidences (fixes stale `take()` reads). | Drafts in batched mode now reflect the current step; target verifies every token. |
+| Split twins and patches | `layer.cpp` twin replaced by patches in `layer_internal.hpp`, `layer_ops.cpp`, `layer_run.cpp`; `dflash2_load.cpp` patched for 2-bit screen budget and `tap_mean`; `iq_kernels` parts and converter twins (`convert.py`, `convert_sources.py`, `model_sections.py`, `checkpoint_draft.py`, `checkpoint_tensors.py`) reconciled. | None intended. |
+
 ## Qwen4exp packs kept as stored
 
 `python amperite/sm86/tools/convert/convert.py --exl3 DIR --as-stored --out PACK` packs a BF16-cored EXL3 checkpoint

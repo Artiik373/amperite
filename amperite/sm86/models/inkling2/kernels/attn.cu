@@ -31,6 +31,29 @@
 #include <tuple>
 #include <vector>
 
+// One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
+// any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
+// where the section stands; a part built as a .cu of its own would load at its own first use, which can fall inside
+// a decode window.
+
+// ---- attn_common.cuh ----
+// src/models/inkling2/kernels/attn_common.cuh - what the parts of attn.cu share: the tile geometry, the INT8 slice
+// count constant, the row-key helpers, the value unpackers for FP16, FP8, INT8 and NVFP4 rows, the shared-memory
+// layout and the matrix-multiply helpers.
+#include "attn_mma.cuh"
+
+#include "basalt/kernels/kv_fp4.cuh"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/inkling2/kernels.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
 namespace basalt::models::inkling2 {
 namespace {
 
@@ -234,6 +257,26 @@ __device__ __forceinline__ uint4 fp8x8_to_f16x8(uint2 u) {
     h[3] = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (u.y >> 16), __NV_E4M3);
     return *reinterpret_cast<const uint4*>(h);
 }
+
+}  // namespace
+}  // namespace basalt::models::inkling2
+// ---- end attn_common.cuh ----
+// ---- attn_split.cuh ----
+// src/models/inkling2/kernels/attn_split.cuh - the split-slice decode kernel of attn.cu: a block takes one row, one
+// key/value head and one slice, a lane a key.
+
+#include "basalt/kernels/kv_fp4.cuh"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/inkling2/kernels.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace basalt::models::inkling2 {
+namespace {
 
 template <bool FP8, bool INT8, bool SkipDeep = false, bool NVFP4 = false>
 __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, int z, float* __restrict__ part_ml,
@@ -458,6 +501,25 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
         }
     }
 }
+
+}  // namespace
+}  // namespace basalt::models::inkling2
+// ---- end attn_split.cuh ----
+// ---- attn_mma_kernel.cuh ----
+// src/models/inkling2/kernels/attn_mma_kernel.cuh - the tensor-core shared-KV kernel of attn.cu for the full-attention
+// decode windows.
+
+#include "basalt/kernels/kv_fp4.cuh"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/inkling2/kernels.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace basalt::models::inkling2 {
+namespace {
 
 // Tensor-core shared-KV split kernel for full-attention decode windows (a.window == 0).
 // One block handles up to BM query rows (BM=16: up to 5 verify rows; BM=32: up to 10 verify rows) per KV head and split,
@@ -923,6 +985,25 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
         }
     }
 }
+
+}  // namespace
+}  // namespace basalt::models::inkling2
+// ---- end attn_mma_kernel.cuh ----
+// ---- attn_mma_split.cuh ----
+// src/models/inkling2/kernels/attn_mma_split.cuh - the INT8 MMA slice reader of attn.cu: the tile staging and
+// expansion, the slice kernel that streams one tile of keys at a time, and the combine of a row's slices.
+
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
+#include "basalt/models/inkling2/kernels.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace basalt::models::inkling2 {
+namespace {
 
 // A split streams one tile of keys at a time. Q and the running numerator stay live across tiles.
 constexpr int kMmaRows = 16;
@@ -1447,11 +1528,39 @@ __global__ void __launch_bounds__(32) attn_combine_kernel(AttnArgs a, int z, int
     }
 }
 
+}  // namespace
+}  // namespace basalt::models::inkling2
+// ---- end attn_mma_split.cuh ----
+// ---- attn_window.cuh ----
+// the window attention: the slice count of a launch.
+
+#include "basalt/kernels/kv_fp4.cuh"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
+#include "basalt/models/inkling2/kernels.hpp"
+#include "prep.cuh"
+
+#include <cooperative_groups.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+
+namespace basalt::models::inkling2 {
+namespace {
+
 int launch_splits(int64_t max_keys, int slices) {
     return (int) std::min<int64_t>(slices, std::max<int64_t>(kWindowMmaSplits, (max_keys + 63) / 64));
 }
 
+
 }  // namespace
+}  // namespace basalt::models::inkling2
+// ---- end attn_window.cuh ----
+
+namespace basalt::models::inkling2 {
 
 int opt_in_device() {
     int dev = 0;
@@ -1464,6 +1573,30 @@ size_t attention_decode_scratch(int rows, int64_t max_keys) {
     return slots * (2 + kHeadDim) * sizeof(float);
 }
 
+}  // namespace basalt::models::inkling2
+
+// ---- attn_mma_plan.cuh ----
+// src/models/inkling2/kernels/attn_mma_plan.cuh - the MMA decode planning of attn.cu: the per-device probe of the
+// plans, the slice shapes and makespan, the shard choice and the launch of the slice kernel.
+
+#include "basalt/log.hpp"
+#include "basalt/models/inkling2/kernels.hpp"
+#include "slices.hpp"
+#include "window_plan.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace basalt::models::inkling2 {
 namespace {
 
 struct MmaLaunch {
@@ -1795,6 +1928,11 @@ void launch_mma(const AttnArgs& a, int rows, int min_keys, int64_t max_keys, int
 }
 
 }  // namespace
+
+}  // namespace basalt::models::inkling2
+// ---- end attn_mma_plan.cuh ----
+
+namespace basalt::models::inkling2 {
 
 void attention_decode_int8_init() { (void) mma_device(opt_in_device()); }
 

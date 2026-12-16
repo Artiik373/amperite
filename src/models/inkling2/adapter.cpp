@@ -5,12 +5,15 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/log.hpp"
 #include "basalt/kernels/window_segs.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/pretok_o200k.hpp"
+#include "models/inkling2/dflash2.hpp"   // DSPARK HOOK
 #include "models/inkling2/dspark.hpp"   // DSPARK HOOK
 #include "models/inkling2/meta.hpp"
 #include "models/inkling2/model.hpp"
+#include "models/inkling2/sizing.hpp"
 
 #include <cstdlib>
 
@@ -51,46 +54,40 @@ public:
     // peer: the second card holds and computes experts the main card cannot (model.hpp peer_held); split: it runs the later layers (card_of)
     int max_slots() const override { return basalt::kernels::kWindowSegsMax; }   // segments of one batch window
     // an idle slot on the KV pool costs its counters alone
-    bool pooled_slots(const program::CommonOptions& o) const override { return o.kv_pool; }
+    bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // on two cards (a gpu-mode) a prompt reads alone (Session::prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
     program::GpuModes gpu_modes() const override { return {2, 2, 0}; }
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { inkling2::plan_memory(ask, out); }
 
-    // --kv: attention caches as fp16 (default), fp8, scaled int8 or nvfp4; --qsa-*: the QSA indexer; --spec, --draft-log: drafter windows
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
-        if (a == "--kv") {
-            o.kv = args.next("--kv");
-            return true;
-        }
-        if (a == "--loopcd") {   // LoopCD (arXiv 2610.02185): hidden:W, logits:W or adaptive:WMAX
-            const std::string v = args.next("--loopcd");
+    // --kv: the attention caches; --loopcd; --qsa-*: the QSA indexer; --spec, --draft-log: drafter windows
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        switch (row.id) {
+        case model::Flag::draft_vocab: dflash2_vocab_file() = value.text; return true;   // DSPARK HOOK
+        case model::Flag::loopcd: {   // LoopCD (arXiv 2610.02185): hidden:W, logits:W or adaptive:WMAX
+            const std::string v = value.text;
             const size_t c = v.find(':');
             const std::string m = v.substr(0, c);
             o.loopcd = m == "hidden" ? 1 : m == "logits" ? 2 : m == "adaptive" ? 3 : -1;
             o.loopcd_w = c == std::string::npos ? -1.f : (float) std::atof(v.c_str() + c + 1);
             return true;
         }
-        if (a == "--qsa-indexer") {
-            o.qsa_indexer = args.next("--qsa-indexer");
-            return true;
+        case model::Flag::qsa_indexer: o.qsa_indexer = value.text; return true;
+        case model::Flag::qsa_budget: o.qsa_budget = (int) value.number; return true;
+        case model::Flag::qsa_local: o.qsa_local = (int) value.number; return true;
+        case model::Flag::qsa_sink: o.qsa_sink = (int) value.number; return true;
+        default: return false;
         }
-        if (a == "--qsa-budget" || a == "--qsa-local" || a == "--qsa-sink") {
-            int& v = a == "--qsa-budget" ? o.qsa_budget : a == "--qsa-local" ? o.qsa_local : o.qsa_sink;
-            v = std::atoi(args.next(a.c_str()));
-            return true;
-        }
-        return dspark_parse_flag(a, args, o);   // DSPARK HOOK
     }
+
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}}; }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (o.loopcd < 0 || (o.loopcd > 0 && !(o.loopcd_w > 0 && o.loopcd_w <= 4))) {
             basalt::log::error("basalt inkling2", "--loopcd: hidden:W, logits:W or adaptive:WMAX, W in (0, 4]");
             return 2;
         }
-        if (!o.kv.empty() && o.kv != "fp16" && o.kv != "fp8" && o.kv != "int8" && o.kv != "nvfp4") {
-            basalt::log::error("basalt inkling2", "--kv %s: the attention caches are fp16 (the default), fp8, int8 or nvfp4", o.kv.c_str());
-            return 2;
-        }
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt inkling2")) return code;
         if (!o.qsa_indexer.empty() && (o.qsa_sink < 0 || o.qsa_local < 0 || o.qsa_budget % 4 || o.qsa_sink % 4 || o.qsa_local % 4 ||
                                        o.qsa_budget <= o.qsa_sink + o.qsa_local)) {
             basalt::log::error("basalt inkling2", "--qsa-budget %d, --qsa-local %d, --qsa-sink %d: multiples of 4, the budget above the other two",

@@ -19,6 +19,11 @@
 #include <cstring>
 #include <stdexcept>
 
+// One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
+// any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
+// where the section stands; a part built as a .cu of its own would load at its own first use, which can fall inside
+// a decode window.
+
 namespace basalt::models::ernie55 {
 
 // ---- RoPE tables ----------------------------------------------------------------------------------------------
@@ -62,6 +67,20 @@ RopeTable rope_table_yarn(float freq_base, float factor, float beta_fast, float 
     return make_rope_table(freq_base, freq_scale, 1.0f, attn_factor, beta_fast, beta_slow, n_ctx_orig);
 }
 
+}  // namespace basalt::models::ernie55
+
+// ---- ops_mhc.cuh ----
+// src/models/ernie55/kernels/ops_mhc.cuh - the mHC kernels of ops.cu: the partial and coefficient passes, the prompt
+// mixes, the contraction head, pre and post, and the stream broadcast.
+// ---- ops_common.cuh ----
+// src/models/ernie55/kernels/ops_common.cuh - what every part of ops.cu shares: the launch helpers' namespace alias,
+// the block width and slot count of the mHC kernels, and the warp and block sums.
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/ernie55/kernels.hpp"
+
+#include <cuda_runtime.h>
+
+namespace basalt::models::ernie55 {
 namespace {
 
 namespace bk = basalt::kernels;
@@ -87,6 +106,17 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
 }
 
 __device__ __forceinline__ float sigmoidf_ieee(float v) { return 1.0f / (1.0f + expf(-v)); }
+
+}  // namespace
+}  // namespace basalt::models::ernie55
+// ---- end ops_common.cuh ----
+
+#include <cuda_runtime.h>
+
+#include <cstddef>
+
+namespace basalt::models::ernie55 {
+namespace {
 
 // ---- mHC kernels ----------------------------------------------------------------------------------------------
 
@@ -378,6 +408,23 @@ __global__ void broadcast_streams_kernel(const float* __restrict__ x, int n_embd
 #pragma unroll
     for (int s = 0; s < kHcMult; ++s) out[((size_t) t * kHcMult + s) * n_embd + i] = v;
 }
+
+}  // namespace
+}  // namespace basalt::models::ernie55
+// ---- end ops_mhc.cuh ----
+// ---- ops_elementwise.cuh ----
+// src/models/ernie55/kernels/ops_elementwise.cuh - the elementwise kernels of ops.cu: multimax, SiTU-GLU, the window
+// words, the split-feature router, VHA PostMix, the output gate, LayerNorm, Hadamard-128, the weighted sums and the
+// HCA group copies.
+
+#include <cuda_runtime.h>
+
+#include <cfloat>
+#include <cstddef>
+#include <cstdint>
+
+namespace basalt::models::ernie55 {
+namespace {
 
 // ---- Elementwise kernels --------------------------------------------------------------------------------------
 
@@ -802,6 +849,10 @@ __global__ void hca_group_merge_kernel(const float* __restrict__ src, int n_grou
 }
 
 }  // namespace
+}  // namespace basalt::models::ernie55
+// ---- end ops_elementwise.cuh ----
+
+namespace basalt::models::ernie55 {
 
 size_t mhc_workspace_bytes(int n_tokens) {
     return (size_t) n_tokens * kHcSplits * kSlots * sizeof(float);
@@ -980,6 +1031,25 @@ void add_f32(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
     bk::launch_pdl(add_f32_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, dst, src, n);
 }
+
+}  // namespace basalt::models::ernie55
+
+// ---- ops_window.cuh ----
+// src/models/ernie55/kernels/ops_window.cuh - the decode windows' fused launches of ops.cu: mHC pre with the norm,
+// the q8_1 norms, SiTU-GLU and the merge gate writing q8_1, and their entry points.
+
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
+#include "basalt/models/ernie55/kernels.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+
+namespace basalt::models::ernie55 {
 
 // ---- decode windows' fused launches (the bits of the sequences they replace) --------------------------------------
 
@@ -1312,3 +1382,4 @@ void merge_gate_q8(const float* src, const float* gate, int n_tokens, int n_grou
 }
 
 }  // namespace basalt::models::ernie55
+// ---- end ops_window.cuh ----

@@ -14,6 +14,24 @@
 #include <cmath>
 #include <stdexcept>
 
+// One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
+// any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
+// where the section stands; a part built as a .cu of its own would load at its own first use, which can fall inside
+// a decode window.
+
+// ---- ops_common.cuh ----
+// src/models/inkling2/kernels/ops_common.cuh - what the parts of ops.cu share: the namespace alias, the block width,
+// the launch-error check, the warp and block sums, the int8 scales and the sigmoid.
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/inkling2/kernels.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <stdexcept>
+#include <string>
+
 namespace basalt::models::inkling2 {
 namespace {
 
@@ -63,6 +81,13 @@ __device__ __forceinline__ void block_sums(float (&v)[N], float* red) {
 }
 
 __device__ __forceinline__ float sigmoidf_(float v) { return 1.f / (1.f + expf(-v)); }
+
+}  // namespace
+}  // namespace basalt::models::inkling2
+// ---- end ops_common.cuh ----
+
+namespace basalt::models::inkling2 {
+namespace {
 
 // ---- block residuals ---------------------------------------------------------------------------------------------------
 
@@ -804,6 +829,23 @@ void expert_prefetch(const int32_t* ids, int n, const unsigned long long* blobs,
     check("expert_prefetch");
 }
 
+}  // namespace basalt::models::inkling2
+
+// ---- ops_router.cuh ----
+// src/models/inkling2/kernels/ops_router.cuh - the fused sigmoid router selection and expert plan of ops.cu: the
+// single-row and the multi-row decode-window kernels.
+
+#include "basalt/kernels/doorbell.cuh"
+#include "basalt/kernels/expert_plan.cuh"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/inkling2/kernels.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace basalt::models::inkling2 {
+
 // Fused sigmoid router_select + moe_plan for single-token decode (rows == 1, n_expert == 128) in one 128-thread block.
 // Eliminates router_select launch, 128-way shared atomicAdd, count atomicAdd, and ids HBM round-trip (bitwise match).
 __global__ void __launch_bounds__(128)
@@ -1049,6 +1091,11 @@ router_select_plan_multi_kernel(const float* __restrict__ logits, const float* _
     }
     bk::plan_entries<256>(sid, rows * k, k, NE, blob, first, wcnt, dst, tok);
 }
+
+}  // namespace basalt::models::inkling2
+// ---- end ops_router.cuh ----
+
+namespace basalt::models::inkling2 {
 
 void router_select_plan(const float* logits, const float* bias, int rows, int k, int n_expert, float weight_scale,
                         int32_t* ids, float* weights, const unsigned long long* blobs, unsigned long long* ptr,

@@ -846,7 +846,7 @@ __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0
                 const int m = r * 16 + (lane >> 1), e = m / TG, q = m - e * TG;
                 if ((lane & 1) == 0 && m < NV && e < ne && k0 + q < T) {
                     a.logits[(size_t) (k0 + q) * Cfg::NE + e0 + e] = sum;
-                    st_tagged(lg64 + (size_t) (k0 + q) * Cfg::NE + e0 + e, sum, tag);
+                    if (lg64 != nullptr) st_tagged(lg64 + (size_t) (k0 + q) * Cfg::NE + e0 + e, sum, tag);
                 } else if ((lane & 1) == 0 && m < NV && e == ne && sh && k0 + q < T) {
                     a.gate_sh[k0 + q] = __fdividef(1.0f, 1.0f + __expf(-sum));
                 }
@@ -1184,6 +1184,305 @@ unsigned hc_fused_pub_arrivals() { return NRT; }
 
 namespace {
 
+struct WideArgs {
+    float* cnp;   // [T][CN_HS][CN_ROWS]
+    float* cns;   // [T][CN_HS]
+};
+
+template <int T, class Cfg>
+__global__ void __launch_bounds__(THREADS, 1) hc_wide_x_hc8_kernel(const __grid_constant__ HcLaunch L, WideArgs W, int t0) {
+    extern __shared__ __align__(128) char smem[];
+    __shared__ float s_ssp[MAXT * WARPS];
+    const int hs = blockIdx.x, tid = threadIdx.x;
+    t0 += blockIdx.y * T;
+    HcFusedArgs a = L.a;
+    a.R += (size_t) t0 * Cfg::D;
+    a.xn += (size_t) t0 * Cfg::D;
+    if (a.apply) {
+        a.bo_prev += (size_t) t0 * Cfg::N;
+        a.inj_prev += (size_t) t0 * HC;
+    }
+    const int di = Cfg::CN_G * CN_HS + hs;   // the half-stream's w_inject item
+    cn_issue<Cfg>(a, di, tid, smem);
+    cn_x<T, Cfg>(a, hs, tid, smem, s_ssp, W.cns + (size_t) t0 * CN_HS, true);
+    if (a.q_inject != nullptr)
+        cn_dot<T, Cfg>(cn_rows<Cfg>(a, di), tid, smem, W.cnp + (size_t) t0 * CN_HS * Cfg::CN_ROWS);
+}
+using WideXFn = void (*)(HcLaunch, WideArgs, int);
+constexpr WideXFn kWideX8[2][MAXT] = {
+    {hc_wide_x_hc8_kernel<1, Cfg512>, hc_wide_x_hc8_kernel<2, Cfg512>, hc_wide_x_hc8_kernel<3, Cfg512>, hc_wide_x_hc8_kernel<4, Cfg512>,
+     hc_wide_x_hc8_kernel<5, Cfg512>, hc_wide_x_hc8_kernel<6, Cfg512>, hc_wide_x_hc8_kernel<7, Cfg512>, hc_wide_x_hc8_kernel<8, Cfg512>},
+    {hc_wide_x_hc8_kernel<1, Cfg256>, hc_wide_x_hc8_kernel<2, Cfg256>, hc_wide_x_hc8_kernel<3, Cfg256>, hc_wide_x_hc8_kernel<4, Cfg256>,
+     hc_wide_x_hc8_kernel<5, Cfg256>, hc_wide_x_hc8_kernel<6, Cfg256>, hc_wide_x_hc8_kernel<7, Cfg256>, hc_wide_x_hc8_kernel<8, Cfg256>},
+};
+
+template <int RB, class Cfg>
+__global__ void __launch_bounds__(THREADS, 2) hc_wide_down_hc8_kernel(const int8_t* __restrict__ q_down,
+                                                                      const uint16_t* __restrict__ s_down,
+                                                                      const float* __restrict__ xn, WideArgs W, int T) {
+    static_assert(RB % 32 == 0, "hc_wide_down_hc8 geometry");
+    constexpr int NQ = Cfg::CN_W / 256;
+    constexpr int F4_PER_TOK = Cfg::CN_W / 4;
+    __shared__ float4 sx[8][2][Cfg::CN_W / 8];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int hs = blockIdx.y, r_base = blockIdx.x * RB + 4 * warp;
+    const int t_cta = blockIdx.z * 8;
+    const int n_sub = min(8, T - t_cta);
+    for (int idx = tid; idx < 8 * F4_PER_TOK; idx += THREADS) {
+        const int k = idx / F4_PER_TOK, e4 = idx - k * F4_PER_TOK;
+        sx[k][e4 & 1][e4 >> 1] =
+            k < n_sub ? *reinterpret_cast<const float4*>(xn + (size_t) (t_cta + k) * Cfg::D + hs * Cfg::CN_W + 4 * e4)
+                      : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (int rg = 0; rg < RB; rg += 32) {
+        const int r0 = r_base + rg;
+        const int8_t* const qr0 = q_down + (size_t) (r0 + 0) * Cfg::D + hs * Cfg::CN_W;
+        const int8_t* const qr1 = q_down + (size_t) (r0 + 1) * Cfg::D + hs * Cfg::CN_W;
+        const int8_t* const qr2 = q_down + (size_t) (r0 + 2) * Cfg::D + hs * Cfg::CN_W;
+        const int8_t* const qr3 = q_down + (size_t) (r0 + 3) * Cfg::D + hs * Cfg::CN_W;
+        const uint16_t* const sr0 = s_down + (size_t) (r0 + 0) * (Cfg::D / G8) + hs * (Cfg::CN_W / G8);
+        const uint16_t* const sr1 = s_down + (size_t) (r0 + 1) * (Cfg::D / G8) + hs * (Cfg::CN_W / G8);
+        const uint16_t* const sr2 = s_down + (size_t) (r0 + 2) * (Cfg::D / G8) + hs * (Cfg::CN_W / G8);
+        const uint16_t* const sr3 = s_down + (size_t) (r0 + 3) * (Cfg::D / G8) + hs * (Cfg::CN_W / G8);
+        float acc01[16], acc23[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) { acc01[i] = 0.0f; acc23[i] = 0.0f; }
+#pragma unroll 1
+        for (int q = 0; q < NQ; ++q) {
+            const int j = lane + 32 * q;
+            const uint2 wq0 = __ldg(reinterpret_cast<const uint2*>(qr0 + 8 * j));
+            const uint2 wq1 = __ldg(reinterpret_cast<const uint2*>(qr1 + 8 * j));
+            const uint2 wq2 = __ldg(reinterpret_cast<const uint2*>(qr2 + 8 * j));
+            const uint2 wq3 = __ldg(reinterpret_cast<const uint2*>(qr3 + 8 * j));
+            const float s0 = h2f(__ldg(sr0 + (j >> 2)));
+            const float s1 = h2f(__ldg(sr1 + (j >> 2)));
+            const float s2 = h2f(__ldg(sr2 + (j >> 2)));
+            const float s3 = h2f(__ldg(sr3 + (j >> 2)));
+            const float4 w00 = i8x4_f(wq0.x), w01 = i8x4_f(wq0.y);
+            const float4 w10 = i8x4_f(wq1.x), w11 = i8x4_f(wq1.y);
+            const float4 w20 = i8x4_f(wq2.x), w21 = i8x4_f(wq2.y);
+            const float4 w30 = i8x4_f(wq3.x), w31 = i8x4_f(wq3.y);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float4 x0 = sx[k][0][j];
+                const float4 x1 = sx[k][1][j];
+                acc01[k]     = fmaf(s0, dot8ff(w00, w01, x0, x1), acc01[k]);
+                acc01[8 + k] = fmaf(s1, dot8ff(w10, w11, x0, x1), acc01[8 + k]);
+                acc23[k]     = fmaf(s2, dot8ff(w20, w21, x0, x1), acc23[k]);
+                acc23[8 + k] = fmaf(s3, dot8ff(w30, w31, x0, x1), acc23[8 + k]);
+            }
+        }
+        const float sum01 = warp_sum16(acc01, lane);
+        const float sum23 = warp_sum16(acc23, lane);
+        if ((lane & 1) == 0) {
+            const int m = lane >> 1, r = m >> 3, k = m & 7;
+            if (k < n_sub) {
+                W.cnp[((size_t) (t_cta + k) * CN_HS + hs) * Cfg::CN_ROWS + r0 + r] = sum01;
+                W.cnp[((size_t) (t_cta + k) * CN_HS + hs) * Cfg::CN_ROWS + r0 + 2 + r] = sum23;
+            }
+        }
+    }
+}
+
+template <class Cfg>
+__global__ void __launch_bounds__(THREADS) hc_wide_lo_hc8_kernel(const __grid_constant__ HcLaunch L, WideArgs W) {
+    __shared__ float rs_s[HC];
+    const HcFusedArgs& a = L.a;
+    const int k = blockIdx.x, tid = threadIdx.x;
+    const float* cnp = W.cnp + (size_t) k * CN_HS * Cfg::CN_ROWS;
+    if (tid < HC) {
+        const float s = W.cns[k * CN_HS + 2 * tid] + W.cns[k * CN_HS + 2 * tid + 1];
+        rs_s[tid] = rsqrtf(s / (float) Cfg::N + a.eps);
+    }
+    __syncthreads();
+    for (int row = tid; row < Cfg::LR; row += THREADS) {
+        float v = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) v = fmaf(rs_s[c], cnp[(2 * c) * Cfg::CN_ROWS + row] + cnp[(2 * c + 1) * Cfg::CN_ROWS + row], v);
+        const float x = v / (float) HC;
+        a.lo[(size_t) k * Cfg::LR + row] = x / (1.0f + __expf(-x));
+    }
+    if (tid < HC) {
+        a.rs[k * HC + tid] = rs_s[tid];
+        if (a.inject_out != nullptr && a.q_inject != nullptr) {
+            float u = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c)
+                u = fmaf(rs_s[c], cnp[(2 * c) * Cfg::CN_ROWS + Cfg::LR + tid] + cnp[(2 * c + 1) * Cfg::CN_ROWS + Cfg::LR + tid], u);
+            a.inject_out[k * HC + tid] = u;
+        }
+    }
+}
+
+template <int NT, int CHUNKS, class Cfg>
+__global__ void __launch_bounds__(THREADS, 3) hc_wide_upmix_hc8_kernel(const __grid_constant__ HcLaunch L) {
+    constexpr int LO_F4 = Cfg::LR / 4;
+    constexpr int LO_STR = LO_F4 + 1;
+    constexpr int LG_STR = HC * 32 + 4;
+    __shared__ union {
+        uint4 lo[8 * NT][LO_STR];
+        float lg[8 * NT][LG_STR];
+    } sm;
+    const HcFusedArgs& a = L.a;
+    const int T = a.T;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t4 = lane & 3;
+    const int d0 = blockIdx.x * 32, d_col = d0 + lane;
+    const int rowA = (g & 3) * Cfg::N + d0 + 4 * warp + (g >> 2);
+    const int rowB = ((g + 8) & 3) * Cfg::N + d0 + 4 * warp + ((g + 8) >> 2);
+    const int8_t* const wa = a.q_up + (size_t) rowA * Cfg::LR + 4 * t4;
+    const int8_t* const wb = a.q_up + (size_t) rowB * Cfg::LR + 4 * t4;
+    const uint16_t* const sa = a.s_up + (size_t) rowA * Cfg::SU8;
+    const uint16_t* const sb = a.s_up + (size_t) rowB * Cfg::SU8;
+    const uint32_t aw0_0 = __ldg(reinterpret_cast<const uint32_t*>(wa));
+    const uint32_t aw0_1 = __ldg(reinterpret_cast<const uint32_t*>(wb));
+    const uint32_t aw0_2 = __ldg(reinterpret_cast<const uint32_t*>(wa + 16));
+    const uint32_t aw0_3 = __ldg(reinterpret_cast<const uint32_t*>(wb + 16));
+    const uint16_t sc0A = __ldg(sa), sc0B = __ldg(sb);
+    float wn[HC];
+#pragma unroll
+    for (int cc = 0; cc < HC; ++cc) wn[cc] = __ldg(a.w_norm + cc * Cfg::N + d_col);
+    const int c_row = g & 3, q_row = g >> 2;
+    const int dlA = 4 * warp + q_row, dlB = dlA + 2;
+#pragma unroll 1
+    for (int ch = 0; ch < CHUNKS; ++ch) {
+        const int n0 = (blockIdx.y * CHUNKS + ch) * (8 * NT);
+        if (n0 >= T) break;
+        if (ch > 0) __syncthreads();
+        for (int idx = tid; idx < 8 * NT * LO_F4; idx += THREADS) {
+            const int tl = idx / LO_F4, j4 = idx - tl * LO_F4;
+            const int k = n0 + tl;
+            const float4 x = k < T ? *reinterpret_cast<const float4*>(a.lo + (size_t) k * Cfg::LR + 4 * j4)
+                                   : make_float4(0.f, 0.f, 0.f, 0.f);
+            uint32_t h0, l0, h1, l1;
+            split_f16(x.x, x.y, h0, l0);
+            split_f16(x.z, x.w, h1, l1);
+            sm.lo[tl][j4] = make_uint4(h0, h1, l0, l1);
+        }
+        __syncthreads();
+        float acc[NT][4];
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[nt][j] = 0.0f;
+#pragma unroll 1
+        for (int s = 0; s < Cfg::NG8; ++s) {
+            const uint32_t q0 = s == 0 ? aw0_0 : __ldg(reinterpret_cast<const uint32_t*>(wa + 32 * s));
+            const uint32_t q1 = s == 0 ? aw0_1 : __ldg(reinterpret_cast<const uint32_t*>(wb + 32 * s));
+            const uint32_t q2 = s == 0 ? aw0_2 : __ldg(reinterpret_cast<const uint32_t*>(wa + 32 * s + 16));
+            const uint32_t q3 = s == 0 ? aw0_3 : __ldg(reinterpret_cast<const uint32_t*>(wb + 32 * s + 16));
+            const uint32_t af0[4] = {i8x2_h2<false>(q0), i8x2_h2<false>(q1), i8x2_h2<true>(q0), i8x2_h2<true>(q1)};
+            const uint32_t af1[4] = {i8x2_h2<false>(q2), i8x2_h2<false>(q3), i8x2_h2<true>(q2), i8x2_h2<true>(q3)};
+            const float s0 = h2f(s == 0 ? sc0A : __ldg(sa + s));
+            const float s1 = h2f(s == 0 ? sc0B : __ldg(sb + s));
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                float gh[4] = {0.f, 0.f, 0.f, 0.f}, gl[4] = {0.f, 0.f, 0.f, 0.f};
+                const uint4 b0 = sm.lo[8 * nt + g][8 * s + t4];
+                mma_f16(gh, af0, b0.x, b0.y);
+                mma_f16(gl, af0, b0.z, b0.w);
+                const uint4 b1 = sm.lo[8 * nt + g][8 * s + 4 + t4];
+                mma_f16(gh, af1, b1.x, b1.y);
+                mma_f16(gl, af1, b1.z, b1.w);
+                acc[nt][0] = fmaf(s0, gh[0] + gl[0], acc[nt][0]);
+                acc[nt][1] = fmaf(s0, gh[1] + gl[1], acc[nt][1]);
+                acc[nt][2] = fmaf(s1, gh[2] + gl[2], acc[nt][2]);
+                acc[nt][3] = fmaf(s1, gh[3] + gl[3], acc[nt][3]);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            const int tl0 = 8 * nt + 2 * t4;
+            sm.lg[tl0][c_row * 32 + dlA] = acc[nt][0];
+            sm.lg[tl0 + 1][c_row * 32 + dlA] = acc[nt][1];
+            sm.lg[tl0][c_row * 32 + dlB] = acc[nt][2];
+            sm.lg[tl0 + 1][c_row * 32 + dlB] = acc[nt][3];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            const int tl = 8 * nt + warp;
+            const int k = n0 + tl;
+            if (k >= T) continue;
+            const float bo_v = a.apply ? bo_at<false, Cfg::N>(a, k, d_col) : 0.0f;
+            float sum = 0.0f;
+#pragma unroll
+            for (int cc = 0; cc < HC; ++cc) {
+                const int i = cc * Cfg::N + d_col;
+                float rv = a.R[(size_t) k * Cfg::D + i];
+                if (a.apply) rv = fmaf(bo_v, 2.0f * sigmoidf_(a.inj_prev[k * HC + cc] / (float) HC), rv);
+                const float px = rv * wn[cc];
+                const float x = px * a.rs[k * HC + cc];
+                sum = __fadd_rn(sum, __fmul_rn(x, sigmoidf_(sm.lg[tl][cc * 32 + lane])));
+                if (a.apply) a.R_out[(size_t) k * Cfg::D + i] = rv;
+            }
+            const float m = sum / (float) HC;
+            a.mixed[(size_t) k * Cfg::N + d_col] = m;
+            if (a.xq != nullptr && a.w_router == nullptr)
+                hc_q8_1_store_native(m, static_cast<HcQ81*>(a.xq), k * (Cfg::N / 32) + d0 / 32, lane);
+        }
+    }
+}
+
+template <int T, class Cfg>
+__global__ void __launch_bounds__(THREADS) hc_wide_router_kernel(const __grid_constant__ HcLaunch L, int base_t0) {
+    __shared__ __align__(128) uint16_t wsm[Cfg::RT_MAX_ROWS * Cfg::N];
+    __shared__ float partials[32 * WARPS];
+    const int tid = threadIdx.x, r = blockIdx.x;
+    const int e0 = r * Cfg::NE / NRT, e1 = (r + 1) * Cfg::NE / NRT;
+    const int t0 = base_t0 + blockIdx.y * T;
+    HcFusedArgs a = L.a;
+    const bool sh = r == 0 && a.w_gate_sh != nullptr;
+    const int ne = e1 - e0;
+    {
+        constexpr int RQ = Cfg::N * 2 / 16;
+        char* const wsm_b = reinterpret_cast<char*>(wsm);
+        for (int v = tid; v < (ne + (sh ? 1 : 0)) * RQ; v += THREADS) {
+            const int rr = v / RQ, o = v - rr * RQ;
+            cp_async16(wsm_b + (size_t) rr * (Cfg::N * 2) + o * 16,
+                       (rr < ne ? a.w_router + (size_t) (e0 + rr) * Cfg::N : a.w_gate_sh) + o * 8);
+        }
+        cp_commit();
+    }
+    cp_wait0();
+    __syncthreads();
+    a.mixed += (size_t) t0 * Cfg::N;
+    a.logits += (size_t) t0 * Cfg::NE;
+    if (a.gate_sh != nullptr) a.gate_sh += t0;
+    hc_router_rows<T, Cfg>(a, wsm, e0, e1, tid, partials, nullptr, 0, sh);
+    const int nq = T * (Cfg::N / 32), q0 = r * nq / NRT, q1 = (r + 1) * nq / NRT;
+    if (a.xq != nullptr) {
+        HcQ81* const dst = static_cast<HcQ81*>(a.xq) + (size_t) t0 * (Cfg::N / 32);
+        for (int q = q0 + (tid >> 5); q < q1; q += WARPS)
+            hc_q8_1_store(__ldcg(a.mixed + (size_t) q * 32 + (tid & 31)), dst, q, tid & 31);
+    }
+    if (a.xq_sh != nullptr) {
+        HcQ81* const dst = static_cast<HcQ81*>(a.xq_sh) + (size_t) t0 * (Cfg::N / 32);
+        for (int q = q0 + (tid >> 5); q < q1; q += WARPS)
+            hc_q8_1_store_native(__ldcg(a.mixed + (size_t) q * 32 + (tid & 31)), dst, q, tid & 31);
+    }
+}
+using WideRouterFn = void (*)(HcLaunch, int);
+constexpr WideRouterFn kWideRouter[2][MAXT] = {
+    {hc_wide_router_kernel<1, Cfg512>, hc_wide_router_kernel<2, Cfg512>, hc_wide_router_kernel<3, Cfg512>, hc_wide_router_kernel<4, Cfg512>,
+     hc_wide_router_kernel<5, Cfg512>, hc_wide_router_kernel<6, Cfg512>, hc_wide_router_kernel<7, Cfg512>, hc_wide_router_kernel<8, Cfg512>},
+    {hc_wide_router_kernel<1, Cfg256>, hc_wide_router_kernel<2, Cfg256>, hc_wide_router_kernel<3, Cfg256>, hc_wide_router_kernel<4, Cfg256>,
+     hc_wide_router_kernel<5, Cfg256>, hc_wide_router_kernel<6, Cfg256>, hc_wide_router_kernel<7, Cfg256>, hc_wide_router_kernel<8, Cfg256>},
+};
+
+template <class Cfg>
+__global__ void __launch_bounds__(THREADS) hc_wide_top10_kernel(const __grid_constant__ HcLaunch L) {
+    __shared__ uint32_t cand_sm[WARPS * Cfg::CAND_WORDS];
+    const HcFusedArgs& a = L.a;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int k = blockIdx.x * WARPS + warp;
+    if (k < a.T)
+        hc_top10<false, Cfg>(a.logits + (size_t) k * Cfg::NE, a.ids + (size_t) k * Cfg::KT, a.weights + (size_t) k * Cfg::KT, lane,
+                             cand_sm + warp * Cfg::CAND_WORDS, nullptr, 0, nullptr, 0);
+}
+
 struct DevInfo {
     std::atomic<bool> checked{false};
     bool ok = false;
@@ -1191,7 +1490,13 @@ struct DevInfo {
     float* t10 = nullptr;                 // [MAX_NE] fixed logits for the top-k's dry run, then [sms][2 * MAX_KT] float scratch
     unsigned long long* lg = nullptr;     // [NSLOT][MAXT][MAX_NE] tagged router logits (zero: no tag)
     float* cn = nullptr;                  // [NSLOT][MAXT * CN_HS * MAX_CN_ROWS + MAXT * CN_HS]
+    char* wide = nullptr;                 // [kWideSlots][kWideSlotBytes]: the wide reads' scratch (WideArgs)
 };
+constexpr int kWideSlots = 2;
+constexpr size_t kWideCnp = (size_t) kHcMaxWindow * CN_HS * Cfg512::CN_ROWS * 4,
+                 kWideCns = (size_t) kHcMaxWindow * CN_HS * 4;
+constexpr size_t kWideSlotBytes = (kWideCnp + kWideCns + 1023) & ~(size_t) 1023;
+int g_wide_slot = 0;
 constexpr size_t CN_SLOT = (size_t) CN_PART + CN_SSN;
 DevInfo g_dev[16];
 std::mutex g_dev_mu;
@@ -1216,6 +1521,7 @@ const DevInfo& dev_info() {
             d.ok = basalt::cuda_target::supports(major, minor) && optin >= SMEM + 1024 &&
                    cudaMalloc((void**) &d.t10, ((size_t) MAX_NE + (size_t) sms * 2 * MAX_KT) * 4) == cudaSuccess &&
                    cudaMalloc((void**) &d.cn, (size_t) NSLOT * CN_SLOT * 4) == cudaSuccess &&
+                   cudaMalloc((void**) &d.wide, (size_t) kWideSlots * kWideSlotBytes) == cudaSuccess &&
                    cudaMalloc((void**) &d.lg, (size_t) NSLOT * MAXT * MAX_NE * 8) == cudaSuccess &&
                    cudaMemset(d.lg, 0, (size_t) NSLOT * MAXT * MAX_NE * 8) == cudaSuccess;
             if (d.ok) {   // distinct logits with a few ties, so the dry run takes the usual path
@@ -1226,7 +1532,8 @@ const DevInfo& dev_info() {
             for (int c = 0; c < 2 && d.ok; ++c)
                 for (int t = 0; t < MAXT && d.ok; ++t)
                     d.ok = cudaFuncSetAttribute(kKernels[c][0][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess &&
-                           cudaFuncSetAttribute(kKernels[c][1][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
+                           cudaFuncSetAttribute(kKernels[c][1][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess &&
+                           cudaFuncSetAttribute(kWideX8[c][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
             cudaGetLastError();
             d.checked.store(true, std::memory_order_release);
         }
@@ -1499,6 +1806,87 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
     }
 }
 
+template <class Cfg>
+static void hc_fused_read_wide_hc8_cfg(const HcFusedArgs& a, void* stream) {
+    const DevInfo& d = dev_info();
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int cfg = Cfg::N == Cfg256::N ? 1 : 0;
+    HcLaunch L{};
+    L.a = a;
+    HcFusedArgs& h = L.a;
+    {
+        bool q8 = false;
+        if (h.q_down == nullptr) {
+            q8 = hc8_lookup(a.w_down, &h.q_down, &h.s_down) && hc8_lookup(a.w_up, &h.q_up, &h.s_up) &&
+                 (a.w_inject == nullptr || hc8_lookup(a.w_inject, &h.q_inject, &h.s_inject));
+        } else {
+            q8 = h.q_up != nullptr && h.s_down != nullptr && h.s_up != nullptr &&
+                 (a.w_inject == nullptr || (h.q_inject != nullptr && h.s_inject != nullptr));
+        }
+        if (!q8) {
+            basalt::log::error("basalt", "hc_fused_read: the matrices need their 8-bit copies (hc8_prepare)");
+            std::exit(1);
+        }
+        if (a.w_inject == nullptr) h.q_inject = nullptr;
+    }
+    char* base = d.wide + (size_t) g_wide_slot * kWideSlotBytes;
+    g_wide_slot = (g_wide_slot + 1) % kWideSlots;
+    WideArgs W{};
+    W.cnp = reinterpret_cast<float*>(base);
+    W.cns = reinterpret_cast<float*>(base + kWideCnp);
+    const int T = a.T;
+    const int max_tiles = (T + MAXT - 1) / MAXT;
+    const int XT = CN_HS * max_tiles >= d.sms ? MAXT : std::max(1, std::min(MAXT, (T + std::max(1, d.sms / CN_HS) - 1) / std::max(1, d.sms / CN_HS)));
+    const int full = T / XT, rest = T - full * XT;
+    if (full > 0) kWideX8[cfg][XT - 1]<<<dim3(CN_HS, (unsigned) full), dim3(THREADS), (size_t) SMEM, s>>>(L, W, 0);
+    if (rest > 0) kWideX8[cfg][rest - 1]<<<dim3(CN_HS, 1), dim3(THREADS), (size_t) SMEM, s>>>(L, W, full * XT);
+    if (T <= 32) {
+        hc_wide_down_hc8_kernel<32, Cfg><<<dim3(Cfg::LR / 32, CN_HS, (unsigned) ((T + 7) / 8)), dim3(THREADS), 0, s>>>(
+            h.q_down, h.s_down, h.xn, W, T);
+    } else if (Cfg::LR % 128 == 0 && T >= 160) {
+        constexpr int RB_HI = Cfg::LR % 128 == 0 ? 128 : 64;
+        hc_wide_down_hc8_kernel<RB_HI, Cfg><<<dim3(Cfg::LR / RB_HI, CN_HS, (unsigned) ((T + 7) / 8)), dim3(THREADS), 0, s>>>(
+            h.q_down, h.s_down, h.xn, W, T);
+    } else {
+        hc_wide_down_hc8_kernel<64, Cfg><<<dim3(Cfg::LR / 64, CN_HS, (unsigned) ((T + 7) / 8)), dim3(THREADS), 0, s>>>(
+            h.q_down, h.s_down, h.xn, W, T);
+    }
+    hc_wide_lo_hc8_kernel<Cfg><<<dim3((unsigned) T), dim3(THREADS), 0, s>>>(L, W);
+    if (T <= 16) {
+        hc_wide_upmix_hc8_kernel<1, 1, Cfg><<<dim3(Cfg::N / 32, (unsigned) ((T + 7) / 8)), dim3(THREADS), 0, s>>>(L);
+    } else {
+        hc_wide_upmix_hc8_kernel<2, 1, Cfg><<<dim3(Cfg::N / 32, (unsigned) ((T + 15) / 16)), dim3(THREADS), 0, s>>>(L);
+    }
+    if (h.w_router != nullptr) {
+        const int rfull = T / MAXT, rrest = T - rfull * MAXT;
+        if (rfull > 0) kWideRouter[cfg][MAXT - 1]<<<dim3(NRT, (unsigned) rfull), dim3(THREADS), 0, s>>>(L, 0);
+        if (rrest > 0) kWideRouter[cfg][rrest - 1]<<<dim3(NRT, 1), dim3(THREADS), 0, s>>>(L, rfull * MAXT);
+        hc_wide_top10_kernel<Cfg><<<dim3((unsigned) ((T + WARPS - 1) / WARPS)), dim3(THREADS), 0, s>>>(L);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "hc_fused_read (wide hc8): %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+static void hc_fused_read_wide_hc8(const HcFusedArgs& a, void* stream) {
+    const DevInfo& d = dev_info();
+    if (!d.ok || !hc_fused_shape_ok(a.n_embd, a.hc_lr, a.n_expert, a.k) || a.T > kHcMaxWindow || !a.R || !a.R_out ||
+        !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs || !a.mixed || !a.xn || (a.w_inject && !a.inject_out) ||
+        (a.apply && (!a.bo_prev || !a.inj_prev)) || (a.w_router && (!a.logits || !a.ids || !a.weights)) ||
+        (a.apply && a.inj_prev == a.inject_out) ||
+        (a.w_gate_sh && (!a.w_router || !a.gate_sh || (reinterpret_cast<uintptr_t>(a.w_gate_sh) & 15u) != 0)) ||
+        (a.xq_sh && !a.w_router)) {
+        basalt::log::error("basalt", "hc_fused_read: invalid arguments for a wide 8-bit read");
+        std::exit(1);
+    }
+    if (a.n_embd == Cfg256::N)
+        hc_fused_read_wide_hc8_cfg<Cfg256>(a, stream);
+    else
+        hc_fused_read_wide_hc8_cfg<Cfg512>(a, stream);
+}
+
 void hc_fused_read(const HcFusedArgs& a, void* stream) {
     if (a.i8_down != nullptr || a.i8_up != nullptr) {
         basalt::log::error("basalt", "hc_fused_read: the int8-row form is not built here");
@@ -1512,34 +1900,7 @@ void hc_fused_read(const HcFusedArgs& a, void* stream) {
         basalt::log::error("basalt", "hc_fused_read: a window of %d tokens%s", a.T, a.pub_ctr != nullptr ? " with published counts" : "");
         std::exit(1);
     }
-    const size_t N = (size_t) a.n_embd, D = HC * N, LR = (size_t) a.hc_lr, NE = (size_t) a.n_expert, KT = (size_t) a.k;
-    for (int t0 = 0; t0 < a.T; t0 += MAXT) {
-        const int m = std::min(MAXT, a.T - t0);
-        const bool last = t0 + m >= a.T;
-        HcFusedArgs b = a;
-        b.T = m;
-        auto at = [&](auto*& p, size_t per) { if (p != nullptr) p += (size_t) t0 * per; };
-        at(b.R, D);
-        at(b.R_out, D);
-        at(b.bo_prev, N);
-        at(b.inj_prev, (size_t) HC);
-        at(b.lo, LR);
-        at(b.rs, (size_t) HC);
-        at(b.inject_out, (size_t) HC);
-        at(b.mixed, N);
-        at(b.xn, D);
-        at(b.logits, NE);
-        at(b.ids, KT);
-        at(b.weights, KT);
-        at(b.gate_sh, (size_t) 1);
-        if (b.xq != nullptr) b.xq = (char*) b.xq + (size_t) t0 * (N / 32) * sizeof(HcQ81);
-        if (b.xq_sh != nullptr) b.xq_sh = (char*) b.xq_sh + (size_t) t0 * (N / 32) * sizeof(HcQ81);
-        // the tiles run side by side: each lets the next one in (the first once the kernel before the read is done)
-        b.next_early = last ? a.next_early : t0 > 0;
-        if (!last)
-            for (int r = 0; r < 4; ++r) { b.pf[r] = nullptr; b.pf_bytes[r] = 0; }
-        hc_fused_read_tile(b, stream, t0 > 0, t0 == 0);
-    }
+    hc_fused_read_wide_hc8(a, stream);
 }
 
 namespace {

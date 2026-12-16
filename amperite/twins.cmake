@@ -19,7 +19,6 @@ set(AMPERITE_TWINS
   src/models/hy4flash/kernels/ops.cu  models/hy4flash/kernels/ops.cu
   src/kernels/cuda/iq_kernels.cu  kernels/cuda/iq_kernels.cu
   src/models/qwen4exp/decode/dflash2.cpp  models/qwen4exp/decode/dflash2.cpp
-  src/models/qwen4exp/decode/layer.cpp  models/qwen4exp/decode/layer.cpp
   src/models/qwen4exp/decode/mtp/forward.cpp  models/qwen4exp/decode/mtp/forward.cpp
   src/models/qwen4exp/decode/mtp/load.cpp  models/qwen4exp/decode/mtp/load.cpp
   src/models/qwen4exp/decode/mtp/tensors.cpp  models/qwen4exp/decode/mtp/tensors.cpp

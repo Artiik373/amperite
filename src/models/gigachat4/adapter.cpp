@@ -235,7 +235,7 @@ public:
         return {{0, slots, (uint64_t) slots * blob}};
     }
 
-    int64_t kv_bytes() const override { return eng_.kv_bytes(); }
+    std::vector<CardKv> kv_by_card() const override { return {{0, (uint64_t) eng_.kv_bytes()}}; }
 
     std::string info_words() const override {
         return "expert_slots=" + std::to_string(eng_.cached_experts()) +
@@ -353,31 +353,7 @@ public:
     program::GpuModes gpu_modes() const override { return {1, 0, 0}; }
     model::TokenNames token_names() const override { return {{"<|message_sep|>\n\n", "</s>"}, "<|role_sep|>\n", "", "", "", ""}; }
 
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
-        if (a == "--kv") {
-            o.kv = args.next("--kv");
-            return true;
-        }
-        if (a == "--spec") {
-            o.spec = std::atoi(args.next("--spec"));
-            o.spec_given = true;
-            return true;
-        }
-        if (a == "--spec-oracle") {
-            o.spec_oracle = args.next("--spec-oracle");
-            return true;
-        }
-        if (a == "--diag-teacher") {
-            o.diag_teacher = true;
-            return true;
-        }
-        if (a == "--draft-log") {
-            core::diagnostics().draft_log = args.next("--draft-log");
-            return true;
-        }
-        return false;
-    }
-
+    // --kv, --spec, --spec-oracle, --diag-teacher and --draft-log are the common options
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (o.kv.empty()) o.kv = "fp16";
         if (o.kv != "fp16" && o.kv != "fp8") {

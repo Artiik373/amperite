@@ -136,6 +136,11 @@ int resident_plan(Context& context) {
         in.n_embd = g.n_embd;
         in.n_ff = g.n_ff;
         in.reserve = (uint64_t) std::max(o.peer_reserve_mib, 128) << 20;
+        if (!o.peer_reserves_mib.empty() && o.gpus.cards.size() > 1) {
+            in.reserves.reserve(o.gpus.cards.size() - 1);
+            for (size_t p = 0; p + 1 < o.gpus.cards.size(); ++p)
+                in.reserves.push_back((uint64_t) std::max(o.peer_reserve_for(p), 128) << 20);
+        }
         in.keep = [pin_map, first_keep](size_t card) -> uint64_t {
             return ((card == 1 ? first_keep : 0) + pin_map + (1 << 20) - 1) >> 20 << 20;   // whole MiB
         };
@@ -291,7 +296,7 @@ int resident_plan(Context& context) {
             if (o.serve) { std::printf("%s\n", line.c_str()); std::fflush(stdout); }
             else basalt::log::info("basalt generate", "%s", line.c_str());
         }
-        auto& pool = pool_store.emplace(plan.pool_workers, affinity);
+        auto& pool = pool_store.emplace(cpu::PoolCount{plan.pool_workers, plan.pool_workers_low}, affinity);
         if (pool.is_hybrid() && pool.affinity() != cpu::PoolAffinity::All) {
             const char* aff_str = pool.affinity() == cpu::PoolAffinity::PCores ? "p-cores" : "auto";
             basalt::log::info("basalt generate", "hybrid CPU detected (%d P-cores / %d threads, %d E-cores), pool workers: %d, affinity: %s",

@@ -7,6 +7,7 @@
 #include "models/hy4/engine.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/protocol.hpp"
@@ -380,22 +381,13 @@ public:
     }
     int max_slots() const override { return 1; }   // one slot: no slot flags
     program::GpuModes gpu_modes() const override { return {1, 0, 0}; } 
-    bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
+    // --trunk, --no-dfly, --relaxed-drafting; --kv and --spec are the common options
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, program::CommonOptions& o,
+                    int& code) const override {
         auto& ho = static_cast<Hy4Options&>(o);
-        if (name == "--kv") {
-            const std::string v = args.next("--kv");
-            if (v != "fp16" && v != "int8" && v != "q4_0" && v != "k8v4" && v != "fp8") {
-                basalt::log::error("basalt hy4", "--kv %s: expected fp16, int8, q4_0, k8v4 or fp8", v.c_str());
-                code = 2;
-                return true;
-            }
-            if (v != "fp16") {
-                basalt::log::warn("basalt hy4", "--kv %s: this model's caches stay fp16", v.c_str());
-            }
-            ho.kv = v;
-            return true;
-        } else if (name == "--trunk") {
-            const std::string v = args.next("--trunk");
+        switch (row.id) {
+        case model::Flag::trunk: {
+            const std::string v = value.text;
             if (v == "q8_0" || v == "q8") {
                 ho.trunk_type = 8;
             } else if (v == "q6_k" || v == "q6" || v == "q6_0") {
@@ -403,17 +395,11 @@ public:
             } else {
                 basalt::log::error("basalt hy4", "--trunk %s: expected q8_0 or q6_k", v.c_str());
                 code = 2;
-                return true;
             }
             return true;
-        } else if (name == "--no-dfly") {
-            ho.dfly = false;
-            return true;
-        } else if (name == "--spec") {
-            ho.spec = std::atoi(args.next("--spec"));
-            ho.spec_given = true;
-            return true;
-        } else if (name == "--relaxed-drafting") {
+        }
+        case model::Flag::no_dfly: ho.dfly = false; return true;
+        case model::Flag::relaxed_drafting:   // the value is optional: a number in (0, 1] when one follows
             ho.relaxed_drafting = 0.5f;
             if (args.peek() != nullptr) {
                 char* e = nullptr;
@@ -429,12 +415,17 @@ public:
                 }
             }
             return true;
+        default: return false;
         }
-        return false;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         auto& ho = static_cast<Hy4Options&>(o);
         if (ho.kv.empty()) ho.kv = "fp16";
+        if (ho.kv != "fp16" && ho.kv != "int8" && ho.kv != "q4_0" && ho.kv != "k8v4" && ho.kv != "fp8") {
+            basalt::log::error("basalt hy4", "--kv %s: expected fp16, int8, q4_0, k8v4 or fp8", ho.kv.c_str());
+            return 2;
+        }
+        if (ho.kv != "fp16") basalt::log::warn("basalt hy4", "--kv %s: this model's caches stay fp16", ho.kv.c_str());
         if (ho.relaxed_drafting > 0.0f) {
             basalt::log::warn("basalt hy4", "--relaxed-drafting %g accepts draft tokens the model would not pick",
                               (double) ho.relaxed_drafting);

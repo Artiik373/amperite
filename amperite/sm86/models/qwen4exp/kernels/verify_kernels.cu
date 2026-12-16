@@ -19,6 +19,22 @@
 #include <cstdlib>
 #include "basalt/log.hpp"
 
+// One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
+// any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
+// where the section stands; a part built as a .cu of its own would load at its own first use, which can fall inside
+// a decode window.
+
+// ---- verify_kernels_common.cuh ----
+// src/models/qwen4exp/kernels/verify_kernels_common.cuh - what the parts of verify_kernels.cu share: the GDN commit
+// names in basalt::kernels, the state-size constants and the launch-error check.
+#include "basalt/kernels/gdn_commit.cuh"
+#include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdlib>
+
 namespace basalt::kernels {
 using gdn_dev::CommitPre;
 using gdn_dev::commit_pre_load;
@@ -35,6 +51,23 @@ void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
 }
+}  // namespace
+}  // namespace basalt::kernels
+// ---- end verify_kernels_common.cuh ----
+// ---- verify_kernels_gdn.cuh ----
+// src/models/qwen4exp/kernels/verify_kernels_gdn.cuh - the GDN kernels of verify_kernels.cu: the conv and L2 passes,
+// the a/b gates, the step commit with its device-counter, lazy and segmented forms, and the step norms.
+
+#include "basalt/kernels/gdn_commit.cuh"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/wait_abort.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace basalt::kernels {
+namespace {
 
 __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(const float* __restrict__ hist,
                                                               const float* __restrict__ qkv,
@@ -482,8 +515,9 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     // reads the step's last word (it lands once that part is in L2), then looks at the stop word again
     uint64_t total_b = 0;
     for (int r = 0; r < kLazyPfRanges; ++r) total_b += pf.n[r];
+    const int pf_blocks = min((int) gridDim.x, kLazyPfBlocks);
     uint32_t acc = 0;
-    for (uint64_t o0 = (uint64_t) blockIdx.x * kLazyPfStep; o0 < total_b; o0 += (uint64_t) kLazyPfBlocks * kLazyPfStep) {
+    for (uint64_t o0 = (uint64_t) blockIdx.x * kLazyPfStep; o0 < total_b; o0 += (uint64_t) pf_blocks * kLazyPfStep) {
         const uint64_t o1 = min(o0 + kLazyPfStep, total_b);
         const char* last = nullptr;
         for (uint64_t o = o0; o < o1;) {
@@ -679,6 +713,19 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_seg_kernel(const SegRow*
                        beta + (size_t) r.row0 * h_v, z + r.row0 * vd, gamma, eps, y + r.row0 * vd, h_k, h_v, r.n, false, 0);
 }
 
+}  // namespace
+}  // namespace basalt::kernels
+// ---- end verify_kernels_gdn.cuh ----
+// ---- verify_kernels_rows.cuh ----
+// src/models/qwen4exp/kernels/verify_kernels_rows.cuh - the row kernels of verify_kernels.cu: embedding gather, stream
+// broadcast and copies, the PLE histogram, blob fetch, id gather and map, the row top probability and the dense steps.
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace basalt::kernels {
+namespace {
 __global__ void embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, const float* __restrict__ scales,
                                             const float* __restrict__ offsets, const int32_t* __restrict__ tokens,
                                             int64_t n, int code_bits, int code_bias, int group_elems,
@@ -811,6 +858,10 @@ __global__ void dense_steps_kernel(const int32_t* __restrict__ cells, int n, int
 }
 
 }  // namespace
+}  // namespace basalt::kernels
+// ---- end verify_kernels_rows.cuh ----
+
+namespace basalt::kernels {
 
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
     if (cap <= 0) return;
