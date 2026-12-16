@@ -90,7 +90,7 @@ class AnthropicEventsTests(unittest.TestCase):
             ],
             "stop_reason": "tool_use",
             "stop_sequence": None,
-            "usage": {"input_tokens": 3, "output_tokens": 12, "cache_read_input_tokens": 2},
+            "usage": {"input_tokens": 1, "output_tokens": 12, "cache_creation_input_tokens": 2, "cache_read_input_tokens": 2},
             "timings": {"predicted_n": 12},
             "logprobs": {
                 "content": [_lp("Hi"), _lp("!")],

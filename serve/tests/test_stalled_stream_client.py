@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from serve import handler as handler_mod  # noqa: E402
+from serve import handler_pages as handler_pages_mod  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.handler import serve  # noqa: E402
@@ -29,7 +29,7 @@ class StalledClient(unittest.TestCase):
         port = httpd.server_address[1]
         stuck = socket.socket()
         try:
-            with mock.patch.object(handler_mod, "STREAM_WRITE_TIMEOUT_S", 0.5):
+            with mock.patch.object(handler_pages_mod, "STREAM_WRITE_TIMEOUT_S", 0.5):
                 stuck.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
                 stuck.connect(("127.0.0.1", port))
                 body = json.dumps({"model": "basalt", "stream": True, "max_tokens": 400000,

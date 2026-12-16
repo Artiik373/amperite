@@ -14,8 +14,10 @@ from serve.frontend import EFFORT_TIERS, ChatTemplate, anthropic_to_messages, ef
 from serve.handler import serve
 from serve.models.deepseek41 import DeepSeek41, DeepseekTemplate
 from serve.models.ernie55 import Ernie55
+from serve.models.gigachat4 import GigaChat4
 from serve.models.gemma4 import Gemma4
 from serve.models.glm5next import Glm5Next
+from serve.models.hy4 import Hy4
 from serve.models.hy4flash import Hy4Flash
 from serve.models.inkling2 import Inkling2
 from serve.models.qwen import Qwen
@@ -130,7 +132,9 @@ def dialect_services(effort=None):
         ("glm5next", Glm5Next(), fixture("glm5next_chat_template.jinja")),
         ("hy4flash", Hy4Flash(), fixture("hy4_flash_chat_template.jinja")),
         ("inkling2", Inkling2(), fixture("inkling2_chat_template.jinja")),
-        ("gemma4", Gemma4(), fixture("gemma4_chat_template.jinja")))]
+        ("gemma4", Gemma4(), fixture("gemma4_chat_template.jinja")),
+        ("gigachat4", GigaChat4(), ""),
+        ("hy4", Hy4(), ""))]
 
 
 def concrete_dialects():
