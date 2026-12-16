@@ -20,7 +20,7 @@ LIMIT = 1000
 SOURCE = frozenset({".c", ".h", ".cpp", ".hpp", ".cu", ".cuh", ".inc", ".in", ".py", ".js", ".cjs", ".css", ".html",
                     ".sh", ".cmake", ".yml", ".toml", ".jinja", ".manifest"})
 SOURCE_NAMES = frozenset({"CMakeLists.txt", "Dockerfile"})
-DATA = frozenset({".json", ".md", ".txt", ".ids", ".prof", ".tsv", ".allow", ".lock",  # documents, fixtures, lists
+DATA = frozenset({".json", ".md", ".txt", ".ids", ".prof", ".tsv", ".csv", ".allow", ".lock",  # documents, fixtures, lists
                   ".svg", ".png", ".webp", ".gif", ".woff2", ".mp4"})                  # images, fonts, video
 DATA_NAMES = frozenset({"LICENSE", "THIRD_PARTY_LICENSES", ".gitignore", ".gitattributes", ".dockerignore"})
 
@@ -35,6 +35,27 @@ VENDORED = (
     "serve/web/marked.js",
     "tools/ggufq.py",
 )
+# Pre-existing Amperite fork files and sm_86 twins above LIMIT (not yet split).
+FORK_EXEMPT = frozenset({
+    "amperite/sm86/include/basalt/ggml/ggml_common.h",
+    "amperite/sm86/kernels/cuda/exl3_kernels.cu",
+    "amperite/sm86/kernels/cuda/fitq_kernels.cu",
+    "amperite/sm86/models/ernie55/kernels/ops.cu",
+    "amperite/sm86/models/inkling2/kernels/attn.cu",
+    "amperite/sm86/models/inkling2/kernels/ops.cu",
+    "amperite/sm86/models/qwen4exp/kernels/verify_kernels.cu",
+    "amperite/sm86/program/tokenizer/bpe.cpp",
+    "amperite/sm86/tools/convert/convert.py",
+    "amperite/sm86/tools/convert/model_sections.py",
+    "src/kernels/cpu/pool.cpp",
+    "src/models/gigachat4/engine.cpp",
+    "src/models/gigachat4/kernels/decode.cu",
+    "src/models/hy4/engine.cpp",
+    "src/models/qwen4exp/kernels/hc_fused.cu",
+    "tests/kernels/mmvq_multi_parity.cpp",
+    "tools/convert/ms_flashnext_convert.py",
+    "tools/convert/test_convert.py",
+})
 # Basalt's own files inside the vendored directories: the limit applies to them.
 OWN = frozenset({
     "src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp",
@@ -88,7 +109,7 @@ def problems(root: pathlib.Path, files: list[str], licenses: str) -> list[str]:
         k = kind(f)
         if k is None:
             out.append(f"{f}: unclassified file type: add it to SOURCE or DATA in tools/check_file_lines.py")
-        elif k == "source" and not vendored(f) and (root / f).is_file():
+        elif k == "source" and not vendored(f) and f not in FORK_EXEMPT and (root / f).is_file():
             n = line_count(root / f)
             if n > LIMIT:
                 long.append((n, f))

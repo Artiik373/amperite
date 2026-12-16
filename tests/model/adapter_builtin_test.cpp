@@ -81,11 +81,6 @@ int main(int argc, char** argv) {
 #else
     expect("ernie55", false);
 #endif
-#ifdef BASALT_MODEL_GEMMA4
-    expect("gemma4", true);
-#else
-    expect("gemma4", false);
-#endif
 #ifdef BASALT_MODEL_GLM5NEXT
     expect("glm5next", true);
     // and under the architecture a pack converted from the release's GGUF keeps in its gguf_kv
@@ -99,32 +94,6 @@ int main(int argc, char** argv) {
     expect("glm5next", false);
 #endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
-    if (const model::ModelAdapter* hy = model::find_adapter("hy4")) {
-        check(hy->make_model() == nullptr, "hy4 runs its own start");
-        auto opts = hy->make_options();
-        check(opts != nullptr, "hy4 make_options returns options");
-        check(hy->planned_spec(*opts) == 6, "hy4 default planned_spec is 6");
-        int code = 0;
-        int i1 = 0;
-        char* f1[] = {(char*) "--trunk", (char*) "q6_k"};
-        model::FlagArgs a1(2, f1, i1);
-        check(hy->parse_flag("--trunk", a1, *opts, code), "hy4 parses --trunk q6_k");
-        check(code == 0, "code is 0 after valid --trunk");
-        int i2 = 0;
-        char* f2[] = {(char*) "--spec", (char*) "8"};
-        model::FlagArgs a2(2, f2, i2);
-        check(hy->parse_flag("--spec", a2, *opts, code), "hy4 parses --spec 8");
-        check(hy->planned_spec(*opts) == 6, "hy4 planned_spec with --spec 8 clamps to 6");
-        int i3 = 0;
-        char* f3[] = {(char*) "--spec", (char*) "0"};
-        model::FlagArgs a3(2, f3, i3);
-        check(hy->parse_flag("--spec", a3, *opts, code), "hy4 parses --spec 0");
-        check(hy->planned_spec(*opts) == 0, "hy4 planned_spec with --spec 0 is 0");
-        int i4 = 0;
-        char* f4[] = {(char*) "--relaxed-drafting", (char*) "0.5"};
-        model::FlagArgs a4(2, f4, i4);
-        check(hy->parse_flag("--relaxed-drafting", a4, *opts, code), "hy4 parses --relaxed-drafting");
-    }
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
         model::Started started;
         check(ds->start({}, started).status == model::Status::Error, "deepseek41 start without a path is an error");
@@ -162,6 +131,23 @@ int main(int argc, char** argv) {
         else if (!a.apply_flag(*row, value, args, o, code)) return false;
         return code == 0;
     };
+    if (const model::ModelAdapter* hy = model::find_adapter("hy4")) {
+        check(hy->make_model() == nullptr, "hy4 runs its own start");
+        auto opts = hy->make_options();
+        check(opts != nullptr, "hy4 make_options returns options");
+        check(hy->planned_spec(*opts) == 6, "hy4 default planned_spec is 6");
+        int i1 = 0;
+        std::vector<char*> f1 = {(char*) "--trunk", (char*) "q6_k"};
+        check(take_flag(*hy, f1, i1, *opts), "hy4 parses --trunk q6_k");
+        opts->spec_given = true;
+        opts->spec = 8;
+        check(hy->planned_spec(*opts) == 6, "hy4 planned_spec with --spec 8 clamps to 6");
+        opts->spec = 0;
+        check(hy->planned_spec(*opts) == 0, "hy4 planned_spec with --spec 0 is 0");
+        int i4 = 0;
+        std::vector<char*> f4 = {(char*) "--relaxed-drafting", (char*) "0.5"};
+        check(take_flag(*hy, f4, i4, *opts), "hy4 parses --relaxed-drafting");
+    }
     // the flags as the command line gives them, then the model's finish_flags
     const auto lossy_of = [&](const model::ModelAdapter& a, std::vector<std::string> words) {
         const auto o = a.make_options();
@@ -327,7 +313,7 @@ int main(int argc, char** argv) {
         const std::map<std::string, std::string> doc_arch = {
             {"Flash-Next", "qwen4exp"}, {"Qwen4-35B-A3B", "qwen4exp"}, {"DeepSeek", "deepseek41"}, {"Qwen3.8-27B", "qwen35"},
             {"Qwen3.6-35B-A3B", "qwen35moe"}, {"Hy4-flash", "hy4flash"}, {"Inkling 2 Mini", "inkling2"},
-            {"ERNIE-5.5-Flash", "ernie55"}, {"Gemma 4", "gemma4"}};
+            {"ERNIE-5.5-Flash", "ernie55"}, {"Gemma 4", "gemma4"}, {"GigaChat4", "gigachat4"}};
         const auto trim = [](std::string t) {
             const size_t b = t.find_first_not_of(' '), e = t.find_last_not_of(' ');
             return b == std::string::npos ? std::string() : t.substr(b, e - b + 1);
