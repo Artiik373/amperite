@@ -163,8 +163,10 @@ class NgramTable:
         md = head.get("__metadata__") or {}
         if (md.get("format"), md.get("codebook")) != ("exl3_ngram_trellis", "mul1"):
             raise S.ConvertError(f"{self.path}: not an exl3_ngram_trellis table of mul1 rows")
-        if md.get("row_dim") != str(X.NGRAM_DIM):
-            raise S.ConvertError(f"{self.path}: rows of {md.get('row_dim')} values, not {X.NGRAM_DIM}; "
+        arch = kv.get("general.architecture", "")
+        dim = int(kv.get(f"{arch}.embedding_length_per_layer_input") or X.NGRAM_DIM)
+        if md.get("row_dim") != str(dim):
+            raise S.ConvertError(f"{self.path}: rows of {md.get('row_dim')} values, not {dim}; "
                                  "--ngram-from-base takes the base pack's table instead")
 
         def one(suffix, dtype, shape):
@@ -175,7 +177,6 @@ class NgramTable:
             return found[0][0], np.fromfile(self.path, dtype={"I64": "<i8", "F16": "<f2"}[dtype],
                                             count=(b - a) // ITEMSIZE[dtype], offset=base + a)
 
-        arch = kv.get("general.architecture", "")
         heads = NGRAM_HEADS
         pairs = {}
         for key in ("head_offsets", "head_vocab_sizes", "layer_multipliers"):
@@ -187,13 +188,14 @@ class NgramTable:
             pairs[key] = [int(x) for x in v]
             if pairs[key] != [int(x) for x in kv.get(f"{arch}.ple.{key}", [])]:
                 raise S.ConvertError(f"{self.path}: {key} differs from the pack's {arch}.ple.{key}")
-        name, bias = one(".head_bias", "F16", [heads, X.NGRAM_DIM])
+        name, bias = one(".head_bias", "F16", [heads, dim])
         if pairs["head_offsets"] != [sum(pairs["head_vocab_sizes"][:h]) for h in range(heads)]:
             raise S.ConvertError(f"{self.path}: head_offsets are not the running sum of head_vocab_sizes")
         if not np.isfinite(bias).all():
             raise S.ConvertError(f"{self.path}: head_bias has a non-finite value")
+        self.dim = dim
         self.bias = bias.tobytes()
-        self.bias_shape = [X.NGRAM_DIM, heads]   # GGUF order: the fast axis first
+        self.bias_shape = [dim, heads]   # GGUF order: the fast axis first
         stem = name[:-len(".head_bias")]
         shards = {}
         for k, v in head.items():
@@ -203,10 +205,10 @@ class NgramTable:
         if not shards or sorted(shards) != list(range(len(shards))):
             raise S.ConvertError(f"{self.path}: the shards of {stem} are not numbered 0 .. n - 1")
         words = shards[0]["shape"][1]
-        try:
-            self.k = X.ngram_bits(words)
-        except X.Exl3Error as e:
-            raise S.ConvertError(f"{self.path}: {e}") from None
+        # an fp16 scale, then a ring of `dim` steps of K bits
+        self.k = (words - 1) * 16 // dim
+        if not 1 <= self.k <= 8 or (words - 1) * 16 != dim * self.k:
+            raise S.ConvertError(f"{self.path}: n-gram rows of {words} uint16 are not a scale and a ring of {dim} values")
         self.row_bytes = 2 * words
         self.rows = 0
         end = shards[0]["data_offsets"][0]
@@ -218,6 +220,7 @@ class NgramTable:
             end = b
             self.rows += v["shape"][0]
         # the table may end in padding rows past the last head's vocabulary, as BASE's does
+        rows = self.rows if rows is None else rows   # no BASE: the heads' vocabularies are the check
         if self.rows != rows or self.rows < sum(pairs["head_vocab_sizes"]):
             raise S.ConvertError(f"{self.path}: {self.rows} rows, the pack's table has {rows} and the heads' vocabularies "
                                  f"add up to {sum(pairs['head_vocab_sizes'])}")
@@ -229,6 +232,7 @@ class NgramTable:
         self.nbytes = self.rows * self.row_bytes
         self.type_id = NGRAM_TYPE_BASE + self.k
         self.type_name = f"EXL3R_{self.k}"
+        self.form = f"EXL3 rows of {self.k} bits per value"
 
     def part(self) -> "Stream":
         """The rows as a stream of whole rows, each row's fp16 scale checked finite on the way (the copy reads them once)."""
@@ -252,10 +256,76 @@ class NgramTable:
                 yield b
 
 
+class NgramBf16:
+    """An n-gram table stored unquantized: BF16 shards of rows that follow one another in the file, copied as they are
+    (no per-head bias).  `kv`'s hash constants must equal the file's."""
+
+    bias = None
+    type_name, type_id = "BF16", 30
+    form = "BF16 rows"
+
+    def __init__(self, path, kv: dict):
+        self.path = pathlib.Path(path)
+        head, base = S.read_safetensors_header(self.path)
+        arch = kv.get("general.architecture", "")
+        self.dim = int(kv.get(f"{arch}.embedding_length_per_layer_input") or 0)
+
+        def one(suffix):
+            found = [v for k, v in head.items() if k.endswith(suffix)]
+            if len(found) != 1 or found[0]["dtype"] != "I64":
+                raise S.ConvertError(f"{self.path}: expected one I64 tensor *{suffix}")
+            a, b = found[0]["data_offsets"]
+            return np.fromfile(self.path, dtype="<i8", count=(b - a) // 8, offset=base + a).tolist()
+
+        for suffix, key in ((".ngram_heads_offsets", "head_offsets"), (".ngram_heads_vocab_sizes", "head_vocab_sizes"),
+                            (".layer_multipliers", "layer_multipliers")):
+            want = [int(x) for x in kv.get(f"{arch}.ple.{key}", [])]
+            if not want or one(suffix) != want:
+                raise S.ConvertError(f"{self.path}: {suffix[1:]} differs from the pack's {arch}.ple.{key}")
+        shards = {int(m.group(1)): v for k, v in head.items()
+                  for m in [re.search(r"ngram_embedding\.shard_(\d+)\.weight$", k)] if m}
+        if not shards or sorted(shards) != list(range(len(shards))):
+            raise S.ConvertError(f"{self.path}: the n-gram table shards are not numbered 0 .. n - 1")
+        self.rows, end = 0, shards[0]["data_offsets"][0]
+        for i in range(len(shards)):
+            v = shards[i]
+            a, b = v["data_offsets"]
+            if v["dtype"] != "BF16" or v["shape"][1:] != [self.dim] or a != end or b - a != v["shape"][0] * 2 * self.dim:
+                raise S.ConvertError(f"{self.path}: shard {i} is not BF16 rows of {self.dim} that follow shard {i - 1}")
+            end = b
+            self.rows += v["shape"][0]
+        if self.rows < sum(int(x) for x in kv[f"{arch}.ple.head_vocab_sizes"]):
+            raise S.ConvertError(f"{self.path}: {self.rows} rows, fewer than the heads' vocabularies")
+        self.offset = base + shards[0]["data_offsets"][0]
+        self.nbytes = self.rows * 2 * self.dim
+
+    def part(self) -> "Stream":
+        return Stream(self.nbytes, self._chunks())
+
+    def _chunks(self):
+        left = self.nbytes
+        with open(self.path, "rb") as f:
+            f.seek(self.offset)
+            while left > 0:
+                b = f.read(min(COPY_CHUNK & ~1, left))
+                if not b or len(b) % 2:
+                    raise S.ConvertError(f"{self.path}: short read of the table")
+                if np.any((np.frombuffer(b, dtype="<u2") & 0x7F80) == 0x7F80):
+                    raise S.ConvertError(f"{self.path}: the table has a non-finite value")
+                left -= len(b)
+                yield b
+
+
+def ngram_table(path, kv: dict):
+    """The checkpoint's n-gram table without a BASE pack: EXL3 rows or unquantized BF16 rows."""
+    md = S.read_safetensors_header(pathlib.Path(path))[0].get("__metadata__") or {}
+    return NgramTable(path, kv, None) if md.get("format") == "exl3_ngram_trellis" else NgramBf16(path, kv)
+
+
 def ngram_source(ngram, ck_dir, base_name: str, base_type: str, from_base: bool = False) -> str:
     """Which n-gram table the pack gets, in words: the checkpoint's rows (`ngram`, an NgramTable) or BASE's table."""
     if ngram is not None:
-        return f"n-gram table: {NGRAM_FILE} of the checkpoint, EXL3 rows of {ngram.k} bits per value ({ngram.rows} rows)"
+        return f"n-gram table: {NGRAM_FILE} of the checkpoint, {ngram.form} ({ngram.rows} rows)"
     why = f"{NGRAM_FILE} is not used (--ngram-from-base)" if from_base else f"{ck_dir} has no {NGRAM_FILE}"
     return f"n-gram table: {base_name}'s {base_type} table; {why}"
 

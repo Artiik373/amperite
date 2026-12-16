@@ -691,7 +691,9 @@ class MtpGguf:
         "ffn_gate_exps.weight": None, "ffn_up_exps.weight": None, "ffn_down_exps.weight": None,
     }
 
-    def __init__(self, model, layer: int):
+    def __init__(self, model, layer: int, compat_bf16: bool = False):
+        self.compat_bf16 = compat_bf16
+        self.rounded: list[str] = []
         p = f"blk.{layer}."
         self.where = {n[len(p):]: model.where[n] for n in model.where if n.startswith(p)}
         if set(self.where) != set(self.NAMES):
@@ -735,9 +737,17 @@ class MtpGguf:
                     raw, kind = q8_0(np.ascontiguousarray(arr)), "q8_0"
                 else:
                     u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
-                    if np.count_nonzero(u32 & 0xFFFF):
-                        raise ConvertError(f"next-n tensor {name} is not exact in BF16")
-                    raw, kind = (u32 >> 16).astype("<u2").tobytes(), "bf16"
+                    if not np.count_nonzero(u32 & 0xFFFF):
+                        raw = (u32 >> 16).astype("<u2").tobytes()
+                    elif self.compat_bf16:
+                        if not np.isfinite(arr).all():
+                            raise ConvertError(f"next-n tensor {name} has non-finite values")
+                        raw = ggufq.quantize(np.ascontiguousarray(arr, dtype=np.float32),
+                                             ggufq.GGMLQuantizationType.BF16).tobytes()
+                        self.rounded.append(name)
+                    else:
+                        raise ConvertError(f"next-n tensor {name} is not exact in BF16; use --compat-bf16 (rounds to nearest-even)")
+                    kind = "bf16"
             pad = (-off) % 256
             if pad:
                 yield b"\0" * pad

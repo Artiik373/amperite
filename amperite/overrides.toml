@@ -626,3 +626,8 @@ ported_from = "0d61bea7"
 path = "tools/gguf_reader.py"
 kind = "patch"
 ported_from = "0d61bea7"
+
+[[file]]
+path = "docs/model-file/qwen4-35b-a3b.md"
+kind = "patch"
+ported_from = "0d61bea7"

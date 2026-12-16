@@ -105,7 +105,13 @@ bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint6
 
 ModelGeometry MtpDrafter::draft_geometry(const MtpFiles& files, const ModelGeometry& g) {
     ModelGeometry d = g;
-    const uint64_t blob = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+    uint64_t blob = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+    {   // a native experts line in the index gives the real blob size
+        std::vector<Tensor> tensors;
+        ExpertFormat ex;
+        std::string err;
+        if (parse_index(files.index, tensors, ex, err) && ex.native) blob = ex.blob;
+    }
     if (blob > 0 && files.experts.size() >= blob) d.n_expert = (int64_t) (files.experts.size() / blob);
     return d;
 }

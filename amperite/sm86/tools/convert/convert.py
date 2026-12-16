@@ -97,6 +97,11 @@ From an ERNIE-5.5-Flash checkpoint (no --sections-from; tools/convert/checkpoint
                      norms / mHC / sinks / routers F32. Attach the bundled DSpark drafter (`model.mtp.*`) afterwards
                      with tools/convert/dspark_ernie55_attach.py --checkpoint DIR --into MODEL.basalt.
 
+From an EXL3 checkpoint and the original model (--exl3 with --checkpoint; exl3_original.py)
+    python3 tools/convert/convert.py --exl3 DIR --checkpoint ORIGINAL --drafter DFLASH2_DIR --out MODEL.basalt
+  Metadata, tokenizer, MTP drafter and vision tower from ORIGINAL (its config and tokenizer files and the shards with
+  the mtp.*, model.visual.* and ple tensors); no other pack is read.
+
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
                      routed experts keep their trellis words and fp16 scale vectors (tools/convert/exl3_checkpoint.py).
@@ -1073,7 +1078,7 @@ def convert(a) -> None:
         arch.split_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
         dropped = arch.dropped_layers(model.files[0].metadata)
         # the next-n block becomes the drafter (mtp/*) unless --mtp-source gives one
-        next_n = S.MtpGguf(model, dropped[0]) if len(dropped) == 1 and not a.mtp_source and base is None else None
+        next_n = S.MtpGguf(model, dropped[0], a.compat_bf16) if len(dropped) == 1 and not a.mtp_source and base is None else None
         for layer in dropped:
             print(f"note: layer {layer} (the GGUF's MTP block) is left out of the main layers"
                   f"{'; it is the drafter' if next_n else ''}", flush=True)
@@ -1263,7 +1268,8 @@ def convert(a) -> None:
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),
                                                   "expert_format": mtp.expert_format, "draft_vocab": draft_vocab is not None,
                                                   "dense": ({"tuning": "self_distilled", "sha256": mtp.tuned_sha256}
-                                                            if mtp.tuned else {"tuning": None})},
+                                                            if mtp.tuned else {"tuning": None}),
+                                                  **({"bf16_rounded": mtp.rounded} if getattr(mtp, "rounded", None) else {})},
                 "vision": base_meta.get("vision") if base is not None else None if not vision else {"mmproj": "vision/mmproj", "mmproj_bytes": mmproj.stat().st_size,
                                                     "extra": [v[0] for v in vision_extra]},
                 **({"dspark": dspark_record(dspark)} if dspark else {}),
@@ -1671,8 +1677,9 @@ def ngram_tensors(ngram, base_tensors: dict, offs: dict) -> dict:
     import exl3_checkpoint as E
     if ngram is None:
         return {n: {**base_tensors[n], "offset": offs[n]} for n in (E.NGRAM_BIAS_NAME, E.NGRAM_NAME) if n in base_tensors}
-    return {E.NGRAM_BIAS_NAME: {"type": "F16", "type_id": 1, "shape": ngram.bias_shape, "bytes": len(ngram.bias),
-                                "offset": offs[E.NGRAM_BIAS_NAME]},
+    bias = {} if ngram.bias is None else {E.NGRAM_BIAS_NAME: {
+        "type": "F16", "type_id": 1, "shape": ngram.bias_shape, "bytes": len(ngram.bias), "offset": offs[E.NGRAM_BIAS_NAME]}}
+    return {**bias,
             E.NGRAM_NAME: {"type": ngram.type_name, "type_id": ngram.type_id,
                            "shape": [base_tensors[E.NGRAM_NAME]["shape"][0], ngram.rows],
                            "bytes": ngram.nbytes, "offset": offs[E.NGRAM_NAME]}}
@@ -2179,6 +2186,14 @@ def main():
             ap.error("--fitq takes only --checkpoint, --drafter-from, --out, --name, --workers and --force")
         import fitq_checkpoint
         fitq_checkpoint.build(a, Job, fingerprint, model_license, die)
+        return
+    if a.exl3 and a.checkpoint and not a.sections_from and not a.as_stored:
+        extra = [k for k, v in vars(a).items() if v not in (None, False, ap.get_default(k))
+                 and k not in ("exl3", "checkpoint", "drafter", "out", "name", "workers", "force", "dense_q8_0")]
+        if extra or not a.out:
+            ap.error("--exl3 with --checkpoint takes --out, --drafter, --dense-q8-0, --name, --workers and --force")
+        import exl3_original
+        exl3_original.build(a, sys.modules[__name__])
         return
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")

@@ -740,6 +740,10 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
             t.shape[1] > (1u << 24)) return 0;
         return t.shape[1] * ms_row_bytes(t.shape[0], ms_bits(t.type)) + t.shape[0];
     }
+    if (t.type > 180 && t.type <= 188) {   // EXL3 n-gram rows: an fp16 scale, then K bits per value of the model's row width
+        if (t.shape.size() != 2 || t.shape[0] == 0 || t.shape[0] % 32 || t.shape[0] > 160 || t.shape[1] > (1u << 30)) return 0;
+        return t.shape[1] * (2 + t.shape[0] * (t.type - 180) / 8);
+    }
     int be = 0, bb = 0;
     if (t.shape.empty() || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be) return 0;
     uint64_t elements = 1;

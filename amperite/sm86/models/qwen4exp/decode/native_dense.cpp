@@ -241,7 +241,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             for (const auto& tensor : gguf.tensors()) {
                 uint64_t bytes = 0;
                 if (basalt::fitq1_tensor_type(tensor.type) || basalt::exl3_tensor_type(tensor.type) ||
-                    basalt::ms_tensor_type(tensor.type)) {   // trellis + signs
+                    basalt::ms_tensor_type(tensor.type) || (tensor.type > 180 && tensor.type <= 188)) {   // trellis + signs
                     bytes = basalt::tensor_payload_bytes(tensor);
                     if (bytes == 0) { err = "native dense: invalid trellis geometry " + tensor.name; return false; }
                 } else {
