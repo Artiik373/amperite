@@ -488,9 +488,9 @@ inline size_t scan_upper_lower(const uint8_t* s, size_t size, const uint16_t* ta
     return last_both_end;
 }
 
-}  // namespace
 
-void pretok_o200k(const char* text, size_t size, std::vector<size_t>& ends) {
+template <bool kContractions, int kDigits>
+void pretok_split(const char* text, size_t size, std::vector<size_t>& ends) {
     ends.clear();
     if (!text || size == 0) return;
     if (ends.capacity() < size / 3 + 16) ends.reserve(size / 3 + 16);
@@ -498,6 +498,7 @@ void pretok_o200k(const char* text, size_t size, std::vector<size_t>& ends) {
     const uint16_t* table = cpt_flag_table();
     const uint8_t* bmp = bmp_case_table();
     constexpr uint16_t kNotOther = kWhitespace | kLetter | kNumber;
+    auto fin = [&](size_t e) { return kContractions ? apply_contraction(s, size, e) : e; };
 
     for (size_t pos = 0; pos < size;) {
         const uint8_t b0 = s[pos];
@@ -505,7 +506,7 @@ void pretok_o200k(const char* text, size_t size, std::vector<size_t>& ends) {
             size_t q = pos + 2;
             while (q < size && is_ascii_lower(s[q])) ++q;
             if (q < size && s[q] >= 0x80) q = scan_lower_tail(s, size, table, bmp, q);
-            pos = apply_contraction(s, size, q);
+            pos = fin(q);
             ends.push_back(pos);
             continue;
         }
@@ -513,7 +514,7 @@ void pretok_o200k(const char* text, size_t size, std::vector<size_t>& ends) {
             size_t q = pos + 1;
             while (q < size && is_ascii_lower(s[q])) ++q;
             if (q < size && s[q] >= 0x80) q = scan_lower_tail(s, size, table, bmp, q);
-            pos = apply_contraction(s, size, q);
+            pos = fin(q);
             ends.push_back(pos);
             continue;
         }
@@ -540,7 +541,7 @@ void pretok_o200k(const char* text, size_t size, std::vector<size_t>& ends) {
             size_t up_end = 0;
             size_t end = scan_upper_lower(s, size, table, bmp, pos, up_end);
             if (end == 0) end = up_end;
-            pos = apply_contraction(s, size, end);
+            pos = fin(end);
             ends.push_back(pos);
             continue;
         }
@@ -548,7 +549,7 @@ void pretok_o200k(const char* text, size_t size, std::vector<size_t>& ends) {
             size_t dummy = 0;
             size_t end = (cur.next < size) ? scan_upper_lower(s, size, table, bmp, cur.next, dummy) : 0;
             if (end == 0) end = scan_upper_lower(s, size, table, bmp, pos, dummy);
-            pos = apply_contraction(s, size, end);
+            pos = fin(end);
             ends.push_back(pos);
             continue;
         }
@@ -560,7 +561,7 @@ void pretok_o200k(const char* text, size_t size, std::vector<size_t>& ends) {
                     size_t end = scan_upper_lower(s, size, table, bmp, cur.next, up_end);
                     if (end == 0 && up_end > cur.next) end = up_end;
                     if (end != 0) {
-                        pos = apply_contraction(s, size, end);
+                        pos = fin(end);
                         ends.push_back(pos);
                         continue;
                     }
@@ -572,7 +573,7 @@ void pretok_o200k(const char* text, size_t size, std::vector<size_t>& ends) {
         if (cur.fl & kNumber) {
             size_t q = cur.next;
             int run = 1;
-            while (run < 3 && q < size) {
+            while (run < kDigits && q < size) {
                 const uint8_t nb = s[q];
                 if (nb < 0x80) {
                     if (!is_ascii_digit(nb)) break;
@@ -657,5 +658,12 @@ void pretok_o200k(const char* text, size_t size, std::vector<size_t>& ends) {
         ends.push_back(pos);
     }
 }
+
+}  // namespace
+
+void pretok_o200k(const char* text, size_t size, std::vector<size_t>& ends) { pretok_split<true, 3>(text, size, ends); }
+
+/// The Tekken split: the o200k expression without the contraction suffix and with one number a piece.
+void pretok_tekken(const char* text, size_t size, std::vector<size_t>& ends) { pretok_split<false, 1>(text, size, ends); }
 
 }  // namespace basalt::program::tokenizer
