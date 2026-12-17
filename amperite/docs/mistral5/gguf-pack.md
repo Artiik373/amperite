@@ -6,7 +6,7 @@ Unlike `mistral5_pack.py` it changes values: a GGUF holds quantised weights and 
 
 ```
 python amperite/sm86/tools/convert/mistral5_gguf_pack.py --src <file>.gguf --out <name>.basalt --dry-run
-python amperite/sm86/tools/convert/mistral5_gguf_pack.py --src <file>.gguf --out <name>.basalt [--jobs 4]
+python amperite/sm86/tools/convert/mistral5_gguf_pack.py --src <file>.gguf --out <name>.basalt [--jobs N]
 ```
 
 `--dry-run` reads the header only: it checks the metadata, derives the layer pattern, maps every GGUF tensor to its release name

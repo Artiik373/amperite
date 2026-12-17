@@ -54,6 +54,8 @@ EXPERT_PART_ROWS = ((FFN, LATENT), (LATENT, FFN))   # w1 [4096][768], w2 [768][4
 BLOB_BYTES = sum(r * c // 2 + r * c // 32 for r, c in EXPERT_PART_ROWS)
 E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=np.float32)
 E2M1_MID = np.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=np.float32)
+# the nearest E2M1 code of a value in quarter steps: every midpoint is a multiple of 0.25, so a bin never straddles one
+_E2M1_BIN = np.searchsorted(E2M1_MID, (np.arange(25) + 0.5) / 4).astype(np.uint8)
 
 
 class PackError(Exception):
@@ -94,19 +96,18 @@ def reorder_updates(w: np.ndarray, to_release: bool) -> np.ndarray:
 
 def mxfp4(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """x [rows][n] float32, n a multiple of 32 -> (codes [rows][n / 2] u8, E8M0 scales [rows][n / 32] u8).
-    Two E2M1 values a byte, the even element in the low nibble."""
+    Two E2M1 values a byte, the even element in the low nibble. The scale is the better of two candidates by squared error."""
     rows, n = x.shape
     b = np.ascontiguousarray(x, dtype=np.float32).reshape(-1, 32)
     a = np.abs(b)
     amax = a.max(axis=1)
     e0 = np.floor(np.log2(np.where(amax > 0, amax, 1.0))) - 2
-    best_err = None
-    best_e = best_idx = None
+    best_err = best_e = best_idx = None
     for d in (0, 1):
         e = np.clip(e0 + d, -126, 127)
-        s = np.exp2(e)[:, None].astype(np.float32)
-        idx = np.searchsorted(E2M1_MID, a / s).astype(np.uint8)
-        err = ((E2M1[idx] * s - a) ** 2).sum(axis=1)
+        y = a * np.exp2(-e).astype(np.float32)[:, None]                       # exact: a power-of-two scale
+        idx = _E2M1_BIN[np.minimum(y * 4, 24).astype(np.uint8)]
+        err = ((E2M1[idx] - y) ** 2).sum(axis=1) * np.exp2(2 * e)
         if best_err is None:
             best_err, best_e, best_idx = err, e, idx
         else:
@@ -497,7 +498,7 @@ def main(argv=None) -> int:
     ap.add_argument("--src", required=True, help="the nemochonk GGUF")
     ap.add_argument("--out", required=True)
     ap.add_argument("--name", default=None)
-    ap.add_argument("--jobs", type=int, default=4, help="worker processes for the experts")
+    ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 8) - 4), help="worker processes for the experts")
     ap.add_argument("--dry-run", action="store_true", help="check the GGUF header against the engine's loader, write nothing")
     ap.add_argument("--force", action="store_true")
     a = ap.parse_args(argv)
