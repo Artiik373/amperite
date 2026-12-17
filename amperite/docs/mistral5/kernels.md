@@ -20,6 +20,7 @@ Reused, not new: `router_bf16` (Sigmoid gate, k 10, 512 experts, `weight_scale` 
 | `index_k_write` | indexer.cu | k `[T,128]` | LayerNorm (eps 1e-6), E4M3 quantisation, writes code and scale to the key cache. |
 | `index_topk` | indexer.cu | cache of N keys, topk 2048 | Logits `sum_h w_h*relu(q8.k8)*kscale`, radix select, ascending ids. With N <= topk the list is the identity. |
 | `sparse_mqa` | attention.cu | 16 q heads, 1 KV head, dim 256, NoPE, scale 1/16 | Attention over the selected ids: 16 fixed splits of the list, a lane a key per tile of 32 rows, online softmax, then a merge. Needs `sparse_mqa_ws_floats` of workspace. |
+| `bf16_linear` | linear.cu | x `[T,K]` fp32, w `[N,K]` BF16 | Prompt-path linear on the tensor cores (mma m16n8k16, fp32 accumulate), x rounded to bf16, y optionally rounded. Decode of one token uses `bf16_gemv`. |
 | `experts_plan` | experts.cu | ids `[T,10]` | Groups (token, slot) pairs by expert, up to 8 pairs a group. |
 | `experts_forward` | experts.cu | 512 experts, 768 to 4096 to 768, MXFP4 | Non-gated expert MLP on MXFP4 blobs: up, clamped relu2, square, down, weighted slot sum. Blob layout in [pack](pack.md). |
 
@@ -36,6 +37,7 @@ router weight to bf16 per pair, then the slot sum. The dense FFN uses end roundi
   1 token and of 2+4 tokens, bit for bit (state and output).
 - indexer: codes bit-equal, scales within a differing fraction of 2e-3, top-k set equal; N <= 2048 gives the identity.
 - sparse MQA against `ref::sparse_mqa`; window invariance.
+- `bf16_linear` against `ref::bf16_linear` (T 70, N 1000: not tile multiples); one-row invariance.
 - experts: against `ref::expert_one` for random blobs; invariance of one token's output to the other tokens in the batch.
 
 `amperite/tests/models/mistral5/geometry_test.cpp` (CPU): the block plan of the real pattern (40 blocks, 32 GDP, 8 attention,
@@ -44,5 +46,5 @@ router weight to bf16 per pair, then the slot sum. The dense FFN uses end roundi
 ## Microbench lines
 
 The parity binary prints `bench <name> us GB/s` for: the wide residual write and read, `clamped_relu2 16x4096`,
-`gdp_conv T=1`, `gdp_recur T=1` and `T=256`, `index_topk ctx=32768 T=1`, `sparse_mqa T=1 topk=2048`, and `experts_forward`
-at several token counts.
+`gdp_conv T=1`, `gdp_recur T=1` and `T=256`, `index_topk ctx=32768 T=1`, `sparse_mqa T=1 topk=2048`, `experts_forward`
+at several token counts, and `bf16_linear T=512 3072->9216`.

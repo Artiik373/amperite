@@ -101,6 +101,12 @@ void index_k_write(const IndexDims& d, const float* k, const uint16_t* ln_w, con
 void index_topk(const IndexDims& d, const uint8_t* q8, const float* wq, const uint8_t* k_codes, const float* k_scale,
                 int pos0, int n_tokens, float* logits, int ctx_max, int32_t* idx, void* stream);
 
+// ----------------------------------------------------------------------------------------------------- linear
+
+/// y [T][n_out] = bf16(x [T][n_in]) . w^T for a BF16 weight w [n_out][n_in], fp32 accumulation, y rounded to bf16 when
+/// round_out. For the prompt path; n_in a multiple of 32. One token at a time is bf16_gemv's.
+void bf16_linear(const float* x, const uint16_t* w, float* y, int n_tokens, int n_in, int n_out, bool round_out, void* stream);
+
 // -------------------------------------------------------------------------------------------------- attention
 
 struct AttnDims {

@@ -53,6 +53,15 @@ inline void wide_write_read(const WideDims& d, int T, float* streams, const floa
     }
 }
 
+inline void bf16_linear(const float* x, const uint16_t* w, float* y, int T, int n_in, int n_out, bool round_out) {
+    for (int t = 0; t < T; ++t)
+        for (int n = 0; n < n_out; ++n) {
+            double s = 0;
+            for (int k = 0; k < n_in; ++k) s += (double) bf16r(x[(size_t) t * n_in + k]) * bf16_to_f32(w[(size_t) n * n_in + k]);
+            y[(size_t) t * n_out + n] = round_out ? bf16r((float) s) : (float) s;
+        }
+}
+
 inline void clamped_relu2(const float* x, float* out, int64_t n, float scale, bool round_mid) {
     for (int64_t i = 0; i < n; ++i) {
         float c = (float) (scale * std::tanh((double) x[i] / scale));

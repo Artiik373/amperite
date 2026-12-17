@@ -520,6 +520,32 @@ void test_experts(Timer& tm) {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------------------------------------- linear
+void test_linear(Timer& tm) {
+    const int T = 70, K = 3072, N = 1000;  // T and N are not multiples of the tile
+    auto x = rand_bf16_f32((size_t) T * K, 1.0f);
+    auto w = rand_bf16((size_t) N * K, 0, 0.05f);
+    Dev<float> dx, dy((size_t) T * N);
+    Dev<uint16_t> dw;
+    dx.up(x);
+    dw.up(w);
+    bf16_linear(dx.p, dw.p, dy.p, T, K, N, true, nullptr);
+    std::vector<float> want((size_t) T * N);
+    ref::bf16_linear(x.data(), w.data(), want.data(), T, K, N, true);
+    report("bf16_linear", compare(dy.down(), want), 1.5e-2);
+    Dev<float> d1((size_t) N);
+    bf16_linear(dx.p + (size_t) 5 * K, dw.p, d1.p, 1, K, N, true, nullptr);
+    expect("bf16_linear window invariance",
+           std::memcmp(d1.down().data(), dy.down().data() + (size_t) 5 * N, (size_t) N * sizeof(float)) == 0);
+    Dev<float> bx((size_t) 512 * K), by((size_t) 512 * 9216);
+    Dev<uint16_t> bw((size_t) 9216 * K);
+    cudaMemset(bx.p, 0, bx.n * sizeof(float));
+    cudaMemset(bw.p, 0, bw.n * sizeof(uint16_t));
+    bench_line("bf16_linear T=512 3072->9216",
+               tm.us([&](cudaStream_t s) { bf16_linear(bx.p, bw.p, by.p, 512, K, 9216, true, s); }, 20),
+               (double) 9216 * K * 2 + 512.0 * K * 4 + 512.0 * 9216 * 4);
+}
+
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
@@ -534,6 +560,7 @@ int main() {
         test_indexer(tm);
         test_attention(tm);
         test_experts(tm);
+        test_linear(tm);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "kernels_parity: %s\n", e.what());
         return 1;

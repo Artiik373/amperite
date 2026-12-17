@@ -14,7 +14,8 @@
 - Registration: `cmake/models.cmake`, `src/models/registry_table.cpp`, `docs/models/models.json`, `data/flags.toml`.
   Each is a small `patch` entry in `overrides.toml`; they come with the adapter.
 - Chunked GDP for long prompts (now one block a head, sequential), tiled expert GEMM for prefill (now re-reads per group).
-- A batched BF16 linear for prefill (`bf16_gemv` is one vector).
+- Host orchestration must join each GDP layer's q, k and v conv weights into one `[16896][4]` weight (layout only), and compute
+  the decay and beta logits with two small GEMVs (`w_decay`, `w_beta`) into the `db` layout `gdp_recur` reads.
 
 ## Decisions (fastest path, no quality loss)
 

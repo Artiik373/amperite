@@ -1,5 +1,6 @@
 // The block plan of Mistral 5 Nano from its real pattern and sharing list, and the checkpoint layer numbers of its tensors.
 #include "basalt/models/mistral5/geometry.hpp"
+#include "basalt/models/mistral5/weights.hpp"
 
 #include <cstdio>
 #include <set>
@@ -59,6 +60,14 @@ int main() {
         threw = true;
     }
     expect("a second feed-forward after one mixer is refused", threw);
+
+    expect("a GDP mixer names 13 tensors", gdp_names(0).size() == 13);
+    expect("an attention mixer names 11 tensors", attention_names(5).size() == 11);
+    expect("a MoE block names its connections under the mixer layer",
+           connection_names(5, 7, true)[4] == "layers.5.ffn_norm.weight");
+    expect("a dense block names its connections under its own layer",
+           connection_names(0, 1, false)[4] == "layers.1.ffn_norm.weight");
+    expect("a block without a feed-forward names 4 connection tensors", connection_names(2, -1, false).size() == 4);
 
     const ExpertDims ed;
     expect("expert blob is 3342336 bytes", expert_blob_bytes(ed) == 3342336);
