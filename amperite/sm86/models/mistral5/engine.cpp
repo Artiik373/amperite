@@ -322,7 +322,7 @@ bool Engine::Impl::load_block(BlockW& b, std::string& err) {
         b.conv = bf({at + "q_conv1d.weight", at + "k_conv1d.weight", at + "v_conv1d.weight"}, (uint64_t) C * gd.conv * 2);
         b.a_log = bf({at + "decay.A_log"}, (uint64_t) gd.heads * 2);
         b.dt_bias = bf({at + "decay.dt_bias"}, (uint64_t) gd.heads * 2);
-        b.o_norm = bf({at + "o_norm.weight"}, (uint64_t) gd.v_dim * 2);
+        b.o_norm = bf({at + "o_norm.weight"}, (uint64_t) gd.out_dim() * 2);
         b.wo = bf({at + "wo.weight"}, (uint64_t) H * gd.out_dim() * 2);
     } else {
         const uint64_t QD = (uint64_t) g.attn_heads * g.attn_dim;
