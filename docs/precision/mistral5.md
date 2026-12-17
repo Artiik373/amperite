@@ -1,0 +1,35 @@
+# Mistral 5 Nano precision
+
+Status: kernels and pack converter are written, nothing has run. No number on this page is measured. Design:
+[amperite/docs/mistral5](../../amperite/docs/mistral5/README.md).
+
+## Weights
+
+| Tensor | Stored | Engine reads |
+|---|---|---|
+| routed experts | MXFP4 (E2M1, E8M0 per 32) | as stored, no repack |
+| attention, dense FFN, shared experts, `mtp_linear`, indexer `wq_b` | BF16 plus F32 `qscale_weight [out, in/32]` | BF16, scale not applied |
+| everything else (embedding, head, norms, router, GDP projections, vision) | BF16 / F32 | as stored |
+
+The release's reference fake-quantises the "FP8" projections to MXFP8 weights and quantises their activations to MXFP8 on
+the fly. The engine does neither. If the BF16 values are exactly E4M3 times UE8M0 the weight side is lossless; the
+activation side is a deviation. Both are open: [status](../../amperite/docs/mistral5/status.md), questions 1 and 2.
+
+## Activations and accumulation
+
+- Activations are fp32 on the device; bf16 rounding is applied at the points the reference rounds (wide-residual write
+  and read, expert product, clamped value, square, weighted down product).
+- GDP state is fp32 `[24][64][128]`; the recurrence sums in fp32, the CPU reference in double.
+- Indexer: q and k are quantised to E4M3 with a power-of-two scale, as the reference does; the logit sum is fp32.
+- Router: sigmoid score, bias in score space, weights sum-normalised times 3.16.
+- Logits are fp32.
+
+## Order of reduction
+
+Kernel sums differ from the double references in order; parity tolerances are set per kernel in `kernels_parity.cpp`.
+Window invariance (one pass of T tokens equals narrower passes) is checked bit for bit for GDP, attention and experts.
+
+## Quality gate
+
+Not run. It needs a BF16 reference of this model (the release is MXFP4 for experts, so the reference is the release run
+through its own code, not a true BF16 base). The plan is `basalt-bench --kld` against that run, then the conversation suite.
