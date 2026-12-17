@@ -100,3 +100,6 @@ target_include_directories(fitq_parity PRIVATE ${AMPERITE_ROOT}/sm86/include ${_
 target_link_libraries(fitq_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
 basalt_gpu_test(NAME fitq_parity COMMAND fitq_parity)
 set_tests_properties(fitq_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+
+# Mistral 5 Nano: kernels, parity test, block plan
+include(${AMPERITE_ROOT}/mistral5.cmake)
