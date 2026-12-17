@@ -207,6 +207,9 @@ endif()
 endif()
 
 include(src/models/gigachat4/gigachat4.cmake)
+if(BASALT_MODEL_MISTRAL5)
+  include(${AMPERITE_ROOT}/mistral5_model.cmake)
+endif()
 
 if(BASALT_MODEL_HY4FLASH)
 add_library(hy4flash_kernels STATIC src/models/hy4flash/kernels/mla.cu src/models/hy4flash/kernels/ops.cu

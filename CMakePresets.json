@@ -11,7 +11,7 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_CUDA_ARCHITECTURES": "86",
-        "BASALT_MODELS": "qwen4exp;hy4flash;hy4;inkling2;gigachat4;ernie55;glm5next"
+        "BASALT_MODELS": "qwen4exp;hy4flash;hy4;inkling2;gigachat4;ernie55;glm5next;mistral5"
       }
     }
   ],

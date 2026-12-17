@@ -789,3 +789,48 @@ ported_from = "2e7b482a"
 path = "src/program/serve/session_runtime.hpp"
 kind = "patch"
 ported_from = "2e7b482a"
+
+[[file]]
+path = "cmake/models.cmake"
+kind = "patch"
+ported_from = "2e7b482a"
+
+[[file]]
+path = "cmake/model_libs.cmake"
+kind = "patch"
+ported_from = "2e7b482a"
+
+[[file]]
+path = "src/models/registry_table.cpp"
+kind = "patch"
+ported_from = "2e7b482a"
+
+[[file]]
+path = "docs/models/models.json"
+kind = "patch"
+ported_from = "2e7b482a"
+
+[[file]]
+path = "data/flags.toml"
+kind = "patch"
+ported_from = "2e7b482a"
+
+[[file]]
+path = "src/program/tokenizer/pretok_o200k.cpp"
+kind = "patch"
+ported_from = "2e7b482a"
+
+[[file]]
+path = "include/basalt/program/pretok_o200k.hpp"
+kind = "patch"
+ported_from = "2e7b482a"
+
+[[file]]
+path = "CMakePresets.json"
+kind = "patch"
+ported_from = "2e7b482a"
+
+[[file]]
+path = "include/basalt/model/flag_table.inc"
+kind = "patch"
+ported_from = "2e7b482a"

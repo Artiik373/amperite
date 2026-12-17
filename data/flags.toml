@@ -223,7 +223,7 @@ short-read.doc = {type = "tokens", default = "64 (`0` = off)", text = "Flash-Nex
 suffix-draft.flag = {value = "N", type = "int", min_models = ["qwen4exp", "hy4flash", "ernie55"], default = 3, models = ["qwen4exp", "hy4flash", "inkling2", "ernie55"]}
 suffix-draft.help = "prompt lookup: draft from an earlier repeat of the last N+ tokens of context\nwhen it pays (default {default}; 0 = MTP only)"
 suffix-draft.doc = {type = "tokens", default = "3 (`0` = the drafter only)", text = "Every model but GLM. Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens."}
-spec.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp", "hy4flash", "hy4", "inkling2", "gigachat4", "ernie55", "glm5next"]}
+spec.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp", "hy4flash", "hy4", "inkling2", "gigachat4", "ernie55", "glm5next", "mistral5"]}
 spec.help = "speculative decoding: verify windows of at most N tokens (the last accepted\ntoken plus up to N-1 MTP drafts, sized per window by the drafts' joint chance\nof acceptance against a threshold adapted per request); 0 or 1 = no\nspeculation (default: the pack's drafter decides, 8 with an MTP drafter\nand 6 with a DSpark or DFly2 one; 0 without a drafter)"
 spec.doc = {type = "integer", default = "8 (MTP), 6 (Hy4 DFly2), 16 (Qwen3.8-27B), 8 (Inkling 2 Mini / ERNIE-5.5 DSpark), else 0", text = "Verify windows of at most N tokens (Qwen3.8-27B: up to 16). `0` or `1` turns it off."}
 drafter.flag = {value = "NAME", type = "choice", choices = ["mtp", "dflash2", "dmtp"], default = "", error = "--drafter: mtp, dflash2 or dmtp", models = ["qwen4exp"]}
