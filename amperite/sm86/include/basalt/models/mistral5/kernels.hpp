@@ -1,0 +1,154 @@
+// basalt/models/mistral5/kernels.hpp - the device kernels of Mistral 5 Nano that no Basalt kernel covers.
+//
+//   wide_*          the three-stream residual: embedding broadcast, write + read + RMSNorm, readout
+//   clamped_relu2   relu(s * tanh(x / s))^2
+//   gdp_*           Gated DeltaProduct: causal conv + SiLU, the Householder recurrence, the gated per-head norm
+//   index_*         the DSA indexer: E4M3 quantisation of q and k, logits, top-k
+//   sparse_mqa      one-KV-head attention over an index list, no rope
+//   experts_*       non-gated MXFP4 routed experts, grouped by expert
+//
+// Activations are fp32 device pointers holding values the reference keeps in bf16 (each kernel rounds where the reference
+// rounds); weights are BF16 as stored (uint16_t). A call takes T tokens (any T >= 1); a token's result does not depend on
+// T or on its place in the window. `stream` may be null (the call then synchronises).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace basalt::models::mistral5 {
+
+// ----------------------------------------------------------------------------------------------- wide residual
+
+struct WideDims {
+    int hidden = 3072;
+    int streams = 3;
+    float max_forget = 0.1f;  ///< `residual.wide_residual.retention.max_forget`
+    float eps = 1e-5f;
+};
+
+/// streams[t][s * hidden + i] = x[t][i] for every stream s.
+void wide_broadcast(const float* x, float* streams, int n_tokens, const WideDims& d, void* stream);
+
+struct WideWrite {
+    const float* update;               ///< [T][hidden]
+    const float* extra;                ///< [T][hidden] added to update first, or null
+    const uint16_t* write_logit;       ///< [streams] bf16
+    const uint16_t* retention_logit;   ///< [streams] bf16
+};
+
+struct WideRead {
+    const uint16_t* read_logit;  ///< [streams] bf16
+    const uint16_t* norm_w;      ///< [hidden] bf16
+    float* out;                  ///< [T][hidden]
+};
+
+/// One launch: optionally write `write` into the streams (in place), then read each of `read1` and `read2` (may be null)
+/// from the written streams: out = bf16(rmsnorm(bf16(sum_s bf16(sigmoid(logit_s)) * x_s)) * w).
+void wide_write_read(const WideDims& d, int n_tokens, float* streams, const WideWrite* write, const WideRead& read1,
+                     const WideRead* read2, void* stream);
+
+// ------------------------------------------------------------------------------------------------- activation
+
+/// out = relu(scale * tanh(x / scale))^2. round_mid: the clamped value is rounded to bf16 before the ReLU and square (the
+/// routed experts' form); otherwise only the result is rounded (the dense FFNs' form).
+void clamped_relu2(const float* x, float* out, int64_t n, float scale, bool round_mid, void* stream);
+
+// ------------------------------------------------------------------------------------------------------ GDP
+
+struct GdpDims {
+    int heads = 24;     ///< q, k and v heads
+    int k_dim = 128;
+    int v_dim = 64;
+    int hh = 3;         ///< Householder updates per token
+    int conv = 4;       ///< conv kernel width (history is conv - 1 inputs)
+    float eps = 1e-5f;  ///< the gated norm's
+    int channels() const { return heads * k_dim + heads * hh * k_dim + heads * hh * v_dim; }  ///< q | k | v
+    int out_dim() const { return heads * v_dim; }
+};
+
+/// y[t][c] = bf16(silu(sum_j w[c][j] * u[t - 3 + j][c])), u the inputs preceded by the history. hist is [channels][conv - 1]
+/// fp32, oldest first; hist_out receives the history after the first n_keep tokens (may alias hist_in; n_keep 0 leaves it).
+void gdp_conv(const GdpDims& d, const float* qkv, const uint16_t* conv_w, const float* hist_in, float* hist_out, int n_keep,
+              float* y, int n_tokens, void* stream);
+
+/// The recurrence over one sequence. qkv: gdp_conv's output [T][channels]. db: [T][heads + heads * hh] decay logits then
+/// beta logits (bf16 values). z: [T][out_dim] the output gate. state: [heads][v_dim][k_dim] fp32; state_out receives the
+/// state after the first n_keep tokens (may alias state_in). y: [T][out_dim], the per-head gated RMS norm of the output.
+void gdp_recur(const GdpDims& d, const float* qkv, const float* db, const float* z, const uint16_t* a_log,
+               const uint16_t* dt_bias, const uint16_t* o_norm_w, const float* state_in, float* state_out, int n_keep,
+               float* y, int n_tokens, void* stream);
+
+// -------------------------------------------------------------------------------------------------- indexer
+
+struct IndexDims {
+    int heads = 4;
+    int dim = 128;
+    int topk = 2048;
+    float eps = 1e-6f;
+};
+
+/// Quantise the indexer's q: per (token, head) an E4M3 vector with a power-of-two scale (amax floor 1e-10).
+/// wq[t][h] = w[t][h] * scale * dim^-0.5 * heads^-0.5. q: [T][heads][dim]; q8: same shape; w, wq: [T][heads].
+void index_q_prep(const IndexDims& d, const float* q, const float* w, uint8_t* q8, float* wq, int n_tokens, void* stream);
+
+/// LayerNorm(k) (weight and bias bf16), rounded to bf16, quantised as above, written at position pos0 + t of the cache:
+/// k_codes [cap][dim], k_scale [cap].
+void index_k_write(const IndexDims& d, const float* k, const uint16_t* ln_w, const uint16_t* ln_b, uint8_t* k_codes,
+                   float* k_scale, int pos0, int n_tokens, void* stream);
+
+/// Token t attends positions 0 .. pos0 + t. idx [T][topk] receives the chosen positions (all of them when there are no more
+/// than topk), padded with -1. logits: workspace [T][ctx_max] fp32, ctx_max >= pos0 + T.
+void index_topk(const IndexDims& d, const uint8_t* q8, const float* wq, const uint8_t* k_codes, const float* k_scale,
+                int pos0, int n_tokens, float* logits, int ctx_max, int32_t* idx, void* stream);
+
+// -------------------------------------------------------------------------------------------------- attention
+
+struct AttnDims {
+    int heads = 16;
+    int dim = 256;
+    float scale = 0.0625f;
+};
+
+/// out[t][h][:] = softmax_s(scale * q[t][h] . k[idx]) v[idx] over the valid (>= 0) entries of idx[t]. q, out: [T][heads][dim]
+/// fp32 (out rounded to bf16); kc, vc: bf16 caches [pos][dim]; idx: [T][topk].
+void sparse_mqa(const AttnDims& d, const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* idx, int topk,
+                float* out, int n_tokens, void* stream);
+
+// ---------------------------------------------------------------------------------------------------- experts
+
+struct ExpertDims {
+    int latent = 768;
+    int ffn = 4096;
+    int top_k = 10;
+    int n_expert = 512;
+    float clamp = 16.0f;
+};
+
+constexpr int kExpertGroupRows = 8;  ///< pairs of one expert a block handles together
+
+/// One expert's blob: w1 qs [ffn][latent / 2] u8 (low nibble first), w1 sc [ffn][latent / 32] E8M0, w2 qs [latent][ffn / 2],
+/// w2 sc [latent][ffn / 32]. Each part starts where the one before ends.
+constexpr size_t expert_blob_bytes(const ExpertDims& d) {
+    return (size_t) d.ffn * (d.latent / 2) + (size_t) d.ffn * (d.latent / 32) + (size_t) d.latent * (d.ffn / 2) +
+           (size_t) d.latent * (d.ffn / 32);
+}
+
+struct ExpertGroup {
+    int32_t expert;
+    int32_t n;                         ///< pairs in this group, 1 .. kExpertGroupRows
+    int32_t pair[kExpertGroupRows];    ///< token * top_k + slot
+};
+
+/// Groups the T * top_k (token, slot) pairs by expert, at most kExpertGroupRows each, in pair order. groups holds up to
+/// T * top_k entries; n_groups (device int) receives the count.
+void experts_plan(const ExpertDims& d, const int32_t* ids, int n_tokens, ExpertGroup* groups, int32_t* n_groups,
+                  void* stream);
+
+/// out[t] = sum_j weights[t][j] * w2(act(w1 x[t])) for the experts ids[t][j], accumulated slot by slot in fp32, rounded to
+/// bf16. x, out: [T][latent]. blobs[e]: the blob of expert e on the device (null: the expert is absent and contributes 0).
+/// h_ws: [T * top_k][ffn] bf16 workspace; y_ws: [T * top_k][latent] fp32 workspace.
+void experts_forward(const ExpertDims& d, const uint8_t* const* blobs, const ExpertGroup* groups, const int32_t* n_groups,
+                     const float* x, const float* weights, int n_tokens, uint16_t* h_ws, float* y_ws, float* out,
+                     void* stream);
+
+}  // namespace basalt::models::mistral5
