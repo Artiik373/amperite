@@ -409,17 +409,18 @@ void test_attention(Timer& tm) {
     Dev<uint16_t> dk, dv;
     Dev<int32_t> di;
     dq.up(q); dk.up(kc); dv.up(vc); di.up(idx);
-    sparse_mqa(d, dq.p, dk.p, dv.p, di.p, topk, dout.p, T, nullptr);
+    Dev<float> dws(std::max<size_t>(1, sparse_mqa_ws_floats(topk, T)));
+    sparse_mqa(d, dq.p, dk.p, dv.p, di.p, topk, dout.p, T, dws.p, nullptr);
     std::vector<float> want((size_t) T * d.heads * d.dim);
     ref::sparse_mqa(d, q.data(), kc.data(), vc.data(), idx.data(), topk, want.data(), T);
     report("sparse_mqa", compare(dout.down(), want), 1.5e-2);
     Dev<float> o1((size_t) d.heads * d.dim);
-    sparse_mqa(d, dq.p + (size_t) 2 * d.heads * d.dim, dk.p, dv.p, di.p + (size_t) 2 * topk, topk, o1.p, 1, nullptr);
+    sparse_mqa(d, dq.p + (size_t) 2 * d.heads * d.dim, dk.p, dv.p, di.p + (size_t) 2 * topk, topk, o1.p, 1, dws.p, nullptr);
     expect("sparse_mqa window invariance",
            std::memcmp(o1.down().data(), dout.down().data() + (size_t) 2 * d.heads * d.dim,
                        (size_t) d.heads * d.dim * sizeof(float)) == 0);
     bench_line("sparse_mqa T=1 topk=2048",
-               tm.us([&](cudaStream_t s) { sparse_mqa(d, dq.p, dk.p, dv.p, di.p, topk, dout.p, 1, s); }),
+               tm.us([&](cudaStream_t s) { sparse_mqa(d, dq.p, dk.p, dv.p, di.p, topk, dout.p, 1, dws.p, s); }),
                2048.0 * d.dim * 2 * 2);
 }
 

@@ -6,6 +6,8 @@
 // square to bf16, the weighted w2 product of each pair to bf16, the slot sum to bf16.
 #include "basalt/models/mistral5/kernels.hpp"
 
+#include <algorithm>
+
 #include "common.cuh"
 
 namespace basalt::models::mistral5 {
@@ -53,10 +55,10 @@ template <bool kDown>
 __global__ void __launch_bounds__(256)
 grouped_kernel(const uint8_t* const* __restrict__ blobs, const ExpertGroup* __restrict__ groups,
                const int32_t* __restrict__ n_groups, const float* __restrict__ x, const float* __restrict__ weights,
-               uint16_t* __restrict__ h_ws, float* __restrict__ y_ws, int top_k, int latent, int ffn, float clamp) {
+               uint16_t* __restrict__ h_ws, float* __restrict__ y_ws, int top_k, int latent, int ffn, float clamp, int g0) {
     extern __shared__ uint16_t xs[];  // [kExpertGroupRows][k_in] bf16
     __shared__ float lut[16];
-    const int g = blockIdx.y;
+    const int g = g0 + blockIdx.y;
     if (g >= *n_groups) return;
     const ExpertGroup grp = groups[g];
     const uint8_t* blob = blobs[grp.expert];
@@ -80,7 +82,7 @@ grouped_kernel(const uint8_t* const* __restrict__ blobs, const ExpertGroup* __re
     for (int i = threadIdx.x; i < grp.n * k_in; i += blockDim.x) {
         const int rr = i / k_in, c = i % k_in, p = grp.pair[rr];
         xs[rr * k_in + c] =
-            kDown ? h_ws[(size_t) p * ffn + c] : (uint16_t) (f32_bits(x[(size_t) (p / top_k) * latent + c]) >> 16);
+            kDown ? h_ws[(size_t) p * ffn + c] : (uint16_t) (f32_bits(bf16r(x[(size_t) (p / top_k) * latent + c])) >> 16);
     }
     __syncthreads();
 
@@ -99,6 +101,7 @@ grouped_kernel(const uint8_t* const* __restrict__ blobs, const ExpertGroup* __re
         float acc[kExpertGroupRows];
 #pragma unroll
         for (int rr = 0; rr < kExpertGroupRows; ++rr) acc[rr] = 0.f;
+#pragma unroll 4
         for (int it = 0; it < k_in / 256; ++it) {
             const int e0 = it * 256 + lane * 8;
             const uint32_t w4 = *reinterpret_cast<const uint32_t*>(q + e0 / 2);
@@ -173,15 +176,24 @@ void experts_forward(const ExpertDims& d, const uint8_t* const* blobs, const Exp
     check_dims(d);
     if (n_tokens <= 0) return;
     const int max_groups = n_tokens * d.top_k;
-    const size_t smem_up = (size_t) kExpertGroupRows * d.latent * sizeof(uint16_t);
-    const size_t smem_down = (size_t) kExpertGroupRows * d.ffn * sizeof(uint16_t);
+    // One expert appears once a token, so a group holds at most n_tokens pairs: size the staging for that.
+    const size_t rows = (size_t) std::min(kExpertGroupRows, n_tokens);
+    const size_t smem_up = rows * d.latent * sizeof(uint16_t);
+    const size_t smem_down = rows * d.ffn * sizeof(uint16_t);
     cudaFuncSetAttribute(grouped_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_down);
-    grouped_kernel<false><<<dim3(d.ffn / kRowsPerBlock, max_groups), 256, smem_up, as_stream(stream)>>>(
-        blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp);
-    check_launch("experts up");
-    grouped_kernel<true><<<dim3(d.latent / kRowsPerBlock, max_groups), 256, smem_down, as_stream(stream)>>>(
-        blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp);
-    check_launch("experts down");
+    constexpr int kMaxGridY = 65535;
+    for (int g0 = 0; g0 < max_groups; g0 += kMaxGridY) {
+        const int ng = std::min(kMaxGridY, max_groups - g0);
+        grouped_kernel<false><<<dim3(d.ffn / kRowsPerBlock, ng), 256, smem_up, as_stream(stream)>>>(
+            blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0);
+        check_launch("experts up");
+    }
+    for (int g0 = 0; g0 < max_groups; g0 += kMaxGridY) {
+        const int ng = std::min(kMaxGridY, max_groups - g0);
+        grouped_kernel<true><<<dim3(d.latent / kRowsPerBlock, ng), 256, smem_down, as_stream(stream)>>>(
+            blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0);
+        check_launch("experts down");
+    }
     combine_kernel<<<n_tokens, 256, 0, as_stream(stream)>>>(y_ws, out, d.top_k, d.latent);
     finish("experts_forward", stream);
 }

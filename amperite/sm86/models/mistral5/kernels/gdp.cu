@@ -48,8 +48,21 @@ conv_kernel(const float* __restrict__ qkv, const uint16_t* __restrict__ w, const
         u1 = u2;
         u2 = u3;
     }
-    if (writes_hist && n_keep > 0)
+    if (writes_hist && n_keep >= 0)
         for (int j = 0; j < kConv - 1; ++j) hist_out[(size_t) c * (kConv - 1) + j] = nh[j];
+}
+
+// Dot of a thread's 32 state values with the vector at stride 4, in four independent chains.
+__device__ __forceinline__ float dot32(const float (&S)[32], const float* __restrict__ v, int ql) {
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+#pragma unroll
+    for (int i = 0; i < 32; i += 4) {
+        a0 = fmaf(S[i], v[ql + 4 * i], a0);
+        a1 = fmaf(S[i + 1], v[ql + 4 * (i + 1)], a1);
+        a2 = fmaf(S[i + 2], v[ql + 4 * (i + 2)], a2);
+        a3 = fmaf(S[i + 3], v[ql + 4 * (i + 3)], a3);
+    }
+    return (a0 + a1) + (a2 + a3);
 }
 
 __global__ void __launch_bounds__(kThreads)
@@ -112,18 +125,14 @@ recur_kernel(const float* __restrict__ qkv, const float* __restrict__ db, const 
         for (int i = 0; i < 32; ++i) S[i] *= decay;
 #pragma unroll
         for (int j = 0; j < kHH; ++j) {
-            float p = 0.f;
-#pragma unroll
-            for (int i = 0; i < 32; ++i) p = fmaf(S[i], ks[j][ql + 4 * i], p);
+            float p = dot32(S, ks[j], ql);
             p += __shfl_xor_sync(0xffffffffu, p, 1);
             p += __shfl_xor_sync(0xffffffffu, p, 2);
             const float delta = bs[j] * (vs[j][row] - p);
 #pragma unroll
             for (int i = 0; i < 32; ++i) S[i] = fmaf(delta, ks[j][ql + 4 * i], S[i]);
         }
-        float o = 0.f;
-#pragma unroll
-        for (int i = 0; i < 32; ++i) o = fmaf(S[i], qs[ql + 4 * i], o);
+        float o = dot32(S, qs, ql);
         o += __shfl_xor_sync(0xffffffffu, o, 1);
         o += __shfl_xor_sync(0xffffffffu, o, 2);
         if (ql == 0) og[row] = bf16r(o) * siluf(z[(size_t) t * out_dim + h * kVDim + row]);

@@ -111,8 +111,10 @@ struct AttnDims {
 
 /// out[t][h][:] = softmax_s(scale * q[t][h] . k[idx]) v[idx] over the valid (>= 0) entries of idx[t]. q, out: [T][heads][dim]
 /// fp32 (out rounded to bf16); kc, vc: bf16 caches [pos][dim]; idx: [T][topk].
+/// ws: sparse_mqa_ws_floats(topk, n_tokens) floats (may be null when that is 0). The split of the list depends on topk only.
 void sparse_mqa(const AttnDims& d, const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* idx, int topk,
-                float* out, int n_tokens, void* stream);
+                float* out, int n_tokens, float* ws, void* stream);
+size_t sparse_mqa_ws_floats(int topk, int n_tokens);
 
 // ---------------------------------------------------------------------------------------------------- experts
 
