@@ -1,6 +1,12 @@
 # Mistral 5 Nano: status
 
-## Done (written, never built or run)
+## Done
+
+Checked on 2026-12-17 (CPU only, no GPU): all six `.cu` files compile for sm_86 with nvcc; `mistral5_kernels_parity` compiles and
+links (not run); `mistral5_geometry_test` runs and passes; the converter byte-compiles and its block and section helpers give
+40 blocks, 28 MoE layers and blob size 3342336. No kernel has run on a GPU.
+
+## Written
 
 - Design: [README](README.md), [kernels](kernels.md), [pack](pack.md).
 - Kernels, CPU references, block plan, parity and geometry tests, CMake (`amperite/mistral5.cmake`, included from `tests.cmake`).
