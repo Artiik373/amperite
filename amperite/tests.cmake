@@ -33,6 +33,9 @@ if(TARGET tokenizer)
   add_executable(tokenizer_seg_lru_test ${_amp_tests}/program/tokenizer_seg_lru_test.cpp)
   target_link_libraries(tokenizer_seg_lru_test PRIVATE tokenizer)
   basalt_cpu_test(NAME tokenizer_seg_lru_test COMMAND tokenizer_seg_lru_test)
+  add_executable(pretok_tekken_test ${_amp_tests}/program/pretok_tekken_test.cpp)
+  target_link_libraries(pretok_tekken_test PRIVATE tokenizer)
+  basalt_cpu_test(NAME pretok_tekken_test COMMAND pretok_tekken_test)
 endif()
 
 # A1: shadow-view suffix drafter (JSON/diff) + BurstEdit predicted-output AIMD cursor

@@ -44,7 +44,7 @@ Checked on 2026-12-17 (CPU only, no GPU, no kernel or model has run): all seven 
   the head. A wrong choice lowers acceptance only.
 - Dtypes in the pack: BF16 for matrices and norms, BF16 or F32 for the router `gate`, biases and widened norms; any other is a load error.
 - `config.dsa.sharing` words: only `full` for every attention layer is run.
-- The `tekken.json` pattern string (the converter checks it), the special-token slots and the chat layout in the dialect.
+- The special-token slots and the chat layout in the dialect.
 
 ## Audit (read-only, 2026-12-17)
 

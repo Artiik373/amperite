@@ -63,7 +63,7 @@ a constant 0.5.
 
 `mistral5_pack.py` writes `tokenizer/vocab.json`, `merges.txt`, `token_type.json` from `tekken.json` ([pack](pack.md)) and
 `tokenizer/tokenizer.json` = `{"pre": "tekken"}`. The pre-tokenizer `pretok_tekken` is the o200k split without the contraction
-suffix and with one number a piece; the converter refuses a `tekken.json` whose pattern differs. The server dialect
+suffix and with numbers in groups of three counted from the end (the release's own pattern); the converter refuses a `tekken.json` whose pattern differs. The server dialect
 (`amperite/serve_models/mistral5.py`) renders `<s>[SYSTEM_PROMPT]..[/SYSTEM_PROMPT][INST]..[/INST]answer</s>` and reads
 `[THINK]`/`[/THINK]` as the plain think tags. Tool calls are not parsed and the engine's grammar form is unset.
 

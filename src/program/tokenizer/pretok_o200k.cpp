@@ -489,7 +489,7 @@ inline size_t scan_upper_lower(const uint8_t* s, size_t size, const uint16_t* ta
 }
 
 
-template <bool kContractions, int kDigits>
+template <bool kContractions, int kDigits, bool kRightAligned = false>
 void pretok_split(const char* text, size_t size, std::vector<size_t>& ends) {
     ends.clear();
     if (!text || size == 0) return;
@@ -569,8 +569,30 @@ void pretok_split(const char* text, size_t size, std::vector<size_t>& ends) {
             }
         }
 
-        // \p{N}{1,3}
-        if (cur.fl & kNumber) {
+        // \p{N}{1,3}, or with kRightAligned the groups of three counted from the run's end: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
+        if constexpr (kRightAligned) {
+            if (cur.fl & kNumber) {
+                auto after_number = [&](size_t q) -> size_t {
+                    if (q >= size) return 0;
+                    if (s[q] < 0x80) return is_ascii_digit(s[q]) ? q + 1 : 0;
+                    size_t len = 0;
+                    const uint32_t c = decode_cp(s, size, q, len);
+                    return (table[c] & kNumber) ? q + len : 0;
+                };
+                size_t count = 1, end = cur.next;
+                for (size_t nx; (nx = after_number(end)) != 0; end = nx) ++count;
+                size_t take = count % kDigits == 0 ? kDigits : count % kDigits;
+                size_t q = pos;
+                while (q < end) {
+                    for (size_t i = 0; i < take; ++i) q = (i == 0 && q == pos) ? cur.next : after_number(q);
+                    ends.push_back(q);
+                    take = kDigits;
+                }
+                pos = end;
+                continue;
+            }
+        }
+        if (!kRightAligned && (cur.fl & kNumber)) {
             size_t q = cur.next;
             int run = 1;
             while (run < kDigits && q < size) {
@@ -663,7 +685,7 @@ void pretok_split(const char* text, size_t size, std::vector<size_t>& ends) {
 
 void pretok_o200k(const char* text, size_t size, std::vector<size_t>& ends) { pretok_split<true, 3>(text, size, ends); }
 
-/// The Tekken split: the o200k expression without the contraction suffix and with one number a piece.
-void pretok_tekken(const char* text, size_t size, std::vector<size_t>& ends) { pretok_split<false, 1>(text, size, ends); }
+/// The Tekken split: the o200k expression without the contraction suffix and with numbers in groups of three counted from the end.
+void pretok_tekken(const char* text, size_t size, std::vector<size_t>& ends) { pretok_split<false, 3, true>(text, size, ends); }
 
 }  // namespace basalt::program::tokenizer
