@@ -12,6 +12,8 @@ python amperite/sm86/tools/convert/mistral5_pack.py --src <release dir> --out <n
 expert part, and prints the section sizes. It writes nothing. The source directory holds `params.json`,
 `consolidated.safetensors.index.json`, the four shards and `tekken.json`.
 
+A pack from a K-quant GGUF has the same layout and different values: [gguf-pack](gguf-pack.md).
+
 ## Sections
 
 | Section | Content |

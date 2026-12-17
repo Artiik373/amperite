@@ -36,6 +36,14 @@ use different summation orders for the same projection. The drafter (MTP) only p
 Kernel sums differ from the double references in order; parity tolerances are set per kernel in `kernels_parity.cpp`.
 Window invariance (one pass of T tokens equals narrower passes) is checked bit for bit for GDP, attention and experts.
 
+## Packs from a GGUF
+
+`amperite/sm86/tools/convert/mistral5_gguf_pack.py` builds a pack from a K-quant GGUF ([gguf-pack](../../amperite/docs/mistral5/gguf-pack.md)).
+Its dense weights are the GGUF's dequantised values rounded to BF16; its experts are the dequantised Q3_K and Q4_K values requantised to
+MXFP4 (relative RMSE about 0.07 over the dequantised values); the wide-residual logits and `A_log` are recovered from llama.cpp's
+transformed values (error 1e-7, retention 1e-4). Such a pack has no MTP head. Its quality gate is against the GGUF's own build or the
+release run through its own code, not against the release's tensors.
+
 ## Quality gate
 
 Not run. It needs a BF16 reference of this model (the release is MXFP4 for experts, so the reference is the release run

@@ -1,7 +1,7 @@
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview)
 
 Design of the Amperite port for sm_86. Source: the model card, `params.json`, the tensor index and the vLLM reference
-(`vllm/models/mistral/mistral_large5`) of the release. Pages: [kernels](kernels.md), [pack](pack.md), [engine](engine.md), [status](status.md).
+(`vllm/models/mistral/mistral_large5`) of the release. Pages: [kernels](kernels.md), [pack](pack.md), [GGUF pack](gguf-pack.md), [engine](engine.md), [status](status.md).
 
 ## Architecture
 

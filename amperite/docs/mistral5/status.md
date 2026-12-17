@@ -5,7 +5,8 @@
 Checked on 2026-12-17 (CPU only, no GPU, no kernel or model has run): all seven kernel `.cu` files compile for sm_86;
 `engine.cpp`, `adapter.cpp` and `pretok_o200k.cpp` compile through the amperite preset (`cmake --preset amperite` configures with
 `mistral5` in `BASALT_MODELS`); `mistral5_geometry_test` passes; the tekken table test passes
-(`python amperite/sm86/tools/convert/test_mistral5_tekken.py`).
+(`python amperite/sm86/tools/convert/test_mistral5_tekken.py`); `pretok_tekken_test` passes; the GGUF converter's tests pass
+(`python amperite/sm86/tools/convert/test_mistral5_gguf_pack.py`) and its dry run matches every size the engine's loader asks for.
 
 ## Written
 
@@ -13,7 +14,8 @@ Checked on 2026-12-17 (CPU only, no GPU, no kernel or model has run): all seven 
 - Kernels, CPU references, block plan, parity and geometry tests, CMake (`mistral5_kernels.cmake`, `mistral5.cmake`).
 - Engine, session, adapter, pack loader, expert tier (static VRAM slots over pinned host blobs), KV, indexer and GDP state, GDP
   rollback, MTP drafter, tekken tables and pre-tokenizer, server dialect, registration ([engine](engine.md)).
-- Pack converter `amperite/sm86/tools/convert/mistral5_pack.py`; precision page `docs/precision/mistral5.md`.
+- Pack converters `amperite/sm86/tools/convert/mistral5_pack.py` (the release) and `mistral5_gguf_pack.py` ([gguf-pack](gguf-pack.md)); precision
+  page `docs/precision/mistral5.md`.
 
 ## Not done
 
@@ -48,7 +50,8 @@ Checked on 2026-12-17 (CPU only, no GPU, no kernel or model has run): all seven 
 
 ## Audit (read-only, 2026-12-17)
 
-Fixed: expert input truncated to bf16 instead of rounded; expert grid beyond 65535 groups; expert staging sized for 8 rows at
+Fixed: the tekken number split (groups of three from the end, as the release's pattern) and the `o_norm` size the loader expects
+(1536 values, one per head and row); expert input truncated to bf16 instead of rounded; expert grid beyond 65535 groups; expert staging sized for 8 rows at
 decode (now `min(8, n_tokens)`); GDP conv left the history unset when `n_keep` was 0; GDP dot chains were one long fma chain
 (now four); attention did one warp reduction per key and ran on one SM at decode (now one key a lane, 16 fixed splits and a
 merge; the split depends on `topk` only, so results do not depend on the token count).
