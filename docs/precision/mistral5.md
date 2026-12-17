@@ -1,6 +1,6 @@
 # Mistral 5 Nano precision
 
-Status: kernels and pack converter are written, nothing has run. No number on this page is measured. Design:
+Status: kernels, pack converter and engine are written, nothing has run. No number on this page is measured. Design:
 [amperite/docs/mistral5](../../amperite/docs/mistral5/README.md).
 
 ## Weights
@@ -24,6 +24,12 @@ activation side is not reproduced: the engine keeps activations in fp32, which i
 - Indexer: q and k are quantised to E4M3 with a power-of-two scale, as the reference does; the logit sum is fp32.
 - Router: sigmoid score, bias in score space, weights sum-normalised times 3.16.
 - Logits are fp32.
+
+## Forward
+
+Projections up to 8 rows run `bf16_gemv_fp32_mmvf_multi` (fp32 accumulation, activations already bf16-valued), larger ones the
+tensor-core `bf16_linear`; their outputs are rounded to bf16 as the reference's are. Decode windows and prompt chunks therefore
+use different summation orders for the same projection. The drafter (MTP) only proposes tokens; the main model verifies each one.
 
 ## Order of reduction
 

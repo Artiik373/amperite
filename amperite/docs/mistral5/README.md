@@ -1,7 +1,7 @@
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview)
 
 Design of the Amperite port for sm_86. Source: the model card, `params.json`, the tensor index and the vLLM reference
-(`vllm/models/mistral/mistral_large5`) of the release. Pages: [kernels](kernels.md), [pack](pack.md), [status](status.md).
+(`vllm/models/mistral/mistral_large5`) of the release. Pages: [kernels](kernels.md), [pack](pack.md), [engine](engine.md), [status](status.md).
 
 ## Architecture
 
@@ -53,10 +53,12 @@ convention is fp32 activations; the reference runs bf16.
 | Path | Content |
 | --- | --- |
 | `amperite/sm86/include/basalt/models/mistral5/` | `kernels.hpp` (device API), `geometry.hpp` (config, block plan), `reference.hpp` (CPU references) |
-| `amperite/sm86/models/mistral5/kernels/` | the five `.cu` files |
+| `amperite/sm86/models/mistral5/kernels/` | the `.cu` files (wide residual, GDP, indexer, attention, experts, linear, glue) |
+| `amperite/sm86/models/mistral5/` | `engine.cpp`, `adapter.cpp` ([engine](engine.md)) |
+| `amperite/sm86/include/basalt/models/mistral5/` | also `engine.hpp`, `weights.hpp`, `numerics.hpp` |
 | `amperite/tests/models/mistral5/` | `kernels_parity.cpp`, `geometry_test.cpp` |
-| `amperite/sm86/tools/convert/mistral5_pack.py` | the pack converter |
-| `amperite/mistral5.cmake` | the library and the tests |
+| `amperite/sm86/tools/convert/` | `mistral5_pack.py`, `mistral5_tekken.py` and its test |
+| `amperite/serve_models/mistral5.py` | the server dialect |
+| `amperite/mistral5*.cmake` | the kernels, the tests and the model library |
 
-No Basalt file is edited. Registering the model (adapter, `cmake/models.cmake`, `registry_table.cpp`, `models.json`, flags,
-dialect) needs small `patch` entries in `overrides.toml`; they come with the adapter, see [status](status.md).
+Basalt files are touched only by the small patches listed in `amperite/overrides.toml` (registration and the tekken split); see [engine](engine.md).

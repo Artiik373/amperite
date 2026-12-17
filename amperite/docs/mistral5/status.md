@@ -2,26 +2,26 @@
 
 ## Done
 
-Checked on 2026-12-17 (CPU only, no GPU): all six `.cu` files compile for sm_86 with nvcc; `mistral5_kernels_parity` compiles and
-links (not run); `mistral5_geometry_test` runs and passes; the converter byte-compiles and its block and section helpers give
-40 blocks, 28 MoE layers and blob size 3342336. No kernel has run on a GPU.
+Checked on 2026-12-17 (CPU only, no GPU, no kernel or model has run): all seven kernel `.cu` files compile for sm_86;
+`engine.cpp`, `adapter.cpp` and `pretok_o200k.cpp` compile through the amperite preset (`cmake --preset amperite` configures with
+`mistral5` in `BASALT_MODELS`); `mistral5_geometry_test` passes; the tekken table test passes
+(`python amperite/sm86/tools/convert/test_mistral5_tekken.py`).
 
 ## Written
 
-- Design: [README](README.md), [kernels](kernels.md), [pack](pack.md).
-- Kernels, CPU references, block plan, parity and geometry tests, CMake (`amperite/mistral5.cmake`, included from `tests.cmake`).
-- Pack converter `amperite/sm86/tools/convert/mistral5_pack.py`.
-- Precision page `docs/precision/mistral5.md`.
+- Design: [README](README.md), [kernels](kernels.md), [pack](pack.md), [engine](engine.md).
+- Kernels, CPU references, block plan, parity and geometry tests, CMake (`mistral5_kernels.cmake`, `mistral5.cmake`).
+- Engine, session, adapter, pack loader, expert tier (static VRAM slots over pinned host blobs), KV, indexer and GDP state, GDP
+  rollback, MTP drafter, tekken tables and pre-tokenizer, server dialect, registration ([engine](engine.md)).
+- Pack converter `amperite/sm86/tools/convert/mistral5_pack.py`; precision page `docs/precision/mistral5.md`.
 
 ## Not done
 
-- Model adapter, session and forward orchestration; expert tier and cache wiring; KV, indexer and GDP state pools.
-- MTP block run, vision encoder, tekken tokenizer use in the server, the `[THINK]` and tool-call dialect.
-- Registration: `cmake/models.cmake`, `src/models/registry_table.cpp`, `docs/models/models.json`, `data/flags.toml`.
-  Each is a small `patch` entry in `overrides.toml`; they come with the adapter.
-- Chunked GDP for long prompts (now one block a head, sequential), tiled expert GEMM for prefill (now re-reads per group).
-- Host orchestration must join each GDP layer's q, k and v conv weights into one `[16896][4]` weight (layout only), and compute
-  the decay and beta logits with two small GEMVs (`w_decay`, `w_beta`) into the `db` layout `gdp_recur` reads.
+- Vision encoder (the pack carries the weights; `--vision` is not wired).
+- Tool-call dialect: the release's call format is not in the repository, so no grammar form and no parser.
+- Running-state checkpoints and conversation cells (`running_state`, `save_cells`): a prompt is read again from 0.
+- Expert promotion while running, CUDA graphs, batched slots (one slot), expert hit counters.
+- Chunked GDP for long prompts (one block a head, sequential) and a tiled expert GEMM for prefill.
 
 ## Decisions (fastest path, no quality loss)
 
@@ -38,8 +38,13 @@ links (not run); `mistral5_geometry_test` runs and passes; the converter byte-co
 - MXFP4 nibble order (low nibble first) and the E8M0 bias: the first parity run on a real expert blob.
 - Whether the wide-residual write gates (`wr`, `ret`) are bf16-rounded in the reference as the read gate is. The kernel rounds
   the read gate only.
-- Where the q and k LayerNorm of the indexer sit relative to `wq_b`: the host code that calls `index_q_prep` must match the
-  release's `vllm/models/mistral/mistral_large5` order.
+- Where the indexer's LayerNorms sit: the engine applies `q_input_norm` to the block input before `wq_b` and `k_norm` to `wk x`.
+- Which streams the MoE shortcut read takes: the engine reads the streams after the mixer write, the FFN's input, as the FFN read.
+- The drafter: the hidden state it reads (the readout after `norm.weight`), the plain residual of its block, and `mtp_norm` before
+  the head. A wrong choice lowers acceptance only.
+- Dtypes in the pack: BF16 for matrices and norms, BF16 or F32 for the router `gate`, biases and widened norms; any other is a load error.
+- `config.dsa.sharing` words: only `full` for every attention layer is run.
+- The `tekken.json` pattern string (the converter checks it), the special-token slots and the chat layout in the dialect.
 
 ## Audit (read-only, 2026-12-17)
 
@@ -54,16 +59,27 @@ sequential per head. None of these changes numerics.
 
 ## Commands for later (GPU and CPU; none was run)
 
+Ask before any of these: they use the GPU and the CPU.
+
 ```powershell
 cmake --preset amperite
 cmake --build --preset amperite --target mistral5_geometry_test mistral5_kernels_parity
 ctest --preset amperite -R mistral5 -j
 ```
 
-Microbench lines: run `mistral5_kernels_parity` and read the `bench` lines. Pack check without writing:
+Kernel parity and microbench lines (read the `bench` lines): `build\mistral5_kernels_parity.exe`, or the ctest above.
+
+Pack, then the engine (the whole build for `bin\basalt` and `basalt-bench`):
 
 ```powershell
-python amperite/sm86/tools/convert/mistral5_pack.py --src <release dir> --out <name>.basalt --dry-run
+python amperite/sm86/tools/convert/mistral5_pack.py --src <release dir> --out mistral5-nano.basalt --dry-run
+python amperite/sm86/tools/convert/mistral5_pack.py --src <release dir> --out mistral5-nano.basalt
+cmake --build --preset amperite
+bin\basalt --model mistral5-nano.basalt --tokens <tekken ids> --max-context 4096 --spec 0
+bin\basalt --model mistral5-nano.basalt --tokens <tekken ids> --max-context 4096 --spec 4
 ```
 
-Ask before any of these: they use the GPU and the CPU.
+Compare the two runs token by token (greedy, same ids), then the first token against the release's own code. Quality gate:
+`basalt-bench --kld --kld-base <release reference>.kld` ([quality](../../../docs/precision/quality.md)); the reference is the
+release run through its own code with BF16 activations, scored on the same rows. If it is far off, check in this order: the
+open items above, `round_mid` and the expert epilogue (decision 3), then the GDP and indexer kernels alone.
