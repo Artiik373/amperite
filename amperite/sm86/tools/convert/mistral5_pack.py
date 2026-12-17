@@ -11,6 +11,8 @@ Sections:
   meta                  JSON: arch "mistral5", the geometry, the tensor indexes of trunk, mtp and vision, the experts' layout
   params.json           the release's config, byte for byte
   tokenizer/tekken.json the release's tokenizer, byte for byte
+  tokenizer/vocab.json, merges.txt, token_type.json   the same tokenizer as the engine's byte-level BPE tables (mistral5_tekken.py)
+  tokenizer/tokenizer.json  {"pre": "tekken"}: names the pre-tokenizer
   experts               each routed expert as one blob (amperite/docs/mistral5/pack.md): w1 qs, w1 scales, w2 qs, w2 scales,
                         of the 28 MoE blocks in layer order, then the MTP block's
   experts.layout        one line a block: the checkpoint layer number (`mtp0` for the MTP block), the section offset, the blob bytes
@@ -30,6 +32,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(HERE))
+
+from mistral5_tekken import TekkenError, tables as tekken_tables  # noqa: E402
 
 ARCH = "mistral5"
 N_EXPERT = 512
@@ -201,7 +206,8 @@ def main(argv=None) -> int:
                 groups[s].append(n)
         if not (src / "tekken.json").is_file():
             raise PackError("tekken.json is missing")
-    except (PackError, KeyError, OSError, ValueError) as err:
+        tekken_tables(json.loads((src / "tekken.json").read_text(encoding="utf-8")))
+    except (PackError, TekkenError, KeyError, OSError, ValueError) as err:
         print(f"mistral5_pack: {err}", file=sys.stderr)
         return 1
 
@@ -220,6 +226,11 @@ def main(argv=None) -> int:
     w = ModelWriter(a.out)
     w.add_file("params.json", str(src / "params.json"))
     w.add_file("tokenizer/tekken.json", str(src / "tekken.json"))
+    vocab, merges, types = tekken_tables(json.loads((src / "tekken.json").read_text(encoding="utf-8")))
+    w.add_bytes("tokenizer/vocab.json", vocab.encode("utf-8"))
+    w.add_bytes("tokenizer/merges.txt", merges.encode("utf-8"))
+    w.add_bytes("tokenizer/token_type.json", types.encode("utf-8"))
+    w.add_bytes("tokenizer/tokenizer.json", json.dumps({"pre": "tekken"}).encode("utf-8"))   # names the engine's pre-tokenizer
     print("writing experts ...", flush=True)
     w.add_chunks("experts", expert_chunks(places, eblocks))
     w.add_bytes("experts.layout", layout_text([(label, i * N_EXPERT * BLOB_BYTES) for i, (label, _) in enumerate(eblocks)]))

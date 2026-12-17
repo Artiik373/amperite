@@ -113,6 +113,9 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch == "inkling2":
         from serve.models.inkling2 import Inkling2
         return Inkling2()
+    if arch == "mistral5":
+        from amperite.serve_models.mistral5 import Mistral5
+        return Mistral5()
     if arch == "gigachat4":
         from serve.models.gigachat4 import GigaChat4
         return GigaChat4()

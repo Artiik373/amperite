@@ -834,3 +834,8 @@ ported_from = "2e7b482a"
 path = "include/basalt/model/flag_table.inc"
 kind = "patch"
 ported_from = "2e7b482a"
+
+[[file]]
+path = "serve/models/__init__.py"
+kind = "patch"
+ported_from = "2e7b482a"
