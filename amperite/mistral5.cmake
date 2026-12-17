@@ -1,14 +1,5 @@
 # Mistral 5 Nano kernels (Amperite only: no Basalt source is replaced) and their tests. Included from tests.cmake.
-set(_m5 ${AMPERITE_ROOT}/sm86/models/mistral5/kernels)
-add_library(mistral5_kernels STATIC
-  ${_m5}/wide_residual.cu
-  ${_m5}/gdp.cu
-  ${_m5}/indexer.cu
-  ${_m5}/attention.cu
-  ${_m5}/experts.cu
-  ${_m5}/linear.cu)
-target_include_directories(mistral5_kernels PUBLIC ${AMPERITE_ROOT}/sm86/include PRIVATE ${_m5} ${_gpu_include_directories})
-target_link_libraries(mistral5_kernels PUBLIC ${_gpu_runtime_target})
+include(${AMPERITE_ROOT}/mistral5_kernels.cmake)
 
 # every kernel against its CPU reference at the real geometry, window invariance, microbench lines
 add_executable(mistral5_kernels_parity ${_amp_tests}/models/mistral5/kernels_parity.cpp)

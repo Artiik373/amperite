@@ -159,4 +159,15 @@ void experts_forward(const ExpertDims& d, const uint8_t* const* blobs, const Exp
                      const float* x, const float* weights, int n_tokens, uint16_t* h_ws, float* y_ws, float* out,
                      void* stream);
 
+// ------------------------------------------------------------------------------------------------------ glue
+
+/// out[t] = bf16 row tokens[t] of table [vocab][hidden] widened to fp32. The table may be mapped host memory.
+void embed_gather(const uint16_t* table, const int32_t* tokens, float* out, int n_tokens, int hidden, void* stream);
+
+/// x[i] = bf16(x[i]) in place.
+void round_bf16(float* x, int64_t n, void* stream);
+
+/// kc[pos0 + t], vc[pos0 + t] = bf16(k[t]), bf16(v[t]) for [T][dim] fp32 inputs.
+void kv_store(const float* k, const float* v, uint16_t* kc, uint16_t* vc, int pos0, int n_tokens, int dim, void* stream);
+
 }  // namespace basalt::models::mistral5

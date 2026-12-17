@@ -1,0 +1,53 @@
+// Small row kernels the Mistral 5 forward needs between the large ones: embedding gather, bf16 rounding, K/V cache stores.
+#include "basalt/models/mistral5/kernels.hpp"
+
+#include "common.cuh"
+
+namespace basalt::models::mistral5 {
+namespace {
+
+constexpr int kThreads = 256;
+
+__global__ void gather_kernel(const uint16_t* __restrict__ table, const int32_t* __restrict__ tokens, float* __restrict__ out,
+                              int hidden) {
+    const uint16_t* row = table + (size_t) tokens[blockIdx.x] * hidden;
+    float* dst = out + (size_t) blockIdx.x * hidden;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) dst[i] = bf16_to_f32(row[i]);
+}
+
+__global__ void round_kernel(float* __restrict__ x, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        x[i] = bf16r(x[i]);
+}
+
+__global__ void store_kernel(const float* __restrict__ k, const float* __restrict__ v, uint16_t* __restrict__ kc,
+                             uint16_t* __restrict__ vc, int pos0, int dim) {
+    const size_t dst = (size_t) (pos0 + blockIdx.x) * dim, src = (size_t) blockIdx.x * dim;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        kc[dst + i] = (uint16_t) (f32_bits(bf16r(k[src + i])) >> 16);
+        vc[dst + i] = (uint16_t) (f32_bits(bf16r(v[src + i])) >> 16);
+    }
+}
+
+}  // namespace
+
+void embed_gather(const uint16_t* table, const int32_t* tokens, float* out, int n_tokens, int hidden, void* stream) {
+    if (n_tokens <= 0) return;
+    gather_kernel<<<n_tokens, kThreads, 0, as_stream(stream)>>>(table, tokens, out, hidden);
+    finish("embed_gather", stream);
+}
+
+void round_bf16(float* x, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const int blocks = (int) ((n + kThreads - 1) / kThreads < 4096 ? (n + kThreads - 1) / kThreads : 4096);
+    round_kernel<<<blocks, kThreads, 0, as_stream(stream)>>>(x, n);
+    finish("round_bf16", stream);
+}
+
+void kv_store(const float* k, const float* v, uint16_t* kc, uint16_t* vc, int pos0, int n_tokens, int dim, void* stream) {
+    if (n_tokens <= 0) return;
+    store_kernel<<<n_tokens, kThreads, 0, as_stream(stream)>>>(k, v, kc, vc, pos0, dim);
+    finish("kv_store", stream);
+}
+
+}  // namespace basalt::models::mistral5
