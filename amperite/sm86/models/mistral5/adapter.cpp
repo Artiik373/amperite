@@ -280,15 +280,8 @@ public:
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer/vocab.json", "mistral5"}; }
     PreTokenizer pretokenizer() const override { return {"tekken", program::tokenizer::pretok_tekken, true}; }
 
-    // [TOOL_CALLS]name[ARGS]{json}, one block a call, the arguments as one JSON object
-    program::grammar::ToolForm tool_form() const override {
-        program::grammar::ToolForm f;
-        f.fn_open = "[TOOL_CALLS]";
-        f.fn_mid = "[ARGS]";
-        f.json_args = true;
-        f.trigger = "[TOOL_CALLS]";
-        return f;
-    }
+    // the tool-call dialect is not checked against the release yet: no grammar form
+    program::grammar::ToolForm tool_form() const override { return {}; }
 
     program::grammar::ReplyForm reply_form() const override {
         program::grammar::ReplyForm f;

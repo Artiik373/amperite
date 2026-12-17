@@ -140,7 +140,7 @@ struct Engine::Impl {
     float* pend_h = nullptr;              // the last prompt row's readout, waiting for its next token
     bool pend = false;
     int pending_drafts = 0;
-    float *dh = nullptr, *cat = nullptr;   // the drafter's last block output [H]; its input rows [R][2H]
+    float *dh = nullptr, *cat = nullptr, *mtp_logit = nullptr;   // the drafter's last block output [H]; its input rows [R][2H]
     int32_t draft_ids[kMaxWindow] = {};
     float draft_conf[kMaxWindow] = {};
 
@@ -174,7 +174,7 @@ struct Engine::Impl {
     bool run(const int32_t* tokens, int n, int64_t pos, bool record, int logit_rows, std::string& err);
     bool settle(int64_t pos, std::string& err);
     bool keep_rows(int rows, std::string& err);
-    void head_rows(const float* rows, int n);
+    void head_rows(const float* rows, int n, float* dst);
     // drafter
     bool mtp_feed(const int32_t* next_tok, const float* hidden, int n, int64_t pos0, bool draft, std::string& err);
     bool mtp_catch_up(int32_t next, int64_t pos, bool draft, std::string& err);
@@ -616,7 +616,7 @@ bool Engine::load(const EngineOptions& o, std::string& err) {
               D.alloc(D.y_ws, (size_t) TK * g.latent, err) && D.alloc(D.groups, (size_t) TK, err) && D.alloc(D.n_groups, 1, err) &&
               D.alloc(D.logit, (size_t) kMaxWindow * g.vocab, err) && D.alloc(D.d_tok, R, err) && D.alloc(D.pick, kMaxWindow + 1, err);
     if (!ok) return false;
-    if (D.mtp_on && !(D.alloc(D.tap, (size_t) kMaxWindow * H, err) && D.alloc(D.pend_h, H, err) && D.alloc(D.dh, H, err) &&
+    if (D.mtp_on && !(D.alloc(D.tap, (size_t) kMaxWindow * H, err) && D.alloc(D.pend_h, H, err) && D.alloc(D.dh, H, err) && D.alloc(D.mtp_logit, g.vocab, err) &&
                          D.alloc(D.cat, (size_t) R * 2 * H, err)))
         return false;
     CK(cudaHostAlloc((void**) &D.pin_tok, R * sizeof(int32_t), cudaHostAllocPortable));
@@ -707,8 +707,8 @@ void Engine::Impl::moe_ffn(BlockW& b, const float* in, const float* shortcut, in
     linear(lat, b.up, routed, n, g.latent, H, true);
 }
 
-void Engine::Impl::head_rows(const float* rows, int n) {
-    K::bf16_gemv_fp32_mmvf_multi(rows, g.hidden, head, logit, g.vocab, g.hidden, g.vocab, n, st);
+void Engine::Impl::head_rows(const float* rows, int n, float* dst) {
+    K::bf16_gemv_fp32_mmvf_multi(rows, g.hidden, head, dst, g.vocab, g.hidden, g.vocab, n, st);
 }
 
 bool Engine::Impl::run(const int32_t* tokens, int n, int64_t pos, bool record, int logit_rows, std::string& err) {
@@ -743,7 +743,7 @@ bool Engine::Impl::run(const int32_t* tokens, int n, int64_t pos, bool record, i
             const WideWrite wf{upd, b.plan.ffn == Ffn::Moe ? routed : nullptr, b.ffn.write, b.ffn.keep};
             wide_write_read(wd, n, S, &wf, next, nullptr, st);
         }
-        if (logit_rows > 0) head_rows(logit_rows == 1 ? xo + (size_t) (n - 1) * g.hidden : xo, logit_rows);
+        if (logit_rows > 0) head_rows(logit_rows == 1 ? xo + (size_t) (n - 1) * g.hidden : xo, logit_rows, logit);
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -899,11 +899,11 @@ bool Engine::Impl::mtp_feed(const int32_t* next_tok, const float* hidden, int n,
         if (draft) {
             CK(cudaMemcpyAsync(dh, S + (size_t) (n - 1) * H, H * 4, cudaMemcpyDeviceToDevice, st));
             K::rms_norm_rows(dh, mtp_norm, 1, H, wd.eps, xo, st);
-            head_rows(xo, 1);
+            head_rows(xo, 1, mtp_logit);
             K::SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.f;
-            K::sample_tokens(logit, 1, g.vocab, nullptr, 0, sp, pick, st);
+            K::sample_tokens(mtp_logit, 1, g.vocab, nullptr, 0, sp, pick, st);
             CK(cudaMemcpyAsync(pin_pick, pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
         }
     } catch (const std::exception& e) {
