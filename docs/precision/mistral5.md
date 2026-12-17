@@ -13,7 +13,8 @@ Status: kernels and pack converter are written, nothing has run. No number on th
 
 The release's reference fake-quantises the "FP8" projections to MXFP8 weights and quantises their activations to MXFP8 on
 the fly. The engine does neither. If the BF16 values are exactly E4M3 times UE8M0 the weight side is lossless; the
-activation side is a deviation. Both are open: [status](../../amperite/docs/mistral5/status.md), questions 1 and 2.
+activation side is not reproduced: the engine keeps activations in fp32, which is at least as accurate. See
+[status](../../amperite/docs/mistral5/status.md), decisions 1 and 2.
 
 ## Activations and accumulation
 

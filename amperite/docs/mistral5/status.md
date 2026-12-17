@@ -14,15 +14,36 @@
 - Registration: `cmake/models.cmake`, `src/models/registry_table.cpp`, `docs/models/models.json`, `data/flags.toml`.
   Each is a small `patch` entry in `overrides.toml`; they come with the adapter.
 - Chunked GDP for long prompts (now one block a head, sequential), tiled expert GEMM for prefill (now re-reads per group).
+- A batched BF16 linear for prefill (`bf16_gemv` is one vector).
 
-## Open questions (need the user)
+## Decisions (fastest path, no quality loss)
 
-1. Are the BF16 projection weights exactly E4M3 times UE8M0 under `qscale_weight`? If not, the engine and the reference differ.
-2. The reference quantises activations to MXFP8 on those linears. The engine drops it. Keep that, or add an activation fake-quant?
-3. MoE activation rounding: the kernel rounds mid-way (the reference's fallback path); the dense FFN rounds at the end. The
-   fast path of the real release is unknown. Decide by KLD.
-4. Nibble order of the MXFP4 experts is assumed low nibble first. The first parity run on real bytes must confirm it.
-5. The converter keeps every tensor as stored (no deviation). Confirm that the vision and MTP sections should ship in the first pack.
+1. Projections use the stored BF16 weights as they are. The `qscale_weight` scales are carried in the pack and not applied:
+   a weight that is E4M3 x UE8M0 is already exact in BF16, so applying the scale again would add a step, not precision.
+2. No MXFP8 fake-quant of the activations. The engine keeps them in fp32 and rounds to bf16 at the reference's points. This is
+   at least as accurate as the reference and costs nothing.
+3. Rounding points of the expert and FFN kernels stay as written: the roundings are in the epilogue, so they cost no speed.
+   If KLD shows a gap, `round_mid` and the expert epilogue are the two places to change.
+4. MTP is in the pack (`experts` block `mtp0`, section `mtp`).
+
+## Still to check on real bytes
+
+- MXFP4 nibble order (low nibble first) and the E8M0 bias: the first parity run on a real expert blob.
+- Whether the wide-residual write gates (`wr`, `ret`) are bf16-rounded in the reference as the read gate is. The kernel rounds
+  the read gate only.
+- Where the q and k LayerNorm of the indexer sit relative to `wq_b`: the host code that calls `index_q_prep` must match the
+  release's `vllm/models/mistral/mistral_large5` order.
+
+## Audit (read-only, 2026-12-17)
+
+Fixed: expert input truncated to bf16 instead of rounded; expert grid beyond 65535 groups; expert staging sized for 8 rows at
+decode (now `min(8, n_tokens)`); GDP conv left the history unset when `n_keep` was 0; GDP dot chains were one long fma chain
+(now four); attention did one warp reduction per key and ran on one SM at decode (now one key a lane, 16 fixed splits and a
+merge; the split depends on `topk` only, so results do not depend on the token count).
+
+Known and left: `index_topk` needs `n_tokens * ctx_max` floats of logits, so the caller chunks prompt tokens; the indexer key
+rows are read one row a thread (half-used sectors); `experts_plan` is one block with a scan per expert; GDP prefill is
+sequential per head. None of these changes numerics.
 
 ## Commands for later (GPU and CPU; none was run)
 

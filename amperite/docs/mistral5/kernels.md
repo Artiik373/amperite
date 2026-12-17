@@ -19,7 +19,7 @@ Reused, not new: `router_bf16` (Sigmoid gate, k 10, 512 experts, `weight_scale` 
 | `index_q_prep` | indexer.cu | q `[T,4,128]`, w `[T,4]` | E4M3 quantisation of q with a power-of-two scale; folds the scale and `128^-0.5 * 4^-0.5` into the head weights. |
 | `index_k_write` | indexer.cu | k `[T,128]` | LayerNorm (eps 1e-6), E4M3 quantisation, writes code and scale to the key cache. |
 | `index_topk` | indexer.cu | cache of N keys, topk 2048 | Logits `sum_h w_h*relu(q8.k8)*kscale`, radix select, ascending ids. With N <= topk the list is the identity. |
-| `sparse_mqa` | attention.cu | 16 q heads, 1 KV head, dim 256, NoPE, scale 1/16 | Attention over the selected ids: tiles of 32 gathered rows, online softmax. |
+| `sparse_mqa` | attention.cu | 16 q heads, 1 KV head, dim 256, NoPE, scale 1/16 | Attention over the selected ids: 16 fixed splits of the list, a lane a key per tile of 32 rows, online softmax, then a merge. Needs `sparse_mqa_ws_floats` of workspace. |
 | `experts_plan` | experts.cu | ids `[T,10]` | Groups (token, slot) pairs by expert, up to 8 pairs a group. |
 | `experts_forward` | experts.cu | 512 experts, 768 to 4096 to 768, MXFP4 | Non-gated expert MLP on MXFP4 blobs: up, clamped relu2, square, down, weighted slot sum. Blob layout in [pack](pack.md). |
 
