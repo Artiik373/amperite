@@ -356,9 +356,9 @@ ppl-out.doc_in = "ppl-base"
 gpu-stages.flag = {models = ["qwen4exp"]}
 gpu-stages.help = "capture the layer as three graphs (mixer / ffn+router / post)\nand time them from OUTSIDE the capture.  The per-stage table on the\nreal graph that --stage-timing cannot give.  Prints and exits."
 gpu-stages.doc = {binary = "CLI", text = "Time each layer's three graphs, print, exit. Not with `gpu-mode split`."}
-expert-profile-save.flag = {value = "P", type = "string", models = ["qwen4exp", "hy4flash"]}
+expert-profile-save.flag = {value = "P", type = "string", models = ["qwen4exp", "hy4flash", "mistral5"]}
 expert-profile-save.help = "--serve: save what the adaptive tier learned (the experts in\nVRAM, then the routing counted since the start) as a profile at P, on\nQUIT and every --expert-profile-save-every MIN minutes (default 10;\n0 = on QUIT only) between requests; a start with P already there\nplaces that profile instead of the engine's; it is the format of\ndata/profiles"
-expert-profile-save.doc = {type = "file", default = "off", text = "Flash-Next and Hy4-flash. Save the learned placement on exit and periodically; a start places from it. Needs the adaptive tier."}
+expert-profile-save.doc = {type = "file", default = "off", text = "Flash-Next, Hy4-flash and Mistral 5 Nano. Save the learned placement on exit and periodically; a start places from it. Needs the adaptive tier."}
 expert-profile-save-every.flag = {value = "F", type = "f64", default = 10.0, models = ["qwen4exp", "hy4flash"]}
 expert-profile-save-every.help_in = "expert-profile-save"
 expert-profile-save-every.doc = {type = "minutes", default = "10 (`0` = on exit only)", text = "Flash-Next and Hy4-flash. Save period."}
