@@ -839,3 +839,28 @@ ported_from = "2e7b482a"
 path = "serve/models/__init__.py"
 kind = "patch"
 ported_from = "2e7b482a"
+
+[[file]]
+path = "serve/server.py"
+kind = "patch"
+ported_from = "2e7b482a"
+
+[[file]]
+path = "serve/tests/test_engine_restart.py"
+kind = "patch"
+ported_from = "2e7b482a"
+
+[[file]]
+path = "tools/tokenizer.py"
+kind = "patch"
+ported_from = "2e7b482a"
+
+[[file]]
+path = "cmake/programs.cmake"
+kind = "patch"
+ported_from = "2e7b482a"
+
+[[file]]
+path = "tests/program/tokenizer_test.cpp"
+kind = "patch"
+ported_from = "2e7b482a"

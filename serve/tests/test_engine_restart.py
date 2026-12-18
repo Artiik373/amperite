@@ -716,6 +716,8 @@ class MergeLines(unittest.TestCase):
         from serve.server import merge_lines
         self.assertEqual(merge_lines(b"a b\r\nc d"), ["a b", "c d"])
         self.assertEqual(merge_lines(b"a b\nc d"), ["a b", "c d"])
+        self.assertEqual(merge_lines(b"a b\nc d\n"), ["a b", "c d"])
+        self.assertEqual(merge_lines(b"a b\r\nc d\r\n"), ["a b", "c d"])
 
     def test_the_tokenizer_accepts_a_crlf_merges_file(self):
         import tokenizer as ST

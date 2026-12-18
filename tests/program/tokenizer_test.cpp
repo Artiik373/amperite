@@ -19,6 +19,7 @@
 #include "models/deepseek41/adapter.hpp"
 #endif
 namespace basalt::program::tokenizer { void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends); }
+#include "basalt/program/pretok_o200k.hpp"
 
 using basalt::program::Tokenizer;
 
@@ -31,6 +32,7 @@ constexpr PreTok kJoyai = nullptr;
 #endif
 constexpr PreTok kQwen35 = basalt::program::tokenizer::pretok_qwen35;
 constexpr PreTok kGlm4 = basalt::program::tokenizer::pretok_glm4;
+constexpr PreTok kTekken = basalt::program::tokenizer::pretok_tekken;
 }  // namespace
 
 namespace {
@@ -548,13 +550,15 @@ int parity(const std::string& dir, const std::string& golden) {
                        : cfg.find("\"pre\": \"hy_v4\"") != std::string::npos      ? kJoyai
                        : cfg.find("\"pre\": \"glm4\"") != std::string::npos       ? kGlm4
                        : cfg.find("\"pre\": \"glm5\"") != std::string::npos       ? kGlm4
+                       : cfg.find("\"pre\": \"tekken\"") != std::string::npos     ? kTekken
                        : kQwen35;
     if (pre == nullptr) {
         std::fprintf(stderr, "the pre-tokenizer of this pack belongs to a model this build left out\n");
         return 1;
     }
     t.set_pretokenize(pre);
-    t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos);   // the qwen35 split, tiktoken-encoded
+    t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos ||   // the qwen35 split, tiktoken-encoded
+                        cfg.find("\"pre\": \"tekken\"") != std::string::npos);
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
         return 1;

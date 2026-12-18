@@ -792,7 +792,7 @@ def tokenizer_files(g: Gguf) -> tuple[str, str, str]:
     if not merges:
         merges = _reconstruct_tekken_merges(toks, n_special)
     vocab = json.dumps({t: i for i, t in enumerate(toks)}, ensure_ascii=False, separators=(",", ":"))
-    return vocab, "\n".join(merges) + "\n", json.dumps(list(types), separators=(",", ":"))
+    return vocab, "\n".join(merges), json.dumps(list(types), separators=(",", ":"))
 
 
 # ----------------------------------------------------------------------------------------------------------- main
