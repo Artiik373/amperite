@@ -23,7 +23,7 @@ namespace {
 
 namespace bk = basalt::kernels;
 constexpr int kDefaultCtx = 32768;
-constexpr int kDefaultSpec = 4;   // the drafter's depth 3 and the row that follows the last accepted token
+constexpr int kDefaultSpec = 2;   // 1 draft + 1 verify token maximizes throughput on hybrid VRAM+RAM MoE
 
 bool pack_has_mtp(const std::string& path) {
     if (path.empty()) return false;

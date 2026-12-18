@@ -12,3 +12,13 @@ set_tests_properties(mistral5_kernels_parity PROPERTIES SKIP_RETURN_CODE 77 TIME
 add_executable(mistral5_geometry_test ${_amp_tests}/models/mistral5/geometry_test.cpp)
 target_include_directories(mistral5_geometry_test PRIVATE ${AMPERITE_ROOT}/sm86/include)
 basalt_cpu_test(NAME mistral5_geometry_test COMMAND mistral5_geometry_test)
+
+# CPU AVX2 planar MXFP4 expert parity and microbench
+add_executable(mistral5_cpu_experts_test
+  ${_amp_tests}/models/mistral5/cpu_experts_test.cpp
+  ${AMPERITE_ROOT}/sm86/models/mistral5/cpu_experts.cpp)
+if(NOT BASALT_ARM64 AND DEFINED _isa_avx2_flags)
+  set_source_files_properties(${AMPERITE_ROOT}/sm86/models/mistral5/cpu_experts.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+endif()
+target_include_directories(mistral5_cpu_experts_test PRIVATE ${AMPERITE_ROOT}/sm86/include)
+basalt_cpu_test(NAME mistral5_cpu_experts_test COMMAND mistral5_cpu_experts_test)
