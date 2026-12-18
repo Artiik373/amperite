@@ -6,6 +6,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/models/mistral5/engine.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/pretok_o200k.hpp"
