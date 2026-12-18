@@ -302,8 +302,15 @@ public:
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer/vocab.json", "mistral5"}; }
     PreTokenizer pretokenizer() const override { return {"tekken", program::tokenizer::pretok_tekken, true}; }
 
-    // the tool-call dialect is not checked against the release yet: no grammar form
-    program::grammar::ToolForm tool_form() const override { return {}; }
+    // Mistral's v15 call: [TOOL_CALLS]NAME[ARGS]{...}, each call opened by its own [TOOL_CALLS]
+    program::grammar::ToolForm tool_form() const override {
+        program::grammar::ToolForm f;
+        f.call_open = "[TOOL_CALLS]";
+        f.fn_mid = "[ARGS]";
+        f.json_args = true;
+        f.trigger = "[TOOL_CALLS]";
+        return f;
+    }
 
     program::grammar::ReplyForm reply_form() const override {
         program::grammar::ReplyForm f;
