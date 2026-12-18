@@ -15,6 +15,11 @@ __global__ void gather_kernel(const uint16_t* __restrict__ table, const int32_t*
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) dst[i] = bf16_to_f32(row[i]);
 }
 
+__global__ void count_kernel(const int32_t* __restrict__ ids, int n, uint32_t* __restrict__ heat) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) atomicAdd(heat + ids[i], 1u);
+}
+
 __global__ void round_kernel(float* __restrict__ x, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         x[i] = bf16r(x[i]);
@@ -35,6 +40,11 @@ void embed_gather(const uint16_t* table, const int32_t* tokens, float* out, int 
     if (n_tokens <= 0) return;
     gather_kernel<<<n_tokens, kThreads, 0, as_stream(stream)>>>(table, tokens, out, hidden);
     finish("embed_gather", stream);
+}
+
+void count_experts(const int32_t* ids, int n, uint32_t* heat, void* stream) {
+    count_kernel<<<(n + kThreads - 1) / kThreads, kThreads, 0, (cudaStream_t) stream>>>(ids, n, heat);
+    finish("count_experts", stream);
 }
 
 void round_bf16(float* x, int64_t n, void* stream) {

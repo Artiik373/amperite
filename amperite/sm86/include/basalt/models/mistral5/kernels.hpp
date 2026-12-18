@@ -166,6 +166,8 @@ void embed_gather(const uint16_t* table, const int32_t* tokens, float* out, int 
 
 /// x[i] = bf16(x[i]) in place.
 void round_bf16(float* x, int64_t n, void* stream);
+/// heat[ids[i]] += 1 for i < n: how often the router picked each expert of one block.
+void count_experts(const int32_t* ids, int n, uint32_t* heat, void* stream);
 
 /// kc[pos0 + t], vc[pos0 + t] = bf16(k[t]), bf16(v[t]) for [T][dim] fp32 inputs.
 void kv_store(const float* k, const float* v, uint16_t* kc, uint16_t* vc, int pos0, int n_tokens, int dim, void* stream);

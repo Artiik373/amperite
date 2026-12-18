@@ -243,6 +243,7 @@ public:
         opts.max_ctx = (int) desc_.context_length;
         if (req.vram_reserve_mib > 0) opts.vram_reserve = (size_t) req.vram_reserve_mib << 20;
         opts.profile = req.expert_profile;
+        opts.profile_save = req.expert_profile_save;
         opts.spec = req.spec;
         std::string err;
         if (!eng_.load(opts, err)) return {model::Status::Error, err};

@@ -3,6 +3,7 @@
 // VRAM slots.
 #include "basalt/models/mistral5/engine.hpp"
 
+#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -10,6 +11,7 @@
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/models/mistral5/numerics.hpp"
 #include "basalt/models/mistral5/weights.hpp"
@@ -131,6 +133,9 @@ struct Engine::Impl {
     void* slots = nullptr;
     int n_slots = 0, n_eblocks = 0;
     size_t blob = 0;
+    uint32_t* heat = nullptr;             // device [blocks][512] router picks; null: not counted
+    std::vector<uint8_t> resident;        // [blocks][512] 1 when the expert has a VRAM slot
+    std::vector<std::pair<int32_t, int32_t>> prior;   // the profile the slots were placed from
     // drafter state
     float* tap = nullptr;                 // [kMaxWindow][hidden] readout rows of the last window
     int32_t tap_tok[kMaxWindow] = {};
@@ -171,6 +176,7 @@ struct Engine::Impl {
     void attn_mixer(BlockW& b, const float* in, int n, int64_t pos);
     void dense_ffn(BlockW& b, const float* in, int n);
     void moe_ffn(BlockW& b, const float* in, const float* shortcut, int n);
+    void save_profile();
     bool run(const int32_t* tokens, int n, int64_t pos, bool record, int logit_rows, std::string& err);
     bool settle(int64_t pos, std::string& err);
     bool keep_rows(int rows, std::string& err);
@@ -183,6 +189,7 @@ struct Engine::Impl {
 Engine::Engine() : d_(new Impl) {}
 Engine::~Engine() {
     if (!d_) return;
+    d_->save_profile();
     for (void* p : d_->allocs) cudaFree(p);
     for (void* p : d_->host_allocs) cudaFreeHost(p);
     if (d_->slots) cudaFree(d_->slots);
@@ -468,30 +475,40 @@ bool Engine::Impl::load_experts(std::string& err) {
     const size_t room = free_b > opt.vram_reserve ? free_b - opt.vram_reserve : 0;
     n_slots = (int) std::min<size_t>((size_t) n_eblocks * kExperts, room / blob);
     if (n_slots > 0) CK(cudaMalloc(&slots, (size_t) n_slots * blob));
-    std::vector<uint32_t> prof((size_t) n_eblocks * kExperts, 0);
-    bool have_profile = false;
-    if (!opt.profile.empty()) {
-        std::vector<uint8_t> raw;
-        std::string perr;
-        if (core::read_range(core::FileRange(opt.profile), raw, perr) && raw.size() <= prof.size() * 4 && raw.size() % 4 == 0 && !raw.empty()) {
-            std::memcpy(prof.data(), raw.data(), raw.size());
-            have_profile = true;
-        } else {
-            log::warn("mistral5", "profile %s not used: %s", opt.profile.c_str(), perr.empty() ? "wrong size" : perr.c_str());
-        }
+    // a ranking from an earlier run's save wins over --expert-profile
+    std::string perr;
+    std::string src = opt.profile;
+    uint64_t sz = 0;
+    if (!opt.profile_save.empty() && platform::file_size(opt.profile_save, sz) && sz > 0) src = opt.profile_save;
+    int64_t prof_slots = 0;
+    if (!src.empty() && !core::read_expert_profile(core::FileRange(src), n_eblocks, kExperts, prior, prof_slots, perr)) {
+        log::warn("mistral5", "profile %s not used: %s", src.c_str(), perr.c_str());
+        prior.clear();
     }
-    std::vector<int> order(prof.size());
-    std::iota(order.begin(), order.end(), 0);
-    if (have_profile) {
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return prof[a] > prof[b]; });
-    } else {   // expert e of every block before expert e + 1
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return a % kExperts < b % kExperts; });
+    std::vector<int> order;
+    order.reserve((size_t) n_eblocks * kExperts);
+    std::vector<uint8_t> seen((size_t) n_eblocks * kExperts, 0);
+    for (const auto& [l, e] : prior) {
+        order.push_back(l * kExperts + e);
+        seen[(size_t) order.back()] = 1;
+    }
+    std::vector<int> rest;   // expert e of every block before expert e + 1
+    for (int e = 0; e < kExperts; ++e)
+        for (int l = 0; l < n_eblocks; ++l)
+            if (!seen[(size_t) l * kExperts + e]) rest.push_back(l * kExperts + e);
+    order.insert(order.end(), rest.begin(), rest.end());
+    resident.assign((size_t) n_eblocks * kExperts, 0);
+    if (!opt.profile_save.empty()) {
+        CK(cudaMalloc((void**) &heat, (size_t) n_eblocks * kExperts * sizeof(uint32_t)));
+        CK(cudaMemset(heat, 0, (size_t) n_eblocks * kExperts * sizeof(uint32_t)));
+        allocs.push_back((void*) heat);
     }
     for (int s = 0; s < n_slots; ++s) {
         const int id = order[s];
         uint8_t* dst = (uint8_t*) slots + (size_t) s * blob;
         CK(cudaMemcpyAsync(dst, host_experts[id / kExperts] + (size_t) (id % kExperts) * blob, blob, cudaMemcpyHostToDevice, st));
         tab_h[id] = dst;
+        resident[(size_t) id] = 1;
     }
     CK(cudaMalloc((void**) &blob_tab, tab_h.size() * sizeof(void*)));
     allocs.push_back((void*) blob_tab);
@@ -684,6 +701,25 @@ void Engine::Impl::dense_ffn(BlockW& b, const float* in, int n) {
     linear(h, b.w2, upd, n, g.dense_ffn, g.hidden, true);
 }
 
+// The ranking for the next start: experts in VRAM first, then by router picks, then by the profile this run started from.
+void Engine::Impl::save_profile() {
+    if (!heat || opt.profile_save.empty()) return;
+    const size_t n = (size_t) n_eblocks * kExperts;
+    std::vector<uint32_t> counts(n);
+    if (cudaStreamSynchronize(st) != cudaSuccess ||
+        cudaMemcpy(counts.data(), heat, n * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        log::warn("mistral5", "the expert profile was not saved: the counts could not be read");
+        return;
+    }
+    std::vector<double> h(counts.begin(), counts.end());
+    std::string err;
+    const auto ranked = core::rank_learned_profile(n_eblocks, kExperts, resident, h, prior);
+    if (core::write_expert_profile(opt.profile_save, n_eblocks, kExperts, ranked, err))
+        log::info("mistral5", "expert profile saved to %s", opt.profile_save.c_str());
+    else
+        log::warn("mistral5", "the expert profile was not saved: %s", err.c_str());
+}
+
 void Engine::Impl::moe_ffn(BlockW& b, const float* in, const float* shortcut, int n) {
     const int H = g.hidden;
     // the shared expert
@@ -700,6 +736,7 @@ void Engine::Impl::moe_ffn(BlockW& b, const float* in, const float* shortcut, in
     if (b.gate_bf) K::router_bf16(shortcut, b.gate_bf, b.bias, n, ra, rlog, ids, rw, st);
     else K::router(shortcut, b.gate_f, b.bias, n, ra, rlog, ids, rw, st);
     linear(shortcut, b.down, lat, n, H, g.latent, true);
+    if (heat) count_experts(ids, n * g.top_k, heat + (size_t) b.expert_block * kExperts, st);
     experts_plan(ed, ids, n, groups, n_groups, st);
     experts_forward(ed, blob_tab + (size_t) b.expert_block * kExperts, groups, n_groups, lat, rw, n, h_ws, y_ws, lat2, st);
     K::rms_norm_rows(lat2, b.routed_norm, n, g.latent, wd.eps, lat, st);

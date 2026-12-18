@@ -24,7 +24,8 @@ struct EngineOptions {
     std::string pack;
     int max_ctx = 32768;
     size_t vram_reserve = 1024ull << 20;   ///< VRAM left free after the expert slots
-    std::string profile;                   ///< expert counts [28][512] uint32 that choose the VRAM slots; empty: spread evenly
+    std::string profile;                   ///< expert profile (the engine's profile format) that ranks the VRAM slots; empty: spread evenly
+    std::string profile_save;              ///< where the learned ranking is written at the end; empty: the router is not counted
     int spec = 0;                          ///< verify window (0 or 1: no drafter, 2..8: MTP drafts spec - 1 tokens)
 };
 
