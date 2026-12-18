@@ -1,38 +1,34 @@
 # Mistral 5 Nano: pack from a GGUF
 
-Converter: `amperite/sm86/tools/convert/mistral5_gguf_pack.py`. It reads a llama.cpp `nemochonk` GGUF (a K-quant build of the
-release) and writes the pack [pack](pack.md) describes, in the release's tensor names, so the engine loads it unchanged.
-Unlike `mistral5_pack.py` it changes values: a GGUF holds quantised weights and llama.cpp's own transforms.
+Converter: `amperite/sm86/tools/convert/mistral5_gguf_pack.py`. Supports both native `mistral5` GGUFs (e.g.
+MC-MXFP4-Q8_0 with MTP) and legacy llama.cpp `nemochonk` K-quant GGUFs, writing the `.basalt` layout the engine loads.
 
 ```
 python amperite/sm86/tools/convert/mistral5_gguf_pack.py --src <file>.gguf --out <name>.basalt --dry-run
-python amperite/sm86/tools/convert/mistral5_gguf_pack.py --src <file>.gguf --out <name>.basalt [--jobs N]
+python amperite/sm86/tools/convert/mistral5_gguf_pack.py --src <file>.gguf --out <name>.basalt [--jobs N] [--force]
 ```
 
-`--dry-run` reads the header only: it checks the metadata, derives the layer pattern, maps every GGUF tensor to its release name
-and compares every size with what the engine's loader asks for. A GGUF tensor that is not carried is an error.
+`--dry-run` checks metadata, block mapping, every tensor size against the engine's loader, and refuses uncarried tensors.
 
-## Value changes
+## Native `mistral5` GGUF (MC-MXFP4-Q8_0)
+
+| Tensor | GGUF | Pack |
+|---|---|---|
+| Dense matrices, embedding, head, MTP linears | Q8_0 | raw Q8_0 bytes (lossless, no dequant/requant) |
+| Routed experts (`blk.*.ffn_*_exps`, `mtp.ffn_*_exps`) | GGML MXFP4 (17B/32, split-half nibbles) | planar MXFP4 `[qs, sc]` even/odd nibbles (bit-lossless repack) |
+| Norms, gates, convs, `A_log`, `dt_bias`, wide logits | F32 (BF16-exact) | BF16 directly (no inverse transforms or row reordering) |
+| `router_biases` (`ffn_exp_probs_b`) | F32 | F32 |
+| MTP layer (`mtp.*`) | Q8_0 / F32 / MXFP4 | `mtp` section + `mtp0` block in `experts` |
+| Tokenizer (`gpt2` / `tekken`, empty `merges`) | 262,144 tokens, 1,000 specials | `merges.txt` (532,391 merges) reconstructed in Tekken rank order; `token_type.json` `[3]*1000 + [1]*261144` |
+
+## Legacy `nemochonk` GGUF (K-quant)
 
 | Tensor | GGUF | Pack |
 |---|---|---|
 | Dense matrices, embedding, head | Q3_K to Q6_K | dequantised, rounded to BF16 (nearest even) |
-| Norms, gate, conv, `dt_bias`, indexer norms | F32, exactly BF16 values | BF16, no change (a value that is not BF16 exact is an error) |
+| Norms, gate, conv, `dt_bias`, indexer norms | F32 (BF16-exact) | BF16 |
 | `router_biases` | F32 | F32 |
-| Routed experts | Q3_K (`w1`), Q4_K (`w2`) | dequantised, requantised to MXFP4: per 32 values the E8M0 scale of the two nearest candidates with the lower squared error, E2M1 nearest value |
-| `read_logit`, `write_logit` | `sigmoid(x)`, `2 sigmoid(x)` | `x` recovered with logit, BF16 |
-| `retention_logit` | F16 `diag(1 - 0.1 sigmoid(-x))` | `x` recovered from the diagonal, BF16 |
-| `decay.A_log` | `-exp(A_log)` | `log(-a)`, BF16 |
-| `wk`, `wv`, `w_beta`, k and v conv | rows as (update, head, row) | back to the release's (head, update, row) |
-| q, k, v conv | one `[16896][4]` tensor | split into `q_conv1d`, `k_conv1d`, `v_conv1d` (the engine joins them again) |
+| Routed experts | Q3_K (`w1`), Q4_K (`w2`) | dequantised and requantised to planar MXFP4 (RMSE ~0.07) |
+| Wide logits, `A_log`, GDP `(update, head)` rows | transformed / reordered | inverted back to release logits and `(head, update)` order |
 
-`max_forget` 0.1 is not in the GGUF; every retention diagonal of the file is at least 0.8999, which fits it. Applying llama.cpp's
-forward transforms to the recovered values reproduces the file's values to 1e-7 (read, write, A_log) and 1e-4 (retention, the F16 step).
-
-The MXFP4 requantisation adds a relative RMSE of about 0.07 to the dequantised expert values (sampled experts of three blocks).
-
-## Not in the pack
-
-The MTP head and the vision encoder are not in the GGUF: the pack has no `mtp` or `vision` section and runs without drafting.
-`params.json` is built from the GGUF's metadata (the release's file is not at hand). The tokenizer is the GGUF's byte-level BPE
-(`gpt2`, pre `tekken-num3`) as stored: 262144 tokens, 532391 merges, 1000 control tokens; every merge's parts and result are tokens.
+Legacy `nemochonk` GGUFs carry no MTP or vision section.

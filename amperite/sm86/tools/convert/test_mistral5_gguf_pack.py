@@ -49,6 +49,22 @@ class Numerics(unittest.TestCase):
         self.assertEqual(int(qs[0, 0]), 0xD2)               # even element 1.0 = code 2 in the low nibble, -3.0 = 8 | 5 in the high
         self.assertEqual(int(qs[0, 1]), 0x07)               # 6.0 = code 7, then 0.0
 
+    def test_ggml_mxfp4_to_planar_exact(self):
+        # Construct a 1x32 GGML MXFP4 block (17 bytes: [e, q0..q15] where lo=0..15, hi=16..31).
+        rng = np.random.default_rng(7)
+        codes = rng.integers(0, 16, size=(2, 64), dtype=np.uint8)
+        scales = np.array([[127, 129], [125, 128]], dtype=np.uint8)
+        raw = np.empty((2, 2, 17), dtype=np.uint8)
+        raw[:, :, 0] = scales
+        c32 = codes.reshape(2, 2, 32)
+        raw[:, :, 1:] = c32[:, :, :16] | (c32[:, :, 16:] << 4)
+        qs, sc = P.ggml_mxfp4_to_planar(raw.reshape(-1), 2, 64)
+        np.testing.assert_array_equal(sc, scales)
+        got = P.mxfp4_decode(qs, sc)
+        want_val = P.E2M1[codes & 7] * np.where(codes & 8, -1.0, 1.0).astype(np.float32)
+        want = (want_val.reshape(2, 2, 32) * np.exp2(scales.astype(np.float32) - 127)[:, :, None]).reshape(2, 64)
+        np.testing.assert_array_equal(got, want)
+
     def test_reorder_inverts_llama_cpp(self):
         rng = np.random.default_rng(2)
         w = rng.standard_normal((24 * 3 * 5, 7)).astype(np.float32)   # release order (head, update, row)
@@ -79,6 +95,17 @@ class Plan(unittest.TestCase):
     def test_two_ffns_refused(self):
         with self.assertRaises(P.PackError):
             P.block_plan(Fake([0], [12288], [4096]))
+
+    def test_native_mistral5_plan(self):
+        class FakeNative:
+            def __init__(self, pat, n_blk):
+                self.m = {"general.architecture": "mistral5", "mistral5.hybrid_layer_pattern": pat, "mistral5.block_count": n_blk}
+            def meta(self, k, d=None):
+                return self.m.get(k, d)
+        plan = P.block_plan(FakeNative("M-M*EME", 5))
+        self.assertEqual(P.pattern_of(plan), "M-M*EME")
+        self.assertEqual([(b["b"], b["ffn_b"], b["mixer_layer"], b["ffn_layer"]) for b in plan],
+                         [(0, 1, 0, 1), (2, None, 2, None), (3, 3, 3, 4), (4, 4, 5, 6)])
 
 
 if __name__ == "__main__":
