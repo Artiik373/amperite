@@ -27,6 +27,9 @@ struct EngineOptions {
     std::string profile;                   ///< expert profile (the engine's profile format) that ranks the VRAM slots; empty: spread evenly
     std::string profile_save;              ///< where the learned ranking is written at the end; empty: the router is not counted
     int spec = 0;                          ///< verify window (0 or 1: no drafter, 2..8: MTP drafts spec - 1 tokens)
+    int pool_workers = 0;                  ///< CPU expert pool threads, the caller's included (0: the engine's pick)
+    int adapt_every = -1;                  ///< decode windows between promotion rounds after warm-up (0: off, -1: default)
+    float adapt_decay = -1.f;              ///< factor on the routing counts each round (-1: default)
 };
 
 class Engine {

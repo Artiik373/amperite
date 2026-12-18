@@ -49,6 +49,7 @@ constexpr int kStageHalf = 16;          ///< experts per DMA half on prefill
 constexpr int kAdaptWarmupSteps = 96;   ///< cold-start promotion window
 constexpr int kAdaptWarmupEvery = 4;
 constexpr int kAdaptSteadyEvery = 16;
+constexpr float kAdaptDecay = 0.90f;   ///< factor on the routing counts each round
 constexpr int kAdaptWarmupSwaps = 64;   ///< fits in dma_bounce_h for zero-stall async promotion
 constexpr int kAdaptSteadySwaps = 24;
 constexpr int kBounceBlobs = 64;        ///< pinned bounce slots (>= max(2 * kStageHalf, kAdaptWarmupSwaps))
@@ -1021,7 +1022,7 @@ bool Engine::Impl::load_experts(std::string& err) {
     block_res_cnt.assign((size_t) n_eblocks, 0);
     ema_heat.assign(total_exp, 0.f);
     // Keep adaptive cache enabled when not all experts fit in VRAM.
-    adapt_on = n_slots > 0 && n_slots < (int) total_exp;
+    adapt_on = opt.adapt_every != 0 && n_slots > 0 && n_slots < (int) total_exp;
 
     if (!opt.profile_save.empty()) {
         CK(cudaMalloc((void**) &heat, total_exp * sizeof(uint32_t)));
@@ -1047,7 +1048,7 @@ bool Engine::Impl::load_experts(std::string& err) {
     }
     CK(cudaMemcpyAsync((void*) dev_tabs, tab_host.data(), total_exp * sizeof(void*), cudaMemcpyHostToDevice, st));
     CK(cudaStreamSynchronize(st));
-    cpu_pool = std::make_unique<CpuExpertPool>();
+    cpu_pool = std::make_unique<CpuExpertPool>(opt.pool_workers);
     return true;
 }
 
@@ -1449,7 +1450,8 @@ void Engine::Impl::save_profile() {
 
 void Engine::Impl::adapt_vram_slots(bool warmup) {
     if (!adapt_on || n_slots <= 0) return;
-    for (float& hv : ema_heat) hv *= 0.90f;
+    const float decay = opt.adapt_decay >= 0.f ? opt.adapt_decay : kAdaptDecay;
+    for (float& hv : ema_heat) hv *= decay;
 
     const int min_per_block = std::min(64, n_slots / std::max(1, n_eblocks));
     const size_t total_exp = (size_t) n_eblocks * kExperts;
@@ -2046,7 +2048,8 @@ bool Engine::Impl::run(const int32_t* tokens, int n, int64_t pos, bool record, i
     if (n <= kMaxWindow && adapt_on) {
         ++decode_steps;
         adapt_warmup = decode_steps <= kAdaptWarmupSteps;
-        const int every = adapt_warmup ? kAdaptWarmupEvery : kAdaptSteadyEvery;
+        const int steady = opt.adapt_every > 0 ? opt.adapt_every : kAdaptSteadyEvery;
+        const int every = adapt_warmup ? std::min(kAdaptWarmupEvery, steady) : steady;
         did_adapt = (decode_steps % every) == 0;
     }
     try {

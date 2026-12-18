@@ -24,8 +24,13 @@ projection executes in a single GEMV launch; at `n > 1`, Q8_0 uses segmented MMV
 - **Prefill (`n > 8`)**: offloaded experts with `>= 4` tokens stream via double-buffered pinned DMA (`copy_st`) to GPU
   Tensor Cores while low-multiplicity (`<= 3`) misses run concurrently on CPU.
 - **Adaptive VRAM cache**: tracks host EMA pick counts and promotes hot offloaded experts into coldest VRAM slots
-  (double-buffered H2D bounce; faster warmup every 4 steps for the first 48 steps, then every 16 steps steady-state).
-  `--expert-profile` / `--expert-profile-save` seed and export rankings.
+  (double-buffered H2D bounce; faster warmup every 4 steps for the first 96 steps, then every 16 steps steady-state).
+  `--adapt-every N` sets the steady interval (0: off; warm-up uses the smaller of 4 and N) and `--adapt-decay F` the
+  factor on the counts each round (default 0.9). `--expert-profile` / `--expert-profile-save` seed and export rankings.
+- **CPU pool size**: `--pool-workers` / `--pool-affinity` as for the other models; with neither, all hardware threads
+  less 2, at most 14.
+
+`--drafter` takes `mtp` only and `--prefill` takes `auto` only (fixed 256-row chunks).
 
 ## Forward & CUDA graphs
 

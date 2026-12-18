@@ -226,9 +226,9 @@ suffix-draft.doc = {type = "tokens", default = "3 (`0` = the drafter only)", tex
 spec.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp", "hy4flash", "hy4", "inkling2", "gigachat4", "ernie55", "glm5next", "mistral5"]}
 spec.help = "speculative decoding: verify windows of at most N tokens (the last accepted\ntoken plus up to N-1 MTP drafts, sized per window by the drafts' joint chance\nof acceptance against a threshold adapted per request); 0 or 1 = no\nspeculation (default: the pack's drafter decides, 8 with an MTP drafter\nand 6 with a DSpark or DFly2 one; 0 without a drafter)"
 spec.doc = {type = "integer", default = "8 (MTP), 6 (Hy4 DFly2), 16 (Qwen3.8-27B), 8 (Inkling 2 Mini / ERNIE-5.5 DSpark), else 0", text = "Verify windows of at most N tokens (Qwen3.8-27B: up to 16). `0` or `1` turns it off."}
-drafter.flag = {value = "NAME", type = "choice", choices = ["mtp", "dflash2", "dmtp"], default = "", error = "--drafter: mtp, dflash2 or dmtp", models = ["qwen4exp"]}
+drafter.flag = {value = "NAME", type = "choice", choices = ["mtp", "dflash2", "dmtp"], default = "", error = "--drafter: mtp, dflash2 or dmtp", models = ["qwen4exp", "mistral5"]}
 drafter.help = "a pack with an MTP and a block drafter: dmtp (the MTP's first token plus a\nDFlash 2 block behind it, the default on one card or beside a peer when the pack has the section;\nnot with a layer split), dflash2 (the plain block drafter, the default otherwise) or mtp"
-drafter.doc = {type = "`dmtp`, `dflash2`, `mtp`", default = "`dmtp` on one card or beside a peer when the pack has its section, else `dflash2`", text = "A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it; `dmtp` does not run with a layer split."}
+drafter.doc = {type = "`dmtp`, `dflash2`, `mtp`", default = "`dmtp` on one card or beside a peer when the pack has its section, else `dflash2`", text = "A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. Mistral 5 Nano takes `mtp` only. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it; `dmtp` does not run with a layer split."}
 dmtp-weights.flag = {value = "FORMAT", type = "choice", choices = ["bf16", "nvfp4"], default = "nvfp4", error = "--dmtp-weights: bf16 or nvfp4", models = ["qwen4exp"]}
 dmtp-weights.help = "the dmtp drafter's projections: nvfp4 (default) or bf16 (an A/B arm)"
 draft-vocab.flag = {value = "FILE", type = "string", models = ["inkling2"]}
@@ -292,9 +292,9 @@ cvec-mode.doc = {type = "`add`, `project`", default = "`add`", text = "Flash-Nex
 cvec-dir.flag = {value = "per-layer|single:L", type = "custom", default = "per-layer", models = ["qwen4exp"]}
 cvec-dir.help = "each layer's own direction (default) or layer L's everywhere (project)"
 cvec-dir.doc = {type = "`per-layer`, `single:L`", default = "`per-layer`", text = "Flash-Next only. Each layer's own direction, or layer L's everywhere."}
-prefill.flag = {value = "CHUNK", type = "custom", default = "auto", models = ["qwen4exp"]}
+prefill.flag = {value = "CHUNK", type = "custom", default = "auto", models = ["qwen4exp", "mistral5"]}
 prefill.help = "batched prompt processing in chunks of CHUNK tokens (default auto); auto = the fewest\nequal chunks of at most 16384 tokens (32768 for packs whose expert blobs\nexceed 1.5 MiB, such as NVFP4), within\nwhat the expert cache can lend (with --resident-experts the lent slots the\nRAM copy backs, else 8192); auto:N (8192, 16384, 32768 or 65536; another N is\nrounded down to one of them, at least 8192) sets the ceiling"
-prefill.doc = {type = "`auto`, `auto:N` (N = 8192, 16384, 32768 or 65536; another N rounds down to one of them, at least 8192), or tokens", default = "`auto`", text = "Flash-Next only. Prompt chunk size."}
+prefill.doc = {type = "`auto`, `auto:N` (N = 8192, 16384, 32768 or 65536; another N rounds down to one of them, at least 8192), or tokens", default = "`auto`", text = "Flash-Next: prompt chunk size. Mistral 5 Nano: `auto` only (fixed 256-row chunks)."}
 no-pool.flag = {models = ["qwen4exp"]}
 no-pool.help = "skip the CPU expert pool (the GPU-only floor)"
 no-pool.doc = {binary = "CLI", text = "Skip the CPU expert pool: the GPU-only floor."}
@@ -379,12 +379,12 @@ peer-reserve-mib.help = [
   {usage = "--peer-reserve-mib N[,N..]", text = "VRAM each peer leaves free on its card; a list gives one value per peer in --gpu order (default {default})", pad = 2},
 ]
 peer-reserve-mib.doc = {type = "MiB, or a list", default = "600", text = "VRAM each peer card keeps free (a list gives one value per peer, in `gpu` order) after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards)"}
-adapt-every.flag = {value = "N", type = "int", default = 4, models = ["qwen4exp"]}
+adapt-every.flag = {value = "N", type = "int", default = 4, models = ["qwen4exp", "mistral5"]}
 adapt-every.help = "adaptive expert tier: a round every N decode windows (default 1 for a\nserver, with or without the peer tier; 4 with the layers split over GPUs\nand outside --serve; 0 = the VRAM experts stay as loaded)"
-adapt-every.doc = {type = "windows", default = "1 on a server, 4 with `gpu-mode split` (`0` = off)", text = "Flash-Next only. An adaptive round every N windows. [adaptive](adaptive.md)"}
-adapt-decay.flag = {value = "F", type = "f64", default = 0.7, models = ["qwen4exp"]}
+adapt-every.doc = {type = "windows", default = "1 on a server, 4 with `gpu-mode split` (`0` = off)", text = "Flash-Next and Mistral 5 Nano: an adaptive round every N windows (Mistral 5 Nano: default 16, after a warm-up of a round every 4). [adaptive](adaptive.md)"}
+adapt-decay.flag = {value = "F", type = "f64", default = 0.7, models = ["qwen4exp", "mistral5"]}
 adapt-decay.help = "factor the routing counts are multiplied by after each round (default\n0.85 on a server with or without the peer tier, 0.7 with the layers\nsplit over GPUs and outside --serve); lower forgets sooner"
-adapt-decay.doc = {type = "number", default = "0.85 (0.7 with `gpu-mode split`)", text = "Flash-Next only. Factor applied to routing counts after each round. [adaptive](adaptive.md)"}
+adapt-decay.doc = {type = "number", default = "0.85 (0.7 with `gpu-mode split`)", text = "Flash-Next and Mistral 5 Nano (default 0.9): factor applied to routing counts after each round. [adaptive](adaptive.md)"}
 prefill-cpu-share.flag = {value = "F", type = "f64", default = 0.6, models = ["qwen4exp"]}
 prefill-cpu-share.help = "share of the streamed prompt experts the CPU computes, 0 to 1 (default\n0.6; 0 = the GPU streams them all).  Fixed, so the output is the same\nfrom run to run; a weaker CPU may prefer a lower value"
 prefill-cpu-share.doc = {type = "0 to 1", default = "0.6", text = "Flash-Next only. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run."}

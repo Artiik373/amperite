@@ -2,6 +2,7 @@
 // ModelSession (one slot).
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
@@ -24,6 +25,16 @@ namespace {
 namespace bk = basalt::kernels;
 constexpr int kDefaultCtx = 32768;
 constexpr int kDefaultSpec = 2;   // 1 draft + 1 verify token maximizes throughput on hybrid VRAM+RAM MoE
+
+// The model's own flags, read by apply_flag and used by attach.
+struct FlagStore {
+    int adapt_every = -1;
+    float adapt_decay = -1.f;
+};
+FlagStore& flag_store() {
+    static FlagStore s;
+    return s;
+}
 
 bool pack_has_mtp(const std::string& path) {
     if (path.empty()) return false;
@@ -247,6 +258,10 @@ public:
         opts.profile = req.expert_profile;
         opts.profile_save = req.expert_profile_save;
         opts.spec = req.spec;
+        if (req.pool_workers > 0 || req.pool_affinity_given)
+            opts.pool_workers = bk::cpu::start_pool_workers(req.pool_workers, req.pool_affinity_given, req.pool_affinity).workers;
+        opts.adapt_every = flag_store().adapt_every;
+        opts.adapt_decay = flag_store().adapt_decay;
         std::string err;
         if (!eng_.load(opts, err)) return {model::Status::Error, err};
         sessions.clear();
@@ -301,12 +316,26 @@ public:
         return n;
     }
 
-    // --expert-profile-save: where the ranking learned from the router's picks is written at the end
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o,
-                    int&) const override {
-        if (row.id != model::Flag::expert_profile_save) return false;
-        o.expert_profile_save = value.text;
-        return true;
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, program::CommonOptions& o,
+                    int& code) const override {
+        switch (row.id) {
+        case model::Flag::expert_profile_save: o.expert_profile_save = value.text; return true;
+        case model::Flag::adapt_every: flag_store().adapt_every = (int) std::max<long long>(0, value.number); return true;
+        case model::Flag::adapt_decay: flag_store().adapt_decay = (float) std::clamp(value.real, 0.0, 1.0); return true;
+        case model::Flag::drafter:   // the pack's only drafter is its MTP layer
+            if (std::string(value.text) == "mtp") return true;
+            basalt::log::error("basalt mistral5", "--drafter %s: mistral5 drafts with mtp only", value.text);
+            code = 2;
+            return true;
+        case model::Flag::prefill: {   // prompts run in the engine's fixed chunks
+            const std::string v = args.next(row.name);
+            if (v == "auto") return true;
+            basalt::log::error("basalt mistral5", "--prefill %s: mistral5 takes auto only", v.c_str());
+            code = 2;
+            return true;
+        }
+        default: return false;
+        }
     }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
