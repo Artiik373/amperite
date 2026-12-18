@@ -19,8 +19,13 @@ Every size is checked against the geometry; a dtype other than the expected one 
 exact widening of BF16 norms and biases to fp32 for the kernels that take fp32.
 
 VRAM slots: the free memory after buffers and KV, less `--vram-reserve-mib` (default 1024), divided by the blob size. They hold the
-experts of the `--expert-profile` file first (`[28 or 29][512]` uint32 counts, most used first), else expert `e` of every block
-before `e + 1`. The tier is static: no promotion while running.
+experts of the `--expert-profile` file first (the engine's profile format), else expert `e` of every block before `e + 1`.
+`--expert-profile-save P` counts the router's picks and writes the ranking at exit; a start with P present places from it. The
+tier is static: no promotion while running.
+
+Decode steps of one or two rows copy the picked experts that are not in VRAM into a staging area by DMA while the latent
+projection runs, because a kernel that reads mapped host memory directly moves less than half of what a copy does. Longer
+windows and prompts read mapped memory. Both give the same bytes.
 
 ## Forward
 

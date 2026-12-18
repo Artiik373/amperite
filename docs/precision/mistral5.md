@@ -35,6 +35,8 @@ use different summation orders for the same projection. The drafter (MTP) only p
 
 Kernel sums differ from the double references in order; parity tolerances are set per kernel in `kernels_parity.cpp`.
 Window invariance (one pass of T tokens equals narrower passes) is checked bit for bit for GDP, attention and experts.
+The expert kernel decodes each E2M1 code exactly (a half with the value scaled by 2^-14, which the block scale takes back) and sums
+each 32-weight unit in fp32 before its scale: the order differs from a per-8 sum, so results move in the last fp32 bits.
 
 ## Packs from a GGUF
 

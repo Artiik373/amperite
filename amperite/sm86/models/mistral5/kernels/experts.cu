@@ -6,6 +6,8 @@
 // square to bf16, the weighted w2 product of each pair to bf16, the slot sum to bf16.
 #include "basalt/models/mistral5/kernels.hpp"
 
+#include <cuda_fp16.h>
+
 #include <algorithm>
 
 #include "common.cuh"
@@ -57,7 +59,6 @@ grouped_kernel(const uint8_t* const* __restrict__ blobs, const ExpertGroup* __re
                const int32_t* __restrict__ n_groups, const float* __restrict__ x, const float* __restrict__ weights,
                uint16_t* __restrict__ h_ws, float* __restrict__ y_ws, int top_k, int latent, int ffn, float clamp, int g0) {
     extern __shared__ uint16_t xs[];  // [kExpertGroupRows][k_in] bf16
-    __shared__ float lut[16];
     const int g = g0 + blockIdx.y;
     if (g >= *n_groups) return;
     const ExpertGroup grp = groups[g];
@@ -78,14 +79,6 @@ grouped_kernel(const uint8_t* const* __restrict__ blobs, const ExpertGroup* __re
         }
         return;
     }
-    if (threadIdx.x < 16) lut[threadIdx.x] = e2m1_decode(threadIdx.x);
-    for (int i = threadIdx.x; i < grp.n * k_in; i += blockDim.x) {
-        const int rr = i / k_in, c = i % k_in, p = grp.pair[rr];
-        xs[rr * k_in + c] =
-            kDown ? h_ws[(size_t) p * ffn + c] : (uint16_t) (f32_bits(bf16r(x[(size_t) (p / top_k) * latent + c])) >> 16);
-    }
-    __syncthreads();
-
     const uint8_t* qs1 = blob;
     const uint8_t* sc1 = qs1 + (size_t) ffn * (latent / 2);
     const uint8_t* qs2 = sc1 + (size_t) ffn * (latent / 32);
@@ -93,40 +86,71 @@ grouped_kernel(const uint8_t* const* __restrict__ blobs, const ExpertGroup* __re
     const uint8_t* qs = kDown ? qs2 : qs1;
     const uint8_t* sc = kDown ? sc2 : sc1;
 
-    for (int rl = 0; rl < kRowsPerBlock / 8; ++rl) {
-        const int row = blockIdx.x * kRowsPerBlock + warp * (kRowsPerBlock / 8) + rl;
-        if (row >= r_out) break;
-        const uint8_t* q = qs + (size_t) row * (k_in / 2);
-        const uint8_t* s = sc + (size_t) row * (k_in / 32);
+    // A lane owns one 32-weight unit (16 bytes and its scale) per step. All of the warp's rows are requested before any is used.
+    const int units = k_in / 32;
+    constexpr int kRowsPerWarp = kRowsPerBlock / 8;
+    constexpr int kSteps = 4;   // units <= 128
+    uint4 wq[kRowsPerWarp][kSteps];
+    uint8_t ws[kRowsPerWarp][kSteps];
+    const int row0 = blockIdx.x * kRowsPerBlock + warp * kRowsPerWarp;
+#pragma unroll
+    for (int rl = 0; rl < kRowsPerWarp; ++rl) {
+        const uint4* q4 = reinterpret_cast<const uint4*>(qs + (size_t) (row0 + rl) * (k_in / 2));
+        const uint8_t* s = sc + (size_t) (row0 + rl) * units;
+#pragma unroll
+        for (int j = 0; j < kSteps; ++j) {
+            const int u = lane + 32 * j;
+            if (u < units) {
+                wq[rl][j] = __ldg(q4 + u);
+                ws[rl][j] = __ldg(s + u);
+            }
+        }
+    }
+    // x is staged with the four 8-element words of every 32-element unit rotated by half the unit index, so the lanes that
+    // read word i of consecutive units meet different banks
+    for (int i = threadIdx.x; i < grp.n * k_in; i += blockDim.x) {
+        const int rr = i / k_in, c = i % k_in, p = grp.pair[rr];
+        const int unit = c >> 5, slot = (((c >> 3) & 3) + (unit >> 1)) & 3;
+        xs[rr * k_in + unit * 32 + slot * 8 + (c & 7)] =
+            kDown ? h_ws[(size_t) p * ffn + c] : (uint16_t) (f32_bits(bf16r(x[(size_t) (p / top_k) * latent + c])) >> 16);
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int rl = 0; rl < kRowsPerWarp; ++rl) {
         float acc[kExpertGroupRows];
 #pragma unroll
         for (int rr = 0; rr < kExpertGroupRows; ++rr) acc[rr] = 0.f;
-#pragma unroll 4
-        for (int it = 0; it < k_in / 256; ++it) {
-            const int e0 = it * 256 + lane * 8;
-            const uint32_t w4 = *reinterpret_cast<const uint32_t*>(q + e0 / 2);
-            const float sv = e8m0_decode(s[e0 / 32]);
-            float wv[8];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const uint32_t b = (w4 >> (8 * i)) & 0xFFu;
-                wv[2 * i] = lut[b & 15u];
-                wv[2 * i + 1] = lut[b >> 4];
-            }
+        for (int j = 0; j < kSteps; ++j) {
+            const int u = lane + 32 * j;
+            if (u >= units) continue;
+            // E2M1 as a half: the three magnitude bits placed at bits 9..11 read as the value / 2^14, which the scale takes back
+            const float sv = e8m0_decode(ws[rl][j]) * 16384.f;
+            const uint32_t w[4] = {wq[rl][j].x, wq[rl][j].y, wq[rl][j].z, wq[rl][j].w};
+            const int swz = (u >> 1) & 3;
 #pragma unroll
             for (int rr = 0; rr < kExpertGroupRows; ++rr) {
                 if (rr >= grp.n) break;
-                const uint4 xv = *reinterpret_cast<const uint4*>(xs + (size_t) rr * k_in + e0);
-                const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
                 float p = 0.f;
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    p = fmaf(wv[2 * i], bits_f32(xw[i] << 16), p);
-                    p = fmaf(wv[2 * i + 1], bits_f32(xw[i] & 0xFFFF0000u), p);
+                    const uint4 xv = *reinterpret_cast<const uint4*>(xs + (size_t) rr * k_in + u * 32 + ((i + swz) & 3) * 8);
+                    const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+                    for (int jj = 0; jj < 4; ++jj) {
+                        const uint32_t t = w[i] >> (4 * jj);
+                        const uint32_t hh = ((t & 0x00070007u) << 9) | ((t & 0x00080008u) << 12);
+                        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&hh));
+                        const uint32_t xa = xw[jj >> 1], xb = xw[2 + (jj >> 1)];
+                        p = fmaf(f.x, (jj & 1) ? bits_f32(xa & 0xFFFF0000u) : bits_f32(xa << 16), p);
+                        p = fmaf(f.y, (jj & 1) ? bits_f32(xb & 0xFFFF0000u) : bits_f32(xb << 16), p);
+                    }
                 }
                 acc[rr] = fmaf(sv, p, acc[rr]);
             }
         }
+        const int row = row0 + rl;
 #pragma unroll
         for (int rr = 0; rr < kExpertGroupRows; ++rr) {
             if (rr >= grp.n) break;
@@ -157,8 +181,8 @@ __global__ void __launch_bounds__(256) combine_kernel(const float* __restrict__ 
 
 void check_dims(const ExpertDims& d) {
     if (d.latent % 256 != 0 || d.ffn % 256 != 0 || d.latent % kRowsPerBlock != 0 || d.ffn % kRowsPerBlock != 0 ||
-        d.n_expert > kMaxExperts)
-        throw std::runtime_error("mistral5 experts: widths must be multiples of 256 and at most 1024 experts");
+        d.n_expert > kMaxExperts || d.latent > 4096 || d.ffn > 4096)
+        throw std::runtime_error("mistral5 experts: widths must be multiples of 256 up to 4096 and at most 1024 experts");
 }
 
 }  // namespace
