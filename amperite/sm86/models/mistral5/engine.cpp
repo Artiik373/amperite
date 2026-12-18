@@ -751,11 +751,7 @@ void Engine::Impl::save_profile() {
 
 void Engine::Impl::moe_ffn(BlockW& b, const float* in, const float* shortcut, int n) {
     const int H = g.hidden;
-    // the shared expert
-    linear(in, b.sw1, sh, n, H, g.shared_ffn, true);
-    clamped_relu2(sh, sh, (int64_t) n * g.shared_ffn, g.clamp, false, st);
-    linear(sh, b.sw2, upd, n, g.shared_ffn, H, true);
-    // the router and the latent experts, both from the shortcut read
+    // the router and the latent experts, both from the shortcut read; the shared expert reads `in`
     K::RouterArgs ra;
     ra.n_expert = g.n_expert;
     ra.n_embd = H;
@@ -785,6 +781,10 @@ void Engine::Impl::moe_ffn(BlockW& b, const float* in, const float* shortcut, in
         CKT(cudaEventRecord(staged, copy_st));
         tab = stage_tab;
     }
+    // the shared expert and the latent projection run while the staged experts are on their way
+    linear(in, b.sw1, sh, n, H, g.shared_ffn, true);
+    clamped_relu2(sh, sh, (int64_t) n * g.shared_ffn, g.clamp, false, st);
+    linear(sh, b.sw2, upd, n, g.shared_ffn, H, true);
     linear(shortcut, b.down, lat, n, H, g.latent, true);
     experts_plan(ed, ids, n, groups, n_groups, st);
     if (stage) CKT(cudaStreamWaitEvent(st, staged, 0));
