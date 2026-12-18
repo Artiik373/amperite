@@ -299,6 +299,14 @@ public:
         return n;
     }
 
+    // --expert-profile-save: where the ranking learned from the router's picks is written at the end
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o,
+                    int&) const override {
+        if (row.id != model::Flag::expert_profile_save) return false;
+        o.expert_profile_save = value.text;
+        return true;
+    }
+
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         const bool mtp = pack_has_mtp(o.model);
         if (!o.spec_given) o.spec = mtp ? kDefaultSpec : 0;
