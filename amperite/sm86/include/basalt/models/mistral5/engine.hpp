@@ -30,6 +30,7 @@ struct EngineOptions {
     int pool_workers = 0;                  ///< CPU expert pool threads, the caller's included (0: the engine's pick)
     int adapt_every = -1;                  ///< decode windows between promotion rounds after warm-up (0: off, -1: default)
     float adapt_decay = -1.f;              ///< factor on the routing counts each round (-1: default)
+    bool resident_experts = false;         ///< RAM copy of the blocks that fit, the rest read through a file view
 };
 
 class Engine {

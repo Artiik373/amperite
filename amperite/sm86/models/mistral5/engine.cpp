@@ -21,6 +21,8 @@
 #include "basalt/models/mistral5/numerics.hpp"
 #include "basalt/models/mistral5/weights.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/mapped_file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 
 #include <cuda_runtime.h>
@@ -214,7 +216,10 @@ struct Engine::Impl {
     void* pq8_act = nullptr;        // prefill::q8 quantized activation buffer (max width 12288 x kChunk)
 
     // experts: host copy in regular RAM (no 50 GB pinned RAM lock!), VRAM slots, CPU AVX2 pool, pinned bounce for prefill/adapt
-    std::vector<std::vector<uint8_t>> host_experts;
+    std::vector<std::vector<uint8_t>> host_experts;   // [block] the RAM copy; empty for a block read through the view
+    std::vector<const uint8_t*> host_blk;              // [block] its bytes: the copy or the mapped view
+    platform::MappedFile experts_view;                  // --resident-experts: the file's experts section
+    bool view_watched = false;                          // the RAM guard gives the view's pages back
     void* slots = nullptr;
     int n_slots = 0, n_eblocks = 0;
     size_t blob = 0;
@@ -368,6 +373,8 @@ struct Engine::Impl {
     void build_decode_graphs(int n, bool record);
     void build_mtp_graphs(int n, bool from_dh);
     void adapt_vram_slots(bool warmup);
+    bool copy_host_block(const core::FileRange& erange, int e, size_t bytes, std::string& err);
+    bool place_host_experts(const core::FileRange& erange, size_t bytes, std::string& err);
     void save_profile();
     bool run(const int32_t* tokens, int n, int64_t pos, bool record, int logit_rows, std::string& err);
     bool settle(int64_t pos, std::string& err);
@@ -392,6 +399,7 @@ Engine::~Engine() {
     }
     d_->save_profile();
     d_->cpu_pool.reset();
+    if (d_->view_watched) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     if (d_->st) cudaStreamSynchronize(d_->st);
     if (d_->copy_st) cudaStreamSynchronize(d_->copy_st);
     if (d_->ids_st) cudaStreamSynchronize(d_->ids_st);
@@ -979,13 +987,15 @@ bool Engine::Impl::load_experts(std::string& err) {
     if (!alloc(d_pick_seq, 1, err)) return false;
     h_pick_seq = 0;
 
-    // Load experts into regular host RAM (no 50 GB locked-page pressure on Windows).
-    host_experts.resize(n_eblocks);
+    // Experts in regular host RAM (no locked pages). --resident-experts: the VRAM slots fill first, from the file, and
+    // the RAM copy then takes the blocks the RAM budget holds; the rest is read through a mapped view.
     const size_t bytes = (size_t) kExperts * blob;
-    for (int e = 0; e < n_eblocks; ++e) {
-        host_experts[e].resize(bytes);
-        if (!core::read_range_at(mf.range("experts"), (uint64_t) e * bytes, host_experts[e].data(), bytes, err)) return false;
-    }
+    const core::FileRange erange = mf.range("experts");
+    host_experts.assign((size_t) n_eblocks, {});
+    host_blk.assign((size_t) n_eblocks, nullptr);
+    if (!opt.resident_experts)
+        for (int e = 0; e < n_eblocks; ++e)
+            if (!copy_host_block(erange, e, bytes, err)) return false;
 
     // VRAM slots sized from remaining free memory.
     size_t free_b = 0, total_b = 0;
@@ -1035,7 +1045,10 @@ bool Engine::Impl::load_experts(std::string& err) {
         const int cnt = std::min(kStageHalf, n_slots - s);
         for (int i = 0; i < cnt; ++i) {
             const int id = order[s + i];
-            std::memcpy(dma_bounce_h + (size_t) i * blob, host_experts[id / kExperts].data() + (size_t) (id % kExperts) * blob, blob);
+            uint8_t* to = dma_bounce_h + (size_t) i * blob;
+            const uint8_t* from = host_blk[(size_t) (id / kExperts)];
+            if (from) std::memcpy(to, from + (size_t) (id % kExperts) * blob, blob);
+            else if (!core::read_range_at(erange, (uint64_t) id * blob, to, blob, err)) return false;
             uint8_t* dst = (uint8_t*) slots + (size_t) (s + i) * blob;
             tab_host[(size_t) id] = dst;
             resident[(size_t) id] = 1;
@@ -1048,6 +1061,7 @@ bool Engine::Impl::load_experts(std::string& err) {
     }
     CK(cudaMemcpyAsync((void*) dev_tabs, tab_host.data(), total_exp * sizeof(void*), cudaMemcpyHostToDevice, st));
     CK(cudaStreamSynchronize(st));
+    if (opt.resident_experts && !place_host_experts(erange, bytes, err)) return false;
     cpu_pool = std::make_unique<CpuExpertPool>(opt.pool_workers);
     return true;
 }
@@ -1448,6 +1462,46 @@ void Engine::Impl::save_profile() {
         log::warn("mistral5", "the expert profile was not saved: %s", err.c_str());
 }
 
+bool Engine::Impl::copy_host_block(const core::FileRange& erange, int e, size_t bytes, std::string& err) {
+    host_experts[(size_t) e].resize(bytes);
+    host_blk[(size_t) e] = host_experts[(size_t) e].data();
+    return core::read_range_at(erange, (uint64_t) e * bytes, host_experts[(size_t) e].data(), bytes, err);
+}
+
+// The RAM copy takes the blocks with the fewest VRAM experts first, as many as the RAM budget holds beside a margin
+// for the rest of the load; the other blocks are read through a view the RAM guard may give back.
+bool Engine::Impl::place_host_experts(const core::FileRange& erange, size_t bytes, std::string& err) {
+    constexpr uint64_t kLoadMargin = 1ull << 30;
+    bool known = false;
+    const uint64_t budget = platform::ram_budget(&known, false);
+    const uint64_t room = !known ? UINT64_MAX : budget > kLoadMargin ? budget - kLoadMargin : 0;
+    std::vector<int> by_res((size_t) n_eblocks);
+    std::iota(by_res.begin(), by_res.end(), 0);
+    std::stable_sort(by_res.begin(), by_res.end(),
+                     [&](int a, int b) { return block_res_cnt[(size_t) a] < block_res_cnt[(size_t) b]; });
+    const int n_copy = (int) std::min<uint64_t>((uint64_t) n_eblocks, room / bytes);
+    for (int i = 0; i < n_copy; ++i)
+        if (!copy_host_block(erange, by_res[(size_t) i], bytes, err)) return false;
+    if (n_copy < n_eblocks) {
+        std::string merr;
+        auto view = platform::MappedFile::open_ro(erange.path, &merr, {erange.offset, (uint64_t) n_eblocks * bytes});
+        if (!view) {
+            err = "mistral5: cannot map the experts: " + merr;
+            return false;
+        }
+        experts_view = std::move(*view);
+        for (int i = n_copy; i < n_eblocks; ++i) {
+            const int e = by_res[(size_t) i];
+            host_blk[(size_t) e] = experts_view.data() + (size_t) e * bytes;
+        }
+        platform::ram_guard_reclaim_view(experts_view.data(), experts_view.size());
+        view_watched = true;
+    }
+    log::info("mistral5", "resident experts: %d of %d blocks in RAM (%.2f GiB), %d mapped", n_copy, n_eblocks,
+              (double) n_copy * bytes / (1 << 30), n_eblocks - n_copy);
+    return true;
+}
+
 void Engine::Impl::adapt_vram_slots(bool warmup) {
     if (!adapt_on || n_slots <= 0) return;
     const float decay = opt.adapt_decay >= 0.f ? opt.adapt_decay : kAdaptDecay;
@@ -1524,7 +1578,7 @@ void Engine::Impl::adapt_vram_slots(bool warmup) {
     for (int j = 0; j < n_swaps; ++j) {
         const Swap& sw = swaps[j];
         dsts[j] = dma_bounce_h + (size_t) j * blob;
-        srcs[j] = host_experts[sw.hot_id / kExperts].data() + (size_t) (sw.hot_id % kExperts) * blob;
+        srcs[j] = host_blk[sw.hot_id / kExperts] + (size_t) (sw.hot_id % kExperts) * blob;
     }
     cpu_pool->copy_blobs(dsts, srcs, n_swaps, blob);
 
@@ -1636,7 +1690,7 @@ void Engine::Impl::moe_ffn(BlockW& b, const float* in, const float* shortcut, in
         } else if (allow_dma && cnt_e[e] >= dma_thresh) {
             dma_exps.push_back(e);
         } else {
-            const uint8_t* hblob = host_experts[b.expert_block].data() + (size_t) e * blob;
+            const uint8_t* hblob = host_blk[b.expert_block] + (size_t) e * blob;
             int p = head_e[e];
             while (p >= 0) {
                 CpuExpertJob job;
@@ -1717,7 +1771,7 @@ void Engine::Impl::moe_ffn(BlockW& b, const float* in, const float* shortcut, in
             const auto& exps = dma_batches[bi].experts;
             for (size_t i = 0; i < exps.size(); ++i) {
                 const int e = exps[i];
-                const uint8_t* src_h = host_experts[b.expert_block].data() + (size_t) e * blob;
+                const uint8_t* src_h = host_blk[b.expert_block] + (size_t) e * blob;
                 std::memcpy(bounce + i * blob, src_h, blob);
                 CKT(cudaMemcpyAsync((void*) stage_tab_h[e], bounce + i * blob, blob, cudaMemcpyHostToDevice, copy_st));
             }
@@ -1846,7 +1900,7 @@ void Engine::Impl::moe_exec_decode_graph(BlockW& b, int n, cudaGraphExec_t share
             }
         } else {
             CpuExpertJob job;
-            job.blob = host_experts[eb].data() + (size_t) e * blob;
+            job.blob = host_blk[eb] + (size_t) e * blob;
             job.n = cnt;
             for (int ki = 0; ki < cnt; ++ki) {
                 const int p = uniq_pairs[u][ki];

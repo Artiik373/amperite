@@ -30,6 +30,7 @@ constexpr int kDefaultSpec = 2;   // 1 draft + 1 verify token maximizes throughp
 struct FlagStore {
     int adapt_every = -1;
     float adapt_decay = -1.f;
+    bool resident_experts = false;
 };
 FlagStore& flag_store() {
     static FlagStore s;
@@ -262,6 +263,7 @@ public:
             opts.pool_workers = bk::cpu::start_pool_workers(req.pool_workers, req.pool_affinity_given, req.pool_affinity).workers;
         opts.adapt_every = flag_store().adapt_every;
         opts.adapt_decay = flag_store().adapt_decay;
+        opts.resident_experts = flag_store().resident_experts;
         std::string err;
         if (!eng_.load(opts, err)) return {model::Status::Error, err};
         sessions.clear();
@@ -321,6 +323,7 @@ public:
         switch (row.id) {
         case model::Flag::expert_profile_save: o.expert_profile_save = value.text; return true;
         case model::Flag::adapt_every: flag_store().adapt_every = (int) std::max<long long>(0, value.number); return true;
+        case model::Flag::resident_experts: flag_store().resident_experts = true; return true;
         case model::Flag::adapt_decay: flag_store().adapt_decay = (float) std::clamp(value.real, 0.0, 1.0); return true;
         case model::Flag::drafter:   // the pack's only drafter is its MTP layer
             if (std::string(value.text) == "mtp") return true;
