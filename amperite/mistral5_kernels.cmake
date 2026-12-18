@@ -8,6 +8,7 @@ if(NOT TARGET mistral5_kernels)
     ${_m5}/attention.cu
     ${_m5}/experts.cu
     ${_m5}/linear.cu
+    ${_m5}/q8_gemv.cu
     ${_m5}/glue.cu)
   target_include_directories(mistral5_kernels PUBLIC ${AMPERITE_ROOT}/sm86/include PRIVATE ${_m5} ${_gpu_include_directories})
   target_link_libraries(mistral5_kernels PUBLIC ${_gpu_runtime_target})

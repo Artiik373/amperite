@@ -107,6 +107,29 @@ void index_topk(const IndexDims& d, const uint8_t* q8, const float* wq, const ui
 /// round_out. For the prompt path; n_in a multiple of 32. One token at a time is bf16_gemv's.
 void bf16_linear(const float* x, const uint16_t* w, float* y, int n_tokens, int n_in, int n_out, bool round_out, void* stream);
 
+enum class Q8Epilogue : int { Plain = 0, Bf16 = 1, ClampedRelu2 = 2 };
+
+struct Q8Seg5 {
+    int n = 0;            ///< 1 .. 5 segments
+    int row0[5] = {};
+    int n_out[5] = {};
+    float* y[5] = {};
+};
+
+/// Bytes needed for the aligned sm_86 Q8_1 activation buffer (int8 codes + fp32 block scales).
+size_t q8_act_sm86_bytes(int n_in, int n_tokens);
+/// Quantize float [n_tokens][n_in] into the aligned sm_86 Q8_1 activation buffer.
+void q8_quantize_sm86(const float* x, void* x_act, int n_in, int n_tokens, void* stream);
+/// Fused RMSNorm(x, w, eps) -> optional bf16 round -> aligned sm_86 Q8_1 quantization (n_in multiple of 32, <= 4096).
+void rms_norm_q8_sm86(const float* x, const float* w, void* x_act, int n_in, int n_tokens, float eps, bool round_bf16,
+                      void* stream);
+/// sm_86 streaming Q8_0 planes GEMV for n_tokens in 1..4 with fused epilogue (Plain, Bf16, ClampedRelu2).
+void q8_gemv_sm86(const void* w_planes, const void* x_act, float* y, int n_in, int n_out, int n_tokens,
+                  Q8Epilogue epi, float clamp, void* stream);
+/// sm_86 streaming Q8_0 planes GEMV across up to 5 segments sharing one input vector (n_tokens in 1..4).
+void q8_gemv_sm86_segments(const void* w_planes, int total_rows, const Q8Seg5& seg, const void* x_act,
+                           int n_in, int n_tokens, Q8Epilogue epi, float clamp, void* stream);
+
 // -------------------------------------------------------------------------------------------------- attention
 
 struct AttnDims {
@@ -165,6 +188,10 @@ void experts_groups(const ExpertDims& d, const uint8_t* const* blobs, const Expe
                     const float* x, const float* weights, int n_tokens, uint16_t* h_ws, float* y_ws, int first, int end,
                     void* stream);
 void experts_combine(const ExpertDims& d, const float* y_ws, float* out, int n_tokens, void* stream);
+/// Hybrid combine: sums GPU-computed slots (where gpu_mask[t * top_k + j] != 0) from y_ws plus optional cpu_add [T][latent],
+/// rounded to bf16 into out [T][latent].
+void experts_combine_hybrid(const ExpertDims& d, const float* y_ws, const uint8_t* gpu_mask, const float* cpu_add,
+                            float* out, int n_tokens, void* stream);
 
 // ------------------------------------------------------------------------------------------------------ glue
 
@@ -180,5 +207,14 @@ void count_experts(const int32_t* ids, int n, uint32_t* heat, void* stream);
 
 /// kc[pos0 + t], vc[pos0 + t] = bf16(k[t]), bf16(v[t]) for [T][dim] fp32 inputs.
 void kv_store(const float* k, const float* v, uint16_t* kc, uint16_t* vc, int pos0, int n_tokens, int dim, void* stream);
+
+/// Copy decode MoE routing outputs (ids, rw, lat) directly to mapped host memory and publish incremented d_seq to
+/// h_flag_dev with system-scope memory fence. Static parameters allow capture inside decode CUDA graphs.
+void moe_d2h_signal(const int32_t* ids, const float* rw, const float* lat, int np, int lat_floats,
+                    int32_t* h_ids_dev, float* h_rw_dev, float* h_lat_dev, uint32_t* h_flag_dev, uint32_t* d_seq,
+                    void* stream);
+
+/// Copy one sampled token id to mapped host memory and publish incremented d_seq to h_flag_dev with system fence.
+void pick_d2h_signal(const int32_t* pick, int32_t* h_pick_dev, uint32_t* h_flag_dev, uint32_t* d_seq, void* stream);
 
 }  // namespace basalt::models::mistral5

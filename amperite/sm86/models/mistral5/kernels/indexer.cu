@@ -4,6 +4,9 @@
 // in ascending position order, so the attention that reads them sums in a fixed order.
 #include "basalt/models/mistral5/kernels.hpp"
 
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+
 #include "common.cuh"
 
 namespace basalt::models::mistral5 {
@@ -20,6 +23,18 @@ __device__ __forceinline__ float block_max128(float v, float* red) {
     float m = red[0];
     for (int i = 1; i < (int) (blockDim.x >> 5); ++i) m = fmaxf(m, red[i]);
     return m;
+}
+
+__device__ __forceinline__ uint32_t e4m3x2_to_half2_u32(uint16_t pair) {
+    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) pair, __NV_E4M3);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__device__ __forceinline__ void mma_f16_m16n8k16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
 __global__ void __launch_bounds__(kDim) q_prep_kernel(const float* __restrict__ q, const float* __restrict__ w,
@@ -54,48 +69,79 @@ k_write_kernel(const float* __restrict__ k, const uint16_t* __restrict__ ln_w, c
     if (i == 0) scales[pos0 + t] = scale;
 }
 
-__global__ void __launch_bounds__(256)
-logits_kernel(const uint8_t* __restrict__ q8, const float* __restrict__ wq, const uint8_t* __restrict__ codes,
-              const float* __restrict__ scales, int pos0, float* __restrict__ logits, int ctx_max) {
-    __shared__ float qf[kHeads * kDim];
-    __shared__ float lut[256];
+// Coalesced FP16 tensor-core logits: 64 keys per block (4 warps x 16 keys), exact E4M3 -> FP16 conversion.
+__global__ void __launch_bounds__(128)
+logits_mma_kernel(const uint8_t* __restrict__ q8, const float* __restrict__ wq, const uint8_t* __restrict__ codes,
+                  const float* __restrict__ scales, int pos0, float* __restrict__ logits, int ctx_max) {
+    constexpr int kBlockKeys = 64;
+    constexpr int kKeyStride = 144;  // 128 + 16 pad (16-byte aligned, bank-conflict free)
+    __shared__ __align__(16) uint32_t qs[kHeads][kDim / 2];  // 4 heads x 64 half2 = 1 KB
+    __shared__ __align__(16) uint8_t ks[kBlockKeys][kKeyStride];
     __shared__ float wqs[kHeads];
+
     const int t = blockIdx.y;
     const int n = pos0 + t + 1;
-    const int s0 = blockIdx.x * 256;
+    const int s0 = blockIdx.x * kBlockKeys;
     if (s0 >= n) return;
-    lut[threadIdx.x] = e4m3_decode((uint8_t) threadIdx.x);
-    __syncthreads();
-    for (int i = threadIdx.x; i < kHeads * kDim; i += 256) qf[i] = lut[q8[(size_t) t * kHeads * kDim + i]];
-    if (threadIdx.x < kHeads) wqs[threadIdx.x] = wq[(size_t) t * kHeads + threadIdx.x];
-    __syncthreads();
-    const int s = s0 + threadIdx.x;
-    if (s >= n) return;
-    float dot[kHeads];
-#pragma unroll
-    for (int h = 0; h < kHeads; ++h) dot[h] = 0.f;
-    const uint4* kr = reinterpret_cast<const uint4*>(codes + (size_t) s * kDim);
-#pragma unroll 2
-    for (int c = 0; c < kDim / 16; ++c) {
-        const uint4 pk = kr[c];
-        float kv[16];
-        const uint32_t words[4] = {pk.x, pk.y, pk.z, pk.w};
-#pragma unroll
-        for (int w = 0; w < 4; ++w)
-#pragma unroll
-            for (int b = 0; b < 4; ++b) kv[w * 4 + b] = lut[(words[w] >> (8 * b)) & 0xFFu];
-#pragma unroll
-        for (int h = 0; h < kHeads; ++h) {
-            float a = dot[h];
-#pragma unroll
-            for (int i = 0; i < 16; ++i) a = fmaf(qf[h * kDim + c * 16 + i], kv[i], a);
-            dot[h] = a;
-        }
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, tq = lane & 3;
+
+    // Decode q8[t][0..3][0..127] into half2 pairs (256 pairs total, 2 per thread).
+    const uint16_t* q16 = reinterpret_cast<const uint16_t*>(q8 + (size_t) t * kHeads * kDim);
+    for (int i = tid; i < kHeads * (kDim / 2); i += 128) {
+        qs[i >> 6][i & 63] = e4m3x2_to_half2_u32(q16[i]);
     }
-    float logit = 0.f;
+    if (tid < kHeads) wqs[tid] = wq[(size_t) t * kHeads + tid];
+
+    // Coalesced 16-byte loads of 64 keys x 128 bytes = 512 uint4s (4 per thread).
 #pragma unroll
-    for (int h = 0; h < kHeads; ++h) logit = fmaf(wqs[h], fmaxf(dot[h], 0.0f), logit);
-    logits[(size_t) t * ctx_max + s] = logit * scales[s];
+    for (int i = 0; i < 4; ++i) {
+        const int idx = tid + i * 128;
+        const int r = idx >> 3;         // 0..63
+        const int c16 = idx & 7;        // 0..7 (each 16 bytes)
+        const int s = s0 + r;
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (s < n) v = __ldg(reinterpret_cast<const uint4*>(codes + (size_t) s * kDim) + c16);
+        reinterpret_cast<uint4*>(&ks[r][0])[c16] = v;
+    }
+    __syncthreads();
+
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    const int r0 = warp * 16 + g;
+    const int r1 = r0 + 8;
+#pragma unroll
+    for (int kk = 0; kk < kDim; kk += 16) {
+        uint32_t a[4];
+        const uint16_t* p0 = reinterpret_cast<const uint16_t*>(&ks[r0][kk]);
+        const uint16_t* p1 = reinterpret_cast<const uint16_t*>(&ks[r1][kk]);
+        a[0] = e4m3x2_to_half2_u32(p0[tq]);
+        a[1] = e4m3x2_to_half2_u32(p1[tq]);
+        a[2] = e4m3x2_to_half2_u32(p0[4 + tq]);
+        a[3] = e4m3x2_to_half2_u32(p1[4 + tq]);
+        uint32_t b0 = 0u, b1 = 0u;
+        if (g < kHeads) {
+            b0 = qs[g][(kk >> 1) + tq];
+            b1 = qs[g][(kk >> 1) + 4 + tq];
+        }
+        mma_f16_m16n8k16(acc, a, b0, b1);
+    }
+
+    // tq=0 holds heads (0, 1); tq=1 holds heads (2, 3); tq=2,3 are padded zeros.
+    float v0 = 0.f, v1 = 0.f;
+    if (tq < 2) {
+        const float w0 = wqs[2 * tq], w1 = wqs[2 * tq + 1];
+        v0 = fmaf(w0, fmaxf(acc[0], 0.f), w1 * fmaxf(acc[1], 0.f));
+        v1 = fmaf(w0, fmaxf(acc[2], 0.f), w1 * fmaxf(acc[3], 0.f));
+    }
+    v0 += __shfl_xor_sync(0xffffffffu, v0, 1);
+    v1 += __shfl_xor_sync(0xffffffffu, v1, 1);
+    if (tq == 0) {
+        const int s_a = s0 + r0;
+        const int s_b = s0 + r1;
+        if (s_a < n) logits[(size_t) t * ctx_max + s_a] = v0 * scales[s_a];
+        if (s_b < n) logits[(size_t) t * ctx_max + s_b] = v1 * scales[s_b];
+    }
 }
 
 __device__ __forceinline__ uint32_t order_key(float f) {
@@ -143,14 +189,45 @@ select_kernel(const float* __restrict__ logits, int ctx_max, int pos0, int topk,
         s_out = 0;
     }
     __syncthreads();
+    const int n4 = n >> 2;
+    const float4* row4 = reinterpret_cast<const float4*>(row);
+    auto warp_hist_add = [&](bool match, unsigned bin) {
+        const uint32_t active = __ballot_sync(0xffffffffu, match);
+        if (!match) return;
+        const uint32_t same = __match_any_sync(active, bin);
+        if ((threadIdx.x & 31) == (__ffs(same) - 1)) atomicAdd(&hist[bin], (unsigned) __popc(same));
+    };
     for (int pass = 0; pass < 4; ++pass) {
         const int shift = 24 - 8 * pass;
-        for (int b = threadIdx.x; b < 256; b += blockDim.x) hist[b] = 0;
+        if (threadIdx.x < 256) hist[threadIdx.x] = 0;
         __syncthreads();
         const unsigned prefix = s_prefix, mask = s_mask;
-        for (int i = threadIdx.x; i < n; i += blockDim.x) {
-            const uint32_t k = order_key(row[i]);
-            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+        if ((reinterpret_cast<uintptr_t>(row) & 15u) == 0) {
+            const int stride_lim = ((n4 + blockDim.x - 1) / blockDim.x) * blockDim.x;
+            for (int i = threadIdx.x; i < stride_lim; i += blockDim.x) {
+                if (i < n4) {
+                    const float4 v = row4[i];
+                    const uint32_t k0 = order_key(v.x), k1 = order_key(v.y), k2 = order_key(v.z), k3 = order_key(v.w);
+                    warp_hist_add((k0 & mask) == prefix, (k0 >> shift) & 255u);
+                    warp_hist_add((k1 & mask) == prefix, (k1 >> shift) & 255u);
+                    warp_hist_add((k2 & mask) == prefix, (k2 >> shift) & 255u);
+                    warp_hist_add((k3 & mask) == prefix, (k3 >> shift) & 255u);
+                } else {
+                    warp_hist_add(false, 0u);
+                    warp_hist_add(false, 0u);
+                    warp_hist_add(false, 0u);
+                    warp_hist_add(false, 0u);
+                }
+            }
+            for (int i = (n4 << 2) + threadIdx.x; i < n; i += blockDim.x) {
+                const uint32_t k = order_key(row[i]);
+                if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+            }
+        } else {
+            for (int i = threadIdx.x; i < n; i += blockDim.x) {
+                const uint32_t k = order_key(row[i]);
+                if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+            }
         }
         __syncthreads();
         if (threadIdx.x == 0) {
@@ -171,6 +248,7 @@ select_kernel(const float* __restrict__ logits, int ctx_max, int pos0, int topk,
     const unsigned thr = s_prefix;
     const int eq_want = s_remaining;  // how many of the keys equal to thr are taken (the first by position)
     for (int base = 0; base < n; base += blockDim.x) {
+        if (s_out >= topk) break;
         const int i = base + threadIdx.x;
         uint32_t k = 0;
         if (i < n) k = order_key(row[i]);
@@ -221,8 +299,8 @@ void index_topk(const IndexDims& d, const uint8_t* q8, const float* wq, const ui
     const int ctx = pos0 + n_tokens;
     if (ctx_max < ctx) throw std::runtime_error("mistral5 index_topk: ctx_max is below pos0 + n_tokens");
     if (ctx > d.topk) {
-        const dim3 grid((ctx + 255) / 256, n_tokens);
-        logits_kernel<<<grid, 256, 0, as_stream(stream)>>>(q8, wq, k_codes, k_scale, pos0, logits, ctx_max);
+        const dim3 grid((ctx + 63) / 64, n_tokens);
+        logits_mma_kernel<<<grid, 128, 0, as_stream(stream)>>>(q8, wq, k_codes, k_scale, pos0, logits, ctx_max);
         check_launch("index_topk logits");
     }
     select_kernel<<<n_tokens, 1024, 0, as_stream(stream)>>>(logits, ctx_max, pos0, d.topk, idx);
