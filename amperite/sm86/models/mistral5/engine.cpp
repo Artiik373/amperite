@@ -708,7 +708,7 @@ void Engine::Impl::attn_mixer(BlockW& b, const float* in, int n, int64_t pos) {
     linear(in, b.av, v, n, H, g.attn_dim, true);
     kv_store(k, v, b.kc, b.vc, (int) pos, n, g.attn_dim, st);
     // the indexer: q from the LayerNormed block input, k from its own projection
-    K::layernorm_affine_rows(in, b.iq_ln_w, b.iq_ln_b, n, H, ixd.eps, xln, st);
+    layernorm_rows(in, b.iq_ln_w, b.iq_ln_b, n, H, ixd.eps, xln, st);
     round_bf16(xln, (int64_t) n * H, st);
     linear(xln, b.iq_b, iq, n, H, IQ, true);
     linear(in, b.iw, iw, n, H, g.index_heads, true);

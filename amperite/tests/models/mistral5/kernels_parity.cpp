@@ -198,6 +198,31 @@ void test_relu2(Timer& tm) {
                2.0 * big * 4);
 }
 
+void test_layernorm(Timer& tm) {
+    const int rows = 5, n = 3072;
+    std::vector<float> x((size_t) rows * n), w(n), b(n), want(x.size());
+    for (auto& v : x) v = randn() * 3.f + 0.5f;
+    for (auto& v : w) v = randu(0.5f, 1.5f);
+    for (auto& v : b) v = randn() * 0.1f;
+    for (int t = 0; t < rows; ++t) {
+        const float* r = x.data() + (size_t) t * n;
+        double mean = 0, var = 0;
+        for (int i = 0; i < n; ++i) mean += r[i];
+        mean /= n;
+        for (int i = 0; i < n; ++i) var += ((double) r[i] - mean) * ((double) r[i] - mean);
+        const double inv = 1.0 / std::sqrt(var / n + 1e-6);
+        for (int i = 0; i < n; ++i) want[(size_t) t * n + i] = (float) (((double) r[i] - mean) * inv * w[i] + b[i]);
+    }
+    Dev<float> dx, dw, db, dout(x.size());
+    dx.up(x);
+    dw.up(w);
+    db.up(b);
+    layernorm_rows(dx.p, dw.p, db.p, rows, n, 1e-6f, dout.p, nullptr);
+    report("layernorm_rows", compare(dout.down(), want), 1e-6);
+    bench_line("layernorm_rows 1x3072", tm.us([&](cudaStream_t s) { layernorm_rows(dx.p, dw.p, db.p, 1, n, 1e-6f, dout.p, s); }),
+               3.0 * n * 4);
+}
+
 // -------------------------------------------------------------------------------------------------------- GDP
 void test_gdp(Timer& tm) {
     const GdpDims d;
@@ -556,6 +581,7 @@ int main() {
     try {
         test_wide(tm);
         test_relu2(tm);
+        test_layernorm(tm);
         test_gdp(tm);
         test_indexer(tm);
         test_attention(tm);

@@ -166,6 +166,8 @@ void embed_gather(const uint16_t* table, const int32_t* tokens, float* out, int 
 
 /// x[i] = bf16(x[i]) in place.
 void round_bf16(float* x, int64_t n, void* stream);
+/// LayerNorm with weight and bias over each of `n_rows` rows of width `n`, summed in double.
+void layernorm_rows(const float* x, const float* w, const float* b, int n_rows, int n, float eps, float* out, void* stream);
 /// heat[ids[i]] += 1 for i < n: how often the router picked each expert of one block.
 void count_experts(const int32_t* ids, int n, uint32_t* heat, void* stream);
 
