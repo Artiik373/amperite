@@ -8,6 +8,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flag_table.hpp"
+#include "basalt/model/kv_formats.hpp"
 #include "basalt/models/mistral5/engine.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/pretok_o200k.hpp"
@@ -264,6 +265,7 @@ public:
         opts.adapt_every = flag_store().adapt_every;
         opts.adapt_decay = flag_store().adapt_decay;
         opts.resident_experts = flag_store().resident_experts;
+        opts.kv_int8 = req.kv == "int8";
         std::string err;
         if (!eng_.load(opts, err)) return {model::Status::Error, err};
         sessions.clear();
@@ -341,7 +343,10 @@ public:
         }
     }
 
+    model::KvFormats kv_formats() const override { return {{"bf16"}, {"int8"}}; }
+
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
         const bool mtp = pack_has_mtp(o.model);
         if (!o.spec_given) o.spec = mtp ? kDefaultSpec : 0;
         if (o.spec > kMaxWindow) {

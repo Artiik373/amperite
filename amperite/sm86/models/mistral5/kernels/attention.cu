@@ -3,9 +3,13 @@
 // The index list is cut into fixed ranges (a function of topk only, so a token's result does not depend on how many tokens
 // run with it). Each block (4 warps, 128 threads) handles one token and one range over all 16 query heads: Q*K^T on BF16
 // tensor cores (mma m16n8k16), online softmax in fp32, and P*V in full fp32 for reference-grade accuracy.
+//
+// The int8 caches go through the same kernel: K codes are widened to bf16 as the tile is staged, V codes stay int8 in shared
+// memory and are widened to fp32 (exactly) in the P*V loop.
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 #include "common.cuh"
 
@@ -55,10 +59,20 @@ int splits_for(int topk) {
     return tiles < kSplits ? (tiles < 1 ? 1 : tiles) : kSplits;
 }
 
+struct KvSrc {
+    const void* k;
+    const void* v;
+    const uint16_t* ks;   ///< int8 only: fp16 scales [pos][kDim / kKvGroup]
+    const uint16_t* vs;
+};
+
+constexpr int kGroups = kDim / kKvGroup;   // 4
+
+template <bool I8>
 __global__ void __launch_bounds__(kThreads, 2)
-partial_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
-               const int32_t* __restrict__ idx, int topk, float scale, int splits, int chunk, float* __restrict__ out,
-               float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc) {
+partial_kernel(const float* __restrict__ q, KvSrc kv, const int32_t* __restrict__ idx, int topk, float scale, int splits,
+               int chunk, float* __restrict__ out, float* __restrict__ pm, float* __restrict__ pl,
+               float* __restrict__ pacc) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     uint16_t* qs = reinterpret_cast<uint16_t*>(smem_raw);
     uint16_t* ks = qs + kHeads * kStride;
@@ -66,6 +80,8 @@ partial_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc, con
     float* sc = reinterpret_cast<float*>(vs + kTile * kStride);
     __shared__ int rows[kTile];
     __shared__ float sm_m[kHeads], sm_l[kHeads];
+    __shared__ float vsc[kTile][kGroups];
+    const int8_t* vs8 = reinterpret_cast<const int8_t*>(vs);   // int8: V codes, row stride 2 * kStride bytes
 
     const int t = blockIdx.x, sp = blockIdx.y;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -100,19 +116,58 @@ partial_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc, con
         __syncthreads();
         if (rows[0] < 0) break;
 
-        // Coalesced 16-byte loads of K and V tiles: 32 rows x 32 uint4 = 1024 uint4s (4 per thread).
+        if constexpr (I8) {
+            // 16 codes per uint4: 32 rows x 16 uint4 per cache (2 per thread each). K widens to bf16 (code * scale rounded).
+            const int8_t* kq = static_cast<const int8_t*>(kv.k);
+            const int8_t* vq = static_cast<const int8_t*>(kv.v);
 #pragma unroll
-        for (int iter = 0; iter < 4; ++iter) {
-            const int i = tid + iter * kThreads;
-            const int r = i >> 5, c8 = i & 31;
-            const int row_id = rows[r];
-            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
-            if (row_id >= 0) {
-                kv = __ldg(reinterpret_cast<const uint4*>(kc + (size_t) row_id * kDim) + c8);
-                vv = __ldg(reinterpret_cast<const uint4*>(vc + (size_t) row_id * kDim) + c8);
+            for (int iter = 0; iter < 2; ++iter) {
+                const int i = tid + iter * kThreads;
+                const int r = i >> 4, c16 = i & 15;
+                const int row_id = rows[r];
+                uint4 kw = make_uint4(0, 0, 0, 0), vw = make_uint4(0, 0, 0, 0);
+                float s = 0.f;
+                if (row_id >= 0) {
+                    kw = __ldg(reinterpret_cast<const uint4*>(kq + (size_t) row_id * kDim) + c16);
+                    vw = __ldg(reinterpret_cast<const uint4*>(vq + (size_t) row_id * kDim) + c16);
+                    s = __half2float(__ushort_as_half(__ldg(kv.ks + (size_t) row_id * kGroups + (c16 >> 2))));
+                    if ((c16 & 3) == 0)
+                        vsc[r][c16 >> 2] = __half2float(__ushort_as_half(__ldg(kv.vs + (size_t) row_id * kGroups + (c16 >> 2))));
+                } else if ((c16 & 3) == 0) {
+                    vsc[r][c16 >> 2] = 0.f;
+                }
+                const uint32_t w[4] = {kw.x, kw.y, kw.z, kw.w};
+                uint32_t o[8];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float a = (float) (int8_t) (w[j] & 0xFF), b = (float) (int8_t) ((w[j] >> 8) & 0xFF);
+                    const float c = (float) (int8_t) ((w[j] >> 16) & 0xFF), e = (float) (int8_t) (w[j] >> 24);
+                    const __nv_bfloat162 lo = __floats2bfloat162_rn(a * s, b * s), hi = __floats2bfloat162_rn(c * s, e * s);
+                    o[2 * j] = *reinterpret_cast<const uint32_t*>(&lo);
+                    o[2 * j + 1] = *reinterpret_cast<const uint32_t*>(&hi);
+                }
+                uint4* kd = reinterpret_cast<uint4*>(ks + r * kStride + c16 * 16);
+                kd[0] = make_uint4(o[0], o[1], o[2], o[3]);
+                kd[1] = make_uint4(o[4], o[5], o[6], o[7]);
+                *reinterpret_cast<uint4*>(reinterpret_cast<int8_t*>(vs) + r * 2 * kStride + c16 * 16) = vw;
             }
-            *reinterpret_cast<uint4*>(ks + r * kStride + c8 * 8) = kv;
-            *reinterpret_cast<uint4*>(vs + r * kStride + c8 * 8) = vv;
+        } else {
+            // Coalesced 16-byte loads of K and V tiles: 32 rows x 32 uint4 = 1024 uint4s (4 per thread).
+            const uint16_t* kc = static_cast<const uint16_t*>(kv.k);
+            const uint16_t* vc = static_cast<const uint16_t*>(kv.v);
+#pragma unroll
+            for (int iter = 0; iter < 4; ++iter) {
+                const int i = tid + iter * kThreads;
+                const int r = i >> 5, c8 = i & 31;
+                const int row_id = rows[r];
+                uint4 kw = make_uint4(0, 0, 0, 0), vw = make_uint4(0, 0, 0, 0);
+                if (row_id >= 0) {
+                    kw = __ldg(reinterpret_cast<const uint4*>(kc + (size_t) row_id * kDim) + c8);
+                    vw = __ldg(reinterpret_cast<const uint4*>(vc + (size_t) row_id * kDim) + c8);
+                }
+                *reinterpret_cast<uint4*>(ks + r * kStride + c8 * 8) = kw;
+                *reinterpret_cast<uint4*>(vs + r * kStride + c8 * 8) = vw;
+            }
         }
         __syncthreads();
 
@@ -156,11 +211,25 @@ partial_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kc, con
         }
         for (int j = 0; j < kTile; ++j) {
             if (rows[j] < 0) break;
-            const uint4 vw = *reinterpret_cast<const uint4*>(vs + j * kStride + lane * 8);
-            const float v0 = bits_f32(vw.x << 16), v1 = bits_f32(vw.x & 0xFFFF0000u);
-            const float v2 = bits_f32(vw.y << 16), v3 = bits_f32(vw.y & 0xFFFF0000u);
-            const float v4 = bits_f32(vw.z << 16), v5 = bits_f32(vw.z & 0xFFFF0000u);
-            const float v6 = bits_f32(vw.w << 16), v7 = bits_f32(vw.w & 0xFFFF0000u);
+            float v0, v1, v2, v3, v4, v5, v6, v7;
+            if constexpr (I8) {
+                const uint2 cw = *reinterpret_cast<const uint2*>(vs8 + j * 2 * kStride + lane * 8);
+                const float s = vsc[j][lane >> 3];
+                v0 = (float) (int8_t) (cw.x & 0xFF) * s;
+                v1 = (float) (int8_t) ((cw.x >> 8) & 0xFF) * s;
+                v2 = (float) (int8_t) ((cw.x >> 16) & 0xFF) * s;
+                v3 = (float) (int8_t) (cw.x >> 24) * s;
+                v4 = (float) (int8_t) (cw.y & 0xFF) * s;
+                v5 = (float) (int8_t) ((cw.y >> 8) & 0xFF) * s;
+                v6 = (float) (int8_t) ((cw.y >> 16) & 0xFF) * s;
+                v7 = (float) (int8_t) (cw.y >> 24) * s;
+            } else {
+                const uint4 vw = *reinterpret_cast<const uint4*>(vs + j * kStride + lane * 8);
+                v0 = bits_f32(vw.x << 16), v1 = bits_f32(vw.x & 0xFFFF0000u);
+                v2 = bits_f32(vw.y << 16), v3 = bits_f32(vw.y & 0xFFFF0000u);
+                v4 = bits_f32(vw.z << 16), v5 = bits_f32(vw.z & 0xFFFF0000u);
+                v6 = bits_f32(vw.w << 16), v7 = bits_f32(vw.w & 0xFFFF0000u);
+            }
 #pragma unroll
             for (int hi = 0; hi < 2; ++hi) {
                 const float pj = __shfl_sync(0xffffffffu, p_reg[hi], j);
@@ -245,8 +314,11 @@ size_t sparse_mqa_ws_floats(int topk, int n_tokens) {
     return (size_t) n_tokens * splits * kHeads * (kDim + 2);
 }
 
-void sparse_mqa(const AttnDims& d, const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* idx, int topk,
-                float* out, int n_tokens, float* ws, void* stream) {
+namespace {
+
+template <bool I8>
+void run(const AttnDims& d, const float* q, const KvSrc& kv, const int32_t* idx, int topk, float* out, int n_tokens,
+         float* ws, void* stream) {
     if (d.heads != kHeads || d.dim != kDim)
         throw std::runtime_error("mistral5 sparse_mqa: the kernel is built for 16 heads of 256");
     if (n_tokens <= 0) return;
@@ -258,15 +330,27 @@ void sparse_mqa(const AttnDims& d, const float* q, const uint16_t* kc, const uin
     float* pm = ws;
     float* pl = ws ? ws + slots : nullptr;
     float* pacc = ws ? ws + 2 * slots : nullptr;
-    cudaFuncSetAttribute(partial_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_bytes());
-    partial_kernel<<<dim3(n_tokens, splits), kThreads, smem_bytes(), as_stream(stream)>>>(
-        q, kc, vc, idx, topk, d.scale, splits, chunk, out, pm, pl, pacc);
+    cudaFuncSetAttribute(partial_kernel<I8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_bytes());
+    partial_kernel<I8><<<dim3(n_tokens, splits), kThreads, smem_bytes(), as_stream(stream)>>>(
+        q, kv, idx, topk, d.scale, splits, chunk, out, pm, pl, pacc);
     check_launch("sparse_mqa partial");
     if (splits > 1) {
         merge_kernel<<<n_tokens, kHeads * 32, 0, as_stream(stream)>>>(pm, pl, pacc, splits, out);
         check_launch("sparse_mqa merge");
     }
     finish("sparse_mqa", stream);
+}
+
+}  // namespace
+
+void sparse_mqa(const AttnDims& d, const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* idx, int topk,
+                float* out, int n_tokens, float* ws, void* stream) {
+    run<false>(d, q, KvSrc{kc, vc, nullptr, nullptr}, idx, topk, out, n_tokens, ws, stream);
+}
+
+void sparse_mqa_int8(const AttnDims& d, const float* q, const int8_t* kq, const uint16_t* ks, const int8_t* vq,
+                     const uint16_t* vs, const int32_t* idx, int topk, float* out, int n_tokens, float* ws, void* stream) {
+    run<true>(d, q, KvSrc{kq, vq, ks, vs}, idx, topk, out, n_tokens, ws, stream);
 }
 
 }  // namespace basalt::models::mistral5

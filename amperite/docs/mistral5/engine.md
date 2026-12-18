@@ -10,7 +10,7 @@ Code: `amperite/sm86/models/mistral5/{engine.cpp,adapter.cpp,cpu_experts.cpp}`, 
 | trunk, head, mtp matrices | VRAM (BF16 or Q8_0 `q8_planes`) | read through a 64 MiB pinned stage; Q8_0 repacked via `q8_planes` + transposed scales for prefill |
 | embedding | regular host RAM (BF16 or Q8_0) | gathered on CPU into pinned buffer and copied H2D per step |
 | routed experts | regular host RAM per block + VRAM slots | no 50 GiB pinned RAM lock; VRAM slots sized after all buffers/KV/MTP are allocated; `mtp0` skipped when `--spec < 2` |
-| GDP, KV, indexer state | VRAM, sized for `--max-context` | `attn_ws` chunked to 64 rows |
+| GDP, KV, indexer state | VRAM, sized for `--max-context` | `attn_ws` chunked to 64 rows; `--kv bf16` (default) or `int8` |
 
 Projections sharing the same input are fused at load: GDP `wq|wk|wv|wo_gate|w_decay|w_beta` (`18528 x 3072`), GDP
 `q|k|v` conv (`16896 x 4`), and Attention `wq|wk|wv|weights_proj|wk_idx` (`4740 x 3072`). At `n == 1`, each fused
@@ -48,7 +48,10 @@ Prompts (`n > 8`) execute eagerly in chunks of up to 256 rows (`PQ8::gemm` for Q
 
 ## State, rollback & drafter (`mtp_layers.0`)
 
-Per attention layer: K and V `[ctx][256]` bf16, indexer codes `[ctx][128]` and scales. Per GDP layer: conv history and
+Per attention layer: K and V `[ctx][256]` bf16 (1,024 bytes per position), indexer codes `[ctx][128]` and scales. With
+`--kv int8`, K and V are signed 8-bit codes `[ctx][256]` with an fp16 scale per 64 channels in a separate plane (528 bytes
+per position, `kv_store_int8`, read by `sparse_mqa_int8`); the VRAM saved goes to expert slots, which are sized after the
+KV. The MTP layer's cache follows the same format. The load line names the format and its size. Per GDP layer: conv history and
 `[24][64][128]` fp32 state. Drafted windows (`n > 1`) snapshot GDP state and replay `n_keep` rows on rejection.
 
 MTP activates when `mtp_linear.weight` and `mtp0` exist and `--spec >= 2` (default `--spec 2` for hybrid VRAM+RAM

@@ -2,6 +2,7 @@
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 #include "common.cuh"
 
@@ -131,6 +132,33 @@ store_kernel(const float* __restrict__ k, const float* __restrict__ v, uint16_t*
     }
 }
 
+// One warp per group of kKvGroup channels, two per lane; one block per token.
+__device__ __forceinline__ void store_group_int8(const float* __restrict__ x, int8_t* __restrict__ q, uint16_t* __restrict__ sc,
+                                                 int lane) {
+    const float2 xv = reinterpret_cast<const float2*>(x)[lane];
+    const float a = __bfloat162float(__float2bfloat16_rn(xv.x)), b = __bfloat162float(__float2bfloat16_rn(xv.y));
+    float m = fmaxf(fabsf(a), fabsf(b));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    const __half h = __float2half_rn(m / 127.f);
+    const float s = __half2float(h);
+    const int qa = s > 0.f ? max(-127, min(127, __float2int_rn(a / s))) : 0;
+    const int qb = s > 0.f ? max(-127, min(127, __float2int_rn(b / s))) : 0;
+    reinterpret_cast<char2*>(q)[lane] = make_char2((signed char) qa, (signed char) qb);
+    if (lane == 0) *sc = __half_as_ushort(h);
+}
+
+__global__ void store_int8_kernel(const float* __restrict__ k, const float* __restrict__ v, int8_t* __restrict__ kq,
+                                  uint16_t* __restrict__ ks, int8_t* __restrict__ vq, uint16_t* __restrict__ vs, int pos0,
+                                  int dim) {
+    const int gi = threadIdx.x >> 5, lane = threadIdx.x & 31, groups = dim / kKvGroup;
+    const size_t src = (size_t) blockIdx.x * dim + (size_t) gi * kKvGroup;
+    const size_t row = (size_t) (pos0 + blockIdx.x);
+    const size_t dst = row * dim + (size_t) gi * kKvGroup, sdst = row * groups + gi;
+    store_group_int8(k + src, kq + dst, ks + sdst, lane);
+    store_group_int8(v + src, vq + dst, vs + sdst, lane);
+}
+
 __global__ void __launch_bounds__(kThreads)
 moe_d2h_signal_kernel(const int32_t* __restrict__ ids, const float* __restrict__ rw, const float* __restrict__ lat,
                       int np, int lat_floats, int32_t* __restrict__ h_ids, float* __restrict__ h_rw,
@@ -200,6 +228,14 @@ void kv_store(const float* k, const float* v, uint16_t* kc, uint16_t* vc, int po
     if (n_tokens <= 0) return;
     store_kernel<<<n_tokens, kThreads, 0, as_stream(stream)>>>(k, v, kc, vc, pos0, dim);
     finish("kv_store", stream);
+}
+
+void kv_store_int8(const float* k, const float* v, int8_t* kq, uint16_t* ks, int8_t* vq, uint16_t* vs, int pos0,
+                   int n_tokens, int dim, void* stream) {
+    if (n_tokens <= 0) return;
+    if (dim % kKvGroup || dim / kKvGroup > 32) throw std::runtime_error("mistral5 kv_store_int8: dim must be 64 .. 2048 in steps of 64");
+    store_int8_kernel<<<n_tokens, dim / kKvGroup * 32, 0, as_stream(stream)>>>(k, v, kq, ks, vq, vs, pos0, dim);
+    finish("kv_store_int8", stream);
 }
 
 void moe_d2h_signal(const int32_t* ids, const float* rw, const float* lat, int np, int lat_floats,

@@ -1,6 +1,6 @@
 // Parity of the Mistral 5 kernels against the plain CPU references (basalt/models/mistral5/reference.hpp), at the real
-// geometry: wide residual 3 x 3072, GDP 24 heads of 128/64 with 3 updates, indexer 4 x 128 with top-2048, attention 16 x 256,
-// experts 768 -> 4096 -> 768. Each kernel is also checked for window-width invariance, then timed (one microbench line each).
+// geometry: wide residual 3 x 3072, GDP 24 heads of 128/64 with 3 updates, indexer 4 x 128 with top-2048, attention 16 x 256
+// over bf16 and int8 caches, experts 768 -> 4096 -> 768. Each kernel is also checked for window-width invariance, then timed (one microbench line each).
 // Exits 77 without a CUDA device.
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/models/mistral5/reference.hpp"
@@ -449,6 +449,100 @@ void test_attention(Timer& tm) {
                2048.0 * d.dim * 2 * 2);
 }
 
+// The int8 cache: kv_store_int8 against the CPU encoding (bitwise), sparse_mqa_int8 against the CPU reference over the same
+// codes and against sparse_mqa over the bf16 cache of the same K/V (the format's own error), then window invariance.
+void test_attention_int8(Timer& tm) {
+    const AttnDims d;
+    const int cache = 5000, T = 3, topk = 2048, G = d.dim / kKvGroup;
+    // K/V rows as the projections give them: fp32, per-channel spread, a few outlier channels.
+    std::vector<float> kf((size_t) cache * d.dim), vf((size_t) cache * d.dim);
+    std::vector<float> spread(d.dim);
+    for (auto& x : spread) x = randu(0.3f, 1.5f);
+    for (int c : {7, 100, 201}) spread[c] = 8.f;
+    for (size_t i = 0; i < kf.size(); ++i) {
+        kf[i] = randn() * spread[i % d.dim];
+        vf[i] = randn() * spread[(i * 7) % d.dim];
+    }
+    // the store writes at pos0 = 0 from fp32 rows; check the encoding and a write at an offset
+    Dev<float> dkf, dvf;
+    dkf.up(kf); dvf.up(vf);
+    Dev<int8_t> dkq((size_t) cache * d.dim), dvq((size_t) cache * d.dim);
+    Dev<uint16_t> dks((size_t) cache * G), dvs((size_t) cache * G);
+    kv_store_int8(dkf.p, dvf.p, dkq.p, dks.p, dvq.p, dvs.p, 0, cache, d.dim, nullptr);
+    std::vector<int8_t> kq((size_t) cache * d.dim), vq((size_t) cache * d.dim);
+    std::vector<uint16_t> ks((size_t) cache * G), vs((size_t) cache * G);
+    ref::kv_quant_int8(kf.data(), cache, d.dim, kq.data(), ks.data());
+    ref::kv_quant_int8(vf.data(), cache, d.dim, vq.data(), vs.data());
+    expect("kv_store_int8 codes and scales", dkq.down() == kq && dvq.down() == vq && dks.down() == ks && dvs.down() == vs);
+    Dev<int8_t> oq((size_t) cache * d.dim), ovq((size_t) cache * d.dim);
+    Dev<uint16_t> os((size_t) cache * G), ovs((size_t) cache * G);
+    kv_store_int8(dkf.p, dvf.p, oq.p, os.p, ovq.p, ovs.p, 1234, 1, d.dim, nullptr);
+    kv_store_int8(dkf.p + (size_t) 1234 * d.dim, dvf.p + (size_t) 1234 * d.dim, oq.p, os.p, ovq.p, ovs.p, 1235, 1, d.dim, nullptr);
+    {
+        const auto a = oq.down();
+        const auto b = os.down();
+        expect("kv_store_int8 position offset",
+               std::equal(kq.begin(), kq.begin() + d.dim, a.begin() + (size_t) 1234 * d.dim) &&
+                   std::equal(kq.begin() + (size_t) 1234 * d.dim, kq.begin() + (size_t) 1235 * d.dim,
+                              a.begin() + (size_t) 1235 * d.dim) &&
+                   std::equal(ks.begin(), ks.begin() + G, b.begin() + (size_t) 1234 * G));
+    }
+
+    auto q = rand_bf16_f32((size_t) T * d.heads * d.dim, 1.0f);
+    std::vector<int32_t> idx((size_t) T * topk, -1);
+    const int counts[3] = {2048, 100, 2048};
+    for (int t = 0; t < T; ++t) {
+        std::vector<int> all(cache);
+        for (int i = 0; i < cache; ++i) all[i] = i;
+        std::shuffle(all.begin(), all.end(), rng);
+        std::sort(all.begin(), all.begin() + counts[t]);
+        for (int j = 0; j < counts[t]; ++j) idx[(size_t) t * topk + j] = all[j];
+    }
+    Dev<float> dq, dout((size_t) T * d.heads * d.dim), dbf((size_t) T * d.heads * d.dim);
+    Dev<int32_t> di;
+    dq.up(q); di.up(idx);
+    Dev<float> dws(std::max<size_t>(1, sparse_mqa_ws_floats(topk, T)));
+    sparse_mqa_int8(d, dq.p, dkq.p, dks.p, dvq.p, dvs.p, di.p, topk, dout.p, T, dws.p, nullptr);
+    const auto got = dout.down();
+    std::vector<float> want((size_t) T * d.heads * d.dim);
+    ref::sparse_mqa_int8(d, q.data(), kq.data(), ks.data(), vq.data(), vs.data(), idx.data(), topk, want.data(), T);
+    report("sparse_mqa_int8", compare(got, want), 1.5e-2);
+
+    // against the bf16 path over the same K/V: what the format costs
+    std::vector<uint16_t> kc((size_t) cache * d.dim), vc((size_t) cache * d.dim);
+    for (size_t i = 0; i < kc.size(); ++i) {
+        kc[i] = (uint16_t) (f32_bits(bf16r(kf[i])) >> 16);
+        vc[i] = (uint16_t) (f32_bits(bf16r(vf[i])) >> 16);
+    }
+    Dev<uint16_t> dkc, dvc;
+    dkc.up(kc); dvc.up(vc);
+    sparse_mqa(d, dq.p, dkc.p, dvc.p, di.p, topk, dbf.p, T, dws.p, nullptr);
+    const auto bf = dbf.down();
+    report("sparse_mqa_int8 vs bf16 cache", compare(got, bf), 1e-1);
+    double num = 0, den = 0;
+    for (size_t i = 0; i < bf.size(); ++i) {
+        num += ((double) got[i] - bf[i]) * ((double) got[i] - bf[i]);
+        den += (double) bf[i] * bf[i];
+    }
+    const double rms_rel = std::sqrt(num / std::max(den, 1e-30));
+    std::printf("%-34s rms_rel %.3e  (tol 2.0e-2)  %s\n", "sparse_mqa_int8 vs bf16 rms", rms_rel, rms_rel <= 2e-2 ? "ok" : "FAIL");
+    if (rms_rel > 2e-2) ++g_fail;
+
+    Dev<float> o1((size_t) d.heads * d.dim);
+    sparse_mqa_int8(d, dq.p + (size_t) 2 * d.heads * d.dim, dkq.p, dks.p, dvq.p, dvs.p, di.p + (size_t) 2 * topk, topk, o1.p,
+                    1, dws.p, nullptr);
+    expect("sparse_mqa_int8 window invariance",
+           std::memcmp(o1.down().data(), got.data() + (size_t) 2 * d.heads * d.dim, (size_t) d.heads * d.dim * sizeof(float)) == 0);
+    bench_line("sparse_mqa_int8 T=1 topk=2048",
+               tm.us([&](cudaStream_t s) {
+                   sparse_mqa_int8(d, dq.p, dkq.p, dks.p, dvq.p, dvs.p, di.p, topk, dout.p, 1, dws.p, s);
+               }),
+               2048.0 * (d.dim + G * 2) * 2);
+    bench_line("kv_store_int8 T=1",
+               tm.us([&](cudaStream_t s) { kv_store_int8(dkf.p, dvf.p, dkq.p, dks.p, dvq.p, dvs.p, 77, 1, d.dim, s); }),
+               2.0 * d.dim * 4 + 2.0 * (d.dim + G * 2));
+}
+
 // ----------------------------------------------------------------------------------------------------- experts
 void test_experts(Timer& tm) {
     ExpertDims d;
@@ -771,6 +865,7 @@ int main() {
         test_gdp(tm);
         test_indexer(tm);
         test_attention(tm);
+        test_attention_int8(tm);
         test_experts(tm);
         test_linear(tm);
         test_q8_gemv(tm);

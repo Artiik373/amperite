@@ -145,6 +145,15 @@ void sparse_mqa(const AttnDims& d, const float* q, const uint16_t* kc, const uin
                 float* out, int n_tokens, float* ws, void* stream);
 size_t sparse_mqa_ws_floats(int topk, int n_tokens);
 
+/// The int8 K/V cache: per position `dim` signed codes and an fp16 scale (bits) per kKvGroup channels, codes and scales in
+/// separate planes. A value is code * scale.
+constexpr int kKvGroup = 64;
+
+/// sparse_mqa over the int8 caches: kq, vq [pos][dim] codes; ks, vs [pos][dim / kKvGroup] fp16 scales. K is widened to bf16
+/// for the Q.K^T product; V is widened to fp32.
+void sparse_mqa_int8(const AttnDims& d, const float* q, const int8_t* kq, const uint16_t* ks, const int8_t* vq,
+                     const uint16_t* vs, const int32_t* idx, int topk, float* out, int n_tokens, float* ws, void* stream);
+
 // ---------------------------------------------------------------------------------------------------- experts
 
 struct ExpertDims {
@@ -207,6 +216,10 @@ void count_experts(const int32_t* ids, int n, uint32_t* heat, void* stream);
 
 /// kc[pos0 + t], vc[pos0 + t] = bf16(k[t]), bf16(v[t]) for [T][dim] fp32 inputs.
 void kv_store(const float* k, const float* v, uint16_t* kc, uint16_t* vc, int pos0, int n_tokens, int dim, void* stream);
+/// The int8 form of kv_store: each group of kKvGroup values x = bf16(k[t]) (and of v) gets the scale s = fp16(amax / 127) and
+/// the codes clamp(rint(x / s), -127, 127) (0 when s is 0). dim a multiple of kKvGroup.
+void kv_store_int8(const float* k, const float* v, int8_t* kq, uint16_t* ks, int8_t* vq, uint16_t* vs, int pos0,
+                   int n_tokens, int dim, void* stream);
 
 /// Copy decode MoE routing outputs (ids, rw, lat) directly to mapped host memory and publish incremented d_seq to
 /// h_flag_dev with system-scope memory fence. Static parameters allow capture inside decode CUDA graphs.

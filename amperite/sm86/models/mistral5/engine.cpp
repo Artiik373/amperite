@@ -137,7 +137,9 @@ struct BlockW {
     MatW ao, iq_b;
     const uint16_t *ik_ln_w = nullptr, *ik_ln_b = nullptr;
     const float *iq_ln_w = nullptr, *iq_ln_b = nullptr;
-    uint16_t *kc = nullptr, *vc = nullptr;
+    uint16_t *kc = nullptr, *vc = nullptr;              // bf16 K/V
+    int8_t *kq = nullptr, *vq = nullptr;                // int8 K/V codes
+    uint16_t *ksc = nullptr, *vsc = nullptr;            // and their fp16 scales
     uint8_t* kcodes = nullptr;
     float* kscale = nullptr;
     // dense FFN
@@ -346,6 +348,13 @@ struct Engine::Impl {
         return true;
     }
 
+    template <typename B>
+    bool alloc_kv(B& b, std::string& err) {
+        const size_t n = (size_t) opt.max_ctx * g.attn_dim, ns = n / kKvGroup;
+        if (opt.kv_int8) return alloc(b.kq, n, err) && alloc(b.vq, n, err) && alloc(b.ksc, ns, err) && alloc(b.vsc, ns, err);
+        return alloc(b.kc, n, err) && alloc(b.vc, n, err);
+    }
+
     // ------------------------------------------------------------------------------------------------ loading
     bool index_pack(std::string& err);
     const void* take(std::initializer_list<std::string> names, bool widen, uint64_t expect, std::string& err);
@@ -432,7 +441,8 @@ int64_t Engine::kv_bytes() const {
     int n_attn = 0;
     for (const Block& b : D.plan) n_attn += b.mixer == Mixer::Attention;
     n_attn += D.mtp_on ? 1 : 0;
-    return (int64_t) n_attn * D.opt.max_ctx * (D.g.attn_dim * 4 + D.g.index_dim + 4);
+    const int64_t kv = D.opt.kv_int8 ? 2ll * (D.g.attn_dim + D.g.attn_dim / kKvGroup * 2) : 4ll * D.g.attn_dim;
+    return (int64_t) n_attn * D.opt.max_ctx * (kv + D.g.index_dim + 4);
 }
 
 // ------------------------------------------------------------------------------------------------------ loading
@@ -821,9 +831,7 @@ bool Engine::Impl::load_block(BlockW& b, std::string& err) {
         b.ik_ln_b = bf({ix + "k_norm.bias"}, (uint64_t) g.index_dim * 2);
         if (!err.empty()) return false;
         const size_t cap = (size_t) opt.max_ctx;
-        if (!alloc(b.kc, cap * g.attn_dim, err) || !alloc(b.vc, cap * g.attn_dim, err) ||
-            !alloc(b.kcodes, cap * g.index_dim, err) || !alloc(b.kscale, cap, err))
-            return false;
+        if (!alloc_kv(b, err) || !alloc(b.kcodes, cap * g.index_dim, err) || !alloc(b.kscale, cap, err)) return false;
     }
     if (p.ffn != Ffn::None) {
         const std::string f = layer_prefix(p.ffn_layer());
@@ -889,8 +897,7 @@ bool Engine::Impl::load_mtp(std::string& err) {
     if (!take_mat({a + "shared_experts.w1.weight"}, g.shared_ffn, H, true, mtp.sw1, err)) return false;
     if (!take_mat({a + "shared_experts.w2.weight"}, H, g.shared_ffn, true, mtp.sw2, err)) return false;
     const size_t cap = (size_t) opt.max_ctx;
-    return alloc(mtp.kc, cap * g.attn_dim, err) && alloc(mtp.vc, cap * g.attn_dim, err) &&
-           alloc(mtp.kcodes, cap * g.index_dim, err) && alloc(mtp.kscale, cap, err);
+    return alloc_kv(mtp, err) && alloc(mtp.kcodes, cap * g.index_dim, err) && alloc(mtp.kscale, cap, err);
 }
 
 bool Engine::Impl::load_experts(std::string& err) {
@@ -1212,9 +1219,9 @@ bool Engine::load(const EngineOptions& o, std::string& err) {
     CK(cudaHostAlloc((void**) &D.pin_pick, kMaxWindow * sizeof(int32_t), cudaHostAllocPortable));
     D.host_allocs.push_back(D.pin_pick);
     CK(cudaStreamSynchronize(D.st));
-    log::info("mistral5", "trunk %s, experts: %d of %d in VRAM (%.2f GiB), cpu pool %dT, kv %.2f GiB, drafter %s",
+    log::info("mistral5", "trunk %s, experts: %d of %d in VRAM (%.2f GiB), cpu pool %dT, kv %s %.2f GiB, drafter %s",
               D.head.is_q8 ? "Q8_0" : "BF16", D.n_slots, D.n_eblocks * kExperts, (double) D.n_slots * D.blob / (1 << 30),
-              D.cpu_pool->threads(), (double) kv_bytes() / (1 << 30), D.mtp_on ? "on" : "off");
+              D.cpu_pool->threads(), o.kv_int8 ? "int8" : "bf16", (double) kv_bytes() / (1 << 30), D.mtp_on ? "on" : "off");
     return true;
 }
 
@@ -1409,7 +1416,8 @@ void Engine::Impl::attn_mixer_pos(BlockW& b, int n, int64_t pos) {
         v_p = k_p + g.attn_dim;
         ik_p = v_p + g.attn_dim + g.index_heads;
     }
-    kv_store(k_p, v_p, b.kc, b.vc, (int) pos, n, g.attn_dim, st);
+    if (opt.kv_int8) kv_store_int8(k_p, v_p, b.kq, b.ksc, b.vq, b.vsc, (int) pos, n, g.attn_dim, st);
+    else kv_store(k_p, v_p, b.kc, b.vc, (int) pos, n, g.attn_dim, st);
     index_k_write(ixd, ik_p, b.ik_ln_w, b.ik_ln_b, b.kcodes, b.kscale, (int) pos, n, st);
     for (int t0 = 0; t0 < n; t0 += idx_rows) {
         const int nt = std::min(idx_rows, n - t0);
@@ -1418,8 +1426,12 @@ void Engine::Impl::attn_mixer_pos(BlockW& b, int n, int64_t pos) {
     }
     for (int t0 = 0; t0 < n; t0 += kAttnChunk) {
         const int nt = std::min(kAttnChunk, n - t0);
-        sparse_mqa(ad, q_p + (size_t) t0 * QD, b.kc, b.vc, idx + (size_t) t0 * g.index_topk, g.index_topk,
-                   att + (size_t) t0 * QD, nt, attn_ws, st);
+        if (opt.kv_int8)
+            sparse_mqa_int8(ad, q_p + (size_t) t0 * QD, b.kq, b.ksc, b.vq, b.vsc, idx + (size_t) t0 * g.index_topk,
+                            g.index_topk, att + (size_t) t0 * QD, nt, attn_ws, st);
+        else
+            sparse_mqa(ad, q_p + (size_t) t0 * QD, b.kc, b.vc, idx + (size_t) t0 * g.index_topk, g.index_topk,
+                       att + (size_t) t0 * QD, nt, attn_ws, st);
     }
 }
 

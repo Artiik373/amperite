@@ -24,6 +24,9 @@ packs (such as `mistral5` MC-MXFP4-Q8_0 GGUFs), dense matrices stay in native Q8
 - Indexer: `q` and `k` are quantised to E4M3 with a power-of-two scale, then scored via exact E4M3->FP16 conversion on
   FP16 Tensor Cores (`mma.m16n8k16`, fp32 accumulation).
 - Sparse MQA: `Q*K^T` uses BF16 Tensor Cores (`mma.m16n8k16`, fp32 accumulation) and `P*V` accumulates in full fp32.
+- KV cache: `bf16` (default) keeps K and V rounded to bf16. `int8` rounds each value to bf16, then stores
+  `clamp(rint(x / s), -127, 127)` with `s = fp16(amax / 127)` per 64 channels. The attention kernel widens K to
+  `bf16(code * s)` for the `Q*K^T` Tensor Core product and V to `code * s` in fp32 (exact) for `P*V`.
 - Router: sigmoid score, bias in score space, weights sum-normalised times 3.16.
 - Logits are fp32.
 
@@ -60,5 +63,6 @@ Window invariance (one pass of `T` tokens equals narrower passes) is checked bit
 
 ## Quality gate
 
-Not yet scored with `basalt-bench --kld` against a BF16/release reference. Greedy decode parity between `--spec 0`,
+Not yet scored with `basalt-bench --kld` against a BF16/release reference. `--kv int8` against `--kv bf16` is not yet
+scored either; its kernel error against the bf16 cache is checked in `kernels_parity.cpp` (`sparse_mqa_int8 vs bf16`). Greedy decode parity between `--spec 0`,
 `--spec 2`, and `--spec 4` and batched prefill coherence have been verified on the packed MC-MXFP4-Q8_0 model on RTX 3090.

@@ -191,8 +191,9 @@ inline void index_logits(const IndexDims& d, const uint8_t* q8, const float* wq,
     }
 }
 
-inline void sparse_mqa(const AttnDims& d, const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* idx,
-                       int topk, float* out, int T) {
+/// sparse_mqa over caches read through kv(p, i) and vv(p, i): the value of channel i at position p.
+template <typename K, typename V>
+inline void sparse_mqa_by(const AttnDims& d, const float* q, K kv, V vv, const int32_t* idx, int topk, float* out, int T) {
     for (int t = 0; t < T; ++t)
         for (int h = 0; h < d.heads; ++h) {
             std::vector<double> sc;
@@ -200,8 +201,7 @@ inline void sparse_mqa(const AttnDims& d, const float* q, const uint16_t* kc, co
             for (int j = 0; j < topk && idx[(size_t) t * topk + j] >= 0; ++j) {
                 const int p = idx[(size_t) t * topk + j];
                 double s = 0;
-                for (int i = 0; i < d.dim; ++i)
-                    s += (double) q[((size_t) t * d.heads + h) * d.dim + i] * bf16_to_f32(kc[(size_t) p * d.dim + i]);
+                for (int i = 0; i < d.dim; ++i) s += (double) q[((size_t) t * d.heads + h) * d.dim + i] * kv(p, i);
                 sc.push_back(s * d.scale);
                 pos.push_back(p);
             }
@@ -211,11 +211,69 @@ inline void sparse_mqa(const AttnDims& d, const float* q, const uint16_t* kc, co
             for (size_t j = 0; j < sc.size(); ++j) {
                 const double p = std::exp(sc[j] - m);
                 l += p;
-                for (int i = 0; i < d.dim; ++i) acc[i] += p * bf16_to_f32(vc[(size_t) pos[j] * d.dim + i]);
+                for (int i = 0; i < d.dim; ++i) acc[i] += p * vv(pos[j], i);
             }
             for (int i = 0; i < d.dim; ++i)
                 out[((size_t) t * d.heads + h) * d.dim + i] = bf16r(l > 0 ? (float) (acc[i] / l) : 0.f);
         }
+}
+
+inline void sparse_mqa(const AttnDims& d, const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* idx,
+                       int topk, float* out, int T) {
+    const auto k = [&](int p, int i) { return (double) bf16_to_f32(kc[(size_t) p * d.dim + i]); };
+    const auto v = [&](int p, int i) { return (double) bf16_to_f32(vc[(size_t) p * d.dim + i]); };
+    sparse_mqa_by(d, q, k, v, idx, topk, out, T);
+}
+
+/// IEEE half bits nearest to x (ties to even).
+inline uint16_t f16_bits(float x) {
+    uint32_t u = f32_bits(x);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    u &= 0x7FFFFFFFu;
+    if (u >= 0x7F800000u) return (uint16_t) (sign | (u > 0x7F800000u ? 0x7E00u : 0x7C00u));
+    if (u >= 0x477FF000u) return (uint16_t) (sign | 0x7C00u);   // rounds to infinity
+    if (u < 0x38800000u) return (uint16_t) (sign | (uint32_t) std::nearbyint(bits_f32(u) * 16777216.0f));   // subnormal
+    const uint32_t mant = u & 0x7FFFFFu, rem = mant & 0x1FFFu;
+    uint32_t h = ((((u >> 23) - 127u + 15u)) << 10) | (mant >> 13);
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
+    return (uint16_t) (sign | h);
+}
+
+inline float f16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 0x1Fu, m = h & 0x3FFu;
+    if (e == 0) return (sign ? -1.f : 1.f) * (float) m * (1.f / 16777216.f);
+    if (e == 31) return bits_f32(sign | 0x7F800000u | (m << 13));
+    return bits_f32(sign | ((e + 112u) << 23) | (m << 13));
+}
+
+/// kv_store_int8's encoding of T rows of `dim` values: codes [T][dim], fp16 scales [T][dim / kKvGroup].
+inline void kv_quant_int8(const float* x, int T, int dim, int8_t* q, uint16_t* sc) {
+    for (int t = 0; t < T; ++t)
+        for (int g0 = 0; g0 < dim; g0 += kKvGroup) {
+            const float* r = x + (size_t) t * dim + g0;
+            float m = 0.f;
+            for (int i = 0; i < kKvGroup; ++i) m = std::max(m, std::fabs(bf16r(r[i])));
+            const uint16_t h = f16_bits(m / 127.f);
+            const float s = f16_to_f32(h);
+            sc[(size_t) t * (dim / kKvGroup) + g0 / kKvGroup] = h;
+            for (int i = 0; i < kKvGroup; ++i) {
+                const float c = s > 0.f ? std::nearbyint(bf16r(r[i]) / s) : 0.f;
+                q[(size_t) t * dim + g0 + i] = (int8_t) std::max(-127.f, std::min(127.f, c));
+            }
+        }
+}
+
+/// sparse_mqa over the int8 caches, each value code * scale exactly.
+inline void sparse_mqa_int8(const AttnDims& d, const float* q, const int8_t* kq, const uint16_t* ks, const int8_t* vq,
+                            const uint16_t* vs, const int32_t* idx, int topk, float* out, int T) {
+    const int G = d.dim / kKvGroup;
+    const auto k = [&](int p, int i) {
+        return (double) kq[(size_t) p * d.dim + i] * f16_to_f32(ks[(size_t) p * G + i / kKvGroup]);
+    };
+    const auto v = [&](int p, int i) {
+        return (double) vq[(size_t) p * d.dim + i] * f16_to_f32(vs[(size_t) p * G + i / kKvGroup]);
+    };
+    sparse_mqa_by(d, q, k, v, idx, topk, out, T);
 }
 
 /// One expert: w2(act(w1 x)) for an x of d.latent values; the blob as expert_blob_bytes lays it out.

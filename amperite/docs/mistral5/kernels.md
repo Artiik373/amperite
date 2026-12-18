@@ -21,6 +21,8 @@ Reused, not new: `router_bf16` / `router` (Sigmoid gate, k 10, 512 experts, `wei
 | `index_k_write` | indexer.cu | k `[T,128]` | LayerNorm (eps 1e-6), E4M3 quantisation to key cache. |
 | `index_topk` | indexer.cu | cache of N keys, topk 2048 | Coalesced `uint4` loads + FP16 TC `mma.m16n8k16` (`__nv_cvt_fp8x2_to_halfraw2`); radix select with `float4` loads, `__match_any_sync` histogram, and early exit. |
 | `sparse_mqa` | attention.cu | 16 q heads, 1 KV head, dim 256 | 32 fixed splits, 8 warps/block, BF16 TC `mma.m16n8k16` (`ldmatrix`) for `Q*K^T`, full fp32 `P*V`, online softmax + merge. |
+| `sparse_mqa_int8` | attention.cu | as `sparse_mqa`, int8 K/V + fp16 scale per 64 | Same kernel: K codes widened to BF16 while the tile is staged, V codes kept int8 in smem and widened to fp32 in `P*V`. |
+| `kv_store_int8` | glue.cu | k, v `[T,256]` | One warp per 64 channels: bf16 round, amax, fp16 scale, `rint` codes. |
 | `bf16_linear` | linear.cu | x `[T,K]` fp32, w `[N,K]` BF16 | `128x128x32` 2-stage double-buffered `cp.async.cg` + `ldmatrix` + BF16 TC `mma.m16n8k16`. |
 | `experts_groups` | experts.cu | 512 experts, 768->4096->768, MXFP4 | 3-stage `cp.async.cg` + FP16 TC `mma.m16n8k16` (128 K/stage, coalesced 4B scale loads, 2-way ILP); `experts_combine_hybrid` fuses masked GPU + CPU partial sums. |
 | `CpuExpertPool` | cpu_experts.cpp | planar MXFP4 blobs in host RAM | AVX2+FMA `_mm_shuffle_epi8` LUT, 2-row unrolled `NT=1` path, ReLU<=0 `tanh` skip, lock-free 16-slot epoch-ring thread pool. |
