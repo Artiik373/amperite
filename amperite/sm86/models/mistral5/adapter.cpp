@@ -164,7 +164,8 @@ public:
     model::Result copy_logits(int row, float* out) override {
         if (row < 0 || row >= last_rows_) return {model::Status::Error, "mistral5: copy_logits is outside the last window"};
         const int vocab = eng_.geometry().vocab;
-        if (cudaMemcpy(out, eng_.logits() + (size_t) row * vocab, (size_t) vocab * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+        if (cudaMemcpyAsync(out, eng_.logits() + (size_t) row * vocab, (size_t) vocab * sizeof(float), cudaMemcpyDeviceToHost, st_) != cudaSuccess ||
+            cudaStreamSynchronize(st_) != cudaSuccess)
             return {model::Status::Error, "mistral5: logits download failed"};
         return {};
     }

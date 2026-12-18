@@ -300,7 +300,9 @@ const void* Engine::Impl::take(std::initializer_list<std::string> names, bool wi
         }
         float* dev = nullptr;
         if (!alloc(dev, out.size(), err)) return nullptr;
-        if (cudaMemcpy(dev, out.data(), out.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+        // on the stream of alloc()'s zeroing: a copy on another stream can land before it and be wiped
+        if (cudaMemcpyAsync(dev, out.data(), out.size() * 4, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
             err = "upload of " + *names.begin() + " failed";
             return nullptr;
         }
@@ -318,7 +320,7 @@ const void* Engine::Impl::take(std::initializer_list<std::string> names, bool wi
         for (uint64_t done = 0; done < in.bytes; done += kStage) {
             const uint64_t c = std::min<uint64_t>(kStage, in.bytes - done);
             if (!core::read_range_at(mf.range(in.section), in.off + done, stage, c, err)) return nullptr;
-            if (cudaMemcpy(dev + at + done, stage, c, cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (cudaMemcpyAsync(dev + at + done, stage, c, cudaMemcpyHostToDevice, st) != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
                 err = "upload of " + n + " failed";
                 return nullptr;
             }
