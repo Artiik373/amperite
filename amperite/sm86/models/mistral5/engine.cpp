@@ -136,20 +136,21 @@ struct Engine::Impl {
     int idx_rows = 1;
     // experts
     std::vector<uint8_t*> host_experts;
-    const uint8_t** blob_tab = nullptr;   // device [blocks][512]
     void* slots = nullptr;
     int n_slots = 0, n_eblocks = 0;
     size_t blob = 0;
     uint32_t* heat = nullptr;             // device [blocks][512] router picks; null: not counted
-    // A decode step copies the experts its router picked that are not in VRAM into `staging` by DMA, which moves
-    // more than twice the bytes a kernel reads from mapped host memory in the same time.
-    static constexpr int kStageRows = 2;      // most rows that take the staged path
+    // The experts the router picked that are not in VRAM are copied into `staging` by DMA, which moves more than twice
+    // the bytes a kernel reads from mapped host memory in the same time. The staging has two halves: one is filled while
+    // the groups of the other run.
+    static constexpr int kStageHalf = 24;     // blobs of a half
     cudaStream_t copy_st = nullptr;
-    cudaEvent_t staged = nullptr;
-    uint8_t* staging = nullptr;               // [kStageRows * top_k] blobs
+    cudaEvent_t ready[2] = {}, used[2] = {};  // a half's copies are in; its groups have run
+    uint8_t* staging = nullptr;               // [2 * kStageHalf] blobs
+    std::vector<int> pick_count;              // host: rows that picked each expert of a layer
     const uint8_t** stage_tab = nullptr;      // device [512] pointers: the layer's row with the staged experts patched in
     const uint8_t** stage_tab_h = nullptr;    // pinned copy of it
-    int32_t* ids_h = nullptr;                 // pinned [kStageRows * top_k]
+    int32_t* ids_h = nullptr;                 // pinned [kChunk * top_k]
     std::vector<const uint8_t*> tab_host;     // [blocks][512] where each expert is read from without staging
     std::vector<uint8_t> resident;        // [blocks][512] 1 when the expert has a VRAM slot
     std::vector<std::pair<int32_t, int32_t>> prior;   // the profile the slots were placed from
@@ -478,15 +479,14 @@ bool Engine::Impl::load_experts(std::string& err) {
         else mtp.expert_block = it->second;
     }
     CK(cudaStreamCreateWithFlags(&copy_st, cudaStreamNonBlocking));
-    CK(cudaEventCreateWithFlags(&staged, cudaEventDisableTiming));
-    const size_t stage_n = (size_t) kStageRows * g.top_k;
-    CK(cudaMalloc((void**) &staging, stage_n * blob));
+    for (cudaEvent_t* ev : {&ready[0], &ready[1], &used[0], &used[1]}) CK(cudaEventCreateWithFlags(ev, cudaEventDisableTiming));
+    CK(cudaMalloc((void**) &staging, (size_t) 2 * kStageHalf * blob));
     allocs.push_back((void*) staging);
     CK(cudaMalloc((void**) &stage_tab, kExperts * sizeof(void*)));
     allocs.push_back((void*) stage_tab);
     CK(cudaHostAlloc((void**) &stage_tab_h, kExperts * sizeof(void*), cudaHostAllocPortable));
     host_allocs.push_back((void*) stage_tab_h);
-    CK(cudaHostAlloc((void**) &ids_h, stage_n * sizeof(int32_t), cudaHostAllocPortable));
+    CK(cudaHostAlloc((void**) &ids_h, (size_t) kChunk * g.top_k * sizeof(int32_t), cudaHostAllocPortable));
     host_allocs.push_back((void*) ids_h);
     host_experts.assign(n_eblocks, nullptr);
     std::vector<const uint8_t*> tab_h((size_t) n_eblocks * kExperts, nullptr);
@@ -541,9 +541,6 @@ bool Engine::Impl::load_experts(std::string& err) {
         resident[(size_t) id] = 1;
     }
     tab_host = tab_h;
-    CK(cudaMalloc((void**) &blob_tab, tab_h.size() * sizeof(void*)));
-    allocs.push_back((void*) blob_tab);
-    CK(cudaMemcpyAsync((void*) blob_tab, tab_h.data(), tab_h.size() * sizeof(void*), cudaMemcpyHostToDevice, st));
     CK(cudaStreamSynchronize(st));
     return true;
 }
@@ -763,34 +760,50 @@ void Engine::Impl::moe_ffn(BlockW& b, const float* in, const float* shortcut, in
     if (b.gate_bf) K::router_bf16(shortcut, b.gate_bf, b.bias, n, ra, rlog, ids, rw, st);
     else K::router(shortcut, b.gate_f, b.bias, n, ra, rlog, ids, rw, st);
     if (heat) count_experts(ids, n * g.top_k, heat + (size_t) b.expert_block * kExperts, st);
-    const uint8_t* const* tab = blob_tab + (size_t) b.expert_block * kExperts;
-    const bool stage = n <= kStageRows;
-    if (stage) {   // the picks are read back so the missing experts can be copied while the projection runs
-        const int np = n * g.top_k;
-        CKT(cudaMemcpyAsync(ids_h, ids, (size_t) np * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-        CKT(cudaStreamSynchronize(st));
-        std::memcpy(stage_tab_h, tab_host.data() + (size_t) b.expert_block * kExperts, kExperts * sizeof(void*));
-        int used = 0;
-        for (int i = 0; i < np; ++i) {
-            const int e = ids_h[i];
-            const size_t id = (size_t) b.expert_block * kExperts + e;
-            if (resident[id] || stage_tab_h[e] != tab_host[id]) continue;   // in VRAM, or already staged this layer
-            uint8_t* dst = staging + (size_t) used++ * blob;
-            CKT(cudaMemcpyAsync(dst, host_experts[b.expert_block] + (size_t) e * blob, blob, cudaMemcpyHostToDevice, copy_st));
-            stage_tab_h[e] = dst;
+    // the picks are read back: experts_plan orders the groups by expert, so the host knows which experts each group range
+    // needs, and copies them a batch at a time
+    const int np = n * g.top_k;
+    CKT(cudaMemcpyAsync(ids_h, ids, (size_t) np * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CKT(cudaStreamSynchronize(st));
+    const size_t row = (size_t) b.expert_block * kExperts;
+    pick_count.assign(kExperts, 0);
+    for (int i = 0; i < np; ++i) ++pick_count[ids_h[i]];
+    std::memcpy(stage_tab_h, tab_host.data() + row, kExperts * sizeof(void*));
+    struct Batch { int first, end; std::vector<int> experts; };
+    std::vector<Batch> batches{{0, 0, {}}};
+    for (int e = 0; e < kExperts; ++e) {
+        if (pick_count[e] == 0) continue;
+        const int groups_of = (pick_count[e] + kExpertGroupRows - 1) / kExpertGroupRows;
+        if (!resident[row + e]) {
+            if ((int) batches.back().experts.size() == kStageHalf) batches.push_back({batches.back().end, batches.back().end, {}});
+            const int half = (int) (batches.size() - 1) & 1;
+            stage_tab_h[e] = staging + (size_t) (half * kStageHalf + (int) batches.back().experts.size()) * blob;
+            batches.back().experts.push_back(e);
         }
-        CKT(cudaMemcpyAsync((void*) stage_tab, stage_tab_h, kExperts * sizeof(void*), cudaMemcpyHostToDevice, copy_st));
-        CKT(cudaEventRecord(staged, copy_st));
-        tab = stage_tab;
+        batches.back().end += groups_of;
     }
-    // the shared expert and the latent projection run while the staged experts are on their way
+    CKT(cudaMemcpyAsync((void*) stage_tab, stage_tab_h, kExperts * sizeof(void*), cudaMemcpyHostToDevice, copy_st));
+    auto copy_batch = [&](size_t k) {   // into half k & 1, after the groups that last read that half
+        const int half = (int) k & 1;
+        CKT(cudaStreamWaitEvent(copy_st, used[half], 0));
+        for (const int e : batches[k].experts)
+            CKT(cudaMemcpyAsync((void*) stage_tab_h[e], host_experts[b.expert_block] + (size_t) e * blob, blob, cudaMemcpyHostToDevice, copy_st));
+        CKT(cudaEventRecord(ready[half], copy_st));
+    };
+    copy_batch(0);
+    // the shared expert and the latent projection run while the first batch is on its way
     linear(in, b.sw1, sh, n, H, g.shared_ffn, true);
     clamped_relu2(sh, sh, (int64_t) n * g.shared_ffn, g.clamp, false, st);
     linear(sh, b.sw2, upd, n, g.shared_ffn, H, true);
     linear(shortcut, b.down, lat, n, H, g.latent, true);
     experts_plan(ed, ids, n, groups, n_groups, st);
-    if (stage) CKT(cudaStreamWaitEvent(st, staged, 0));
-    experts_forward(ed, tab, groups, n_groups, lat, rw, n, h_ws, y_ws, lat2, st);
+    for (size_t k = 0; k < batches.size(); ++k) {
+        CKT(cudaStreamWaitEvent(st, ready[k & 1], 0));
+        if (k + 1 < batches.size()) copy_batch(k + 1);
+        experts_groups(ed, stage_tab, groups, n_groups, lat, rw, n, h_ws, y_ws, batches[k].first, batches[k].end, st);
+        CKT(cudaEventRecord(used[k & 1], st));
+    }
+    experts_combine(ed, y_ws, lat2, n, st);
     K::rms_norm_rows(lat2, b.routed_norm, n, g.latent, wd.eps, lat, st);
     round_bf16(lat, (int64_t) n * g.latent, st);
     linear(lat, b.up, routed, n, g.latent, H, true);

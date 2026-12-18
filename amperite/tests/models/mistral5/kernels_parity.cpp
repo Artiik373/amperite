@@ -518,6 +518,17 @@ void test_experts(Timer& tm) {
     }
     expect("experts window invariance", same);
 
+    // the groups in two ranges, then the sum: the same bits as the whole
+    {
+        experts_plan(d, did.p, T, dgr.p, dng.p, nullptr);
+        const int ng = dng.down()[0];
+        Dev<float> o2(dout.n);
+        experts_groups(d, dtable.p, dgr.p, dng.p, dx.p, dw.p, T, dh.p, dy.p, 0, ng / 2, nullptr);
+        experts_groups(d, dtable.p, dgr.p, dng.p, dx.p, dw.p, T, dh.p, dy.p, ng / 2, ng, nullptr);
+        experts_combine(d, dy.p, o2.p, T, nullptr);
+        expect("experts group ranges", o2.down() == got);
+    }
+
     for (int rows : {1, 16}) {
         std::vector<int32_t> bi((size_t) rows * K);
         for (int t = 0; t < rows; ++t)

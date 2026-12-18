@@ -194,32 +194,43 @@ void experts_plan(const ExpertDims& d, const int32_t* ids, int n_tokens, ExpertG
     finish("experts_plan", stream);
 }
 
-void experts_forward(const ExpertDims& d, const uint8_t* const* blobs, const ExpertGroup* groups, const int32_t* n_groups,
-                     const float* x, const float* weights, int n_tokens, uint16_t* h_ws, float* y_ws, float* out,
-                     void* stream) {
+void experts_groups(const ExpertDims& d, const uint8_t* const* blobs, const ExpertGroup* groups, const int32_t* n_groups,
+                    const float* x, const float* weights, int n_tokens, uint16_t* h_ws, float* y_ws, int first, int end,
+                    void* stream) {
     check_dims(d);
-    if (n_tokens <= 0) return;
-    const int max_groups = n_tokens * d.top_k;
+    if (n_tokens <= 0 || first >= end) return;
     // One expert appears once a token, so a group holds at most n_tokens pairs: size the staging for that.
     const size_t rows = (size_t) std::min(kExpertGroupRows, n_tokens);
     const size_t smem_up = rows * d.latent * sizeof(uint16_t);
     const size_t smem_down = rows * d.ffn * sizeof(uint16_t);
     cudaFuncSetAttribute(grouped_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_down);
     constexpr int kMaxGridY = 65535;
-    for (int g0 = 0; g0 < max_groups; g0 += kMaxGridY) {
-        const int ng = std::min(kMaxGridY, max_groups - g0);
+    for (int g0 = first; g0 < end; g0 += kMaxGridY) {
+        const int ng = std::min(kMaxGridY, end - g0);
         grouped_kernel<false><<<dim3(d.ffn / kRowsPerBlock, ng), 256, smem_up, as_stream(stream)>>>(
             blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0);
         check_launch("experts up");
     }
-    for (int g0 = 0; g0 < max_groups; g0 += kMaxGridY) {
-        const int ng = std::min(kMaxGridY, max_groups - g0);
+    for (int g0 = first; g0 < end; g0 += kMaxGridY) {
+        const int ng = std::min(kMaxGridY, end - g0);
         grouped_kernel<true><<<dim3(d.latent / kRowsPerBlock, ng), 256, smem_down, as_stream(stream)>>>(
             blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0);
         check_launch("experts down");
     }
+    finish("experts_groups", stream);
+}
+
+void experts_combine(const ExpertDims& d, const float* y_ws, float* out, int n_tokens, void* stream) {
+    if (n_tokens <= 0) return;
     combine_kernel<<<n_tokens, 256, 0, as_stream(stream)>>>(y_ws, out, d.top_k, d.latent);
-    finish("experts_forward", stream);
+    finish("experts_combine", stream);
+}
+
+void experts_forward(const ExpertDims& d, const uint8_t* const* blobs, const ExpertGroup* groups, const int32_t* n_groups,
+                     const float* x, const float* weights, int n_tokens, uint16_t* h_ws, float* y_ws, float* out,
+                     void* stream) {
+    experts_groups(d, blobs, groups, n_groups, x, weights, n_tokens, h_ws, y_ws, 0, n_tokens * d.top_k, stream);
+    experts_combine(d, y_ws, out, n_tokens, stream);
 }
 
 }  // namespace basalt::models::mistral5

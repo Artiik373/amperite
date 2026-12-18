@@ -159,6 +159,13 @@ void experts_forward(const ExpertDims& d, const uint8_t* const* blobs, const Exp
                      const float* x, const float* weights, int n_tokens, uint16_t* h_ws, float* y_ws, float* out,
                      void* stream);
 
+/// experts_forward in parts, for a caller that brings the blobs in by batches: experts_groups fills y_ws for the groups
+/// [first, end) of experts_plan's order (only blobs[] of their experts are read), experts_combine sums y_ws into out.
+void experts_groups(const ExpertDims& d, const uint8_t* const* blobs, const ExpertGroup* groups, const int32_t* n_groups,
+                    const float* x, const float* weights, int n_tokens, uint16_t* h_ws, float* y_ws, int first, int end,
+                    void* stream);
+void experts_combine(const ExpertDims& d, const float* y_ws, float* out, int n_tokens, void* stream);
+
 // ------------------------------------------------------------------------------------------------------ glue
 
 /// out[t] = bf16 row tokens[t] of table [vocab][hidden] widened to fp32. The table may be mapped host memory.
