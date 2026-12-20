@@ -48,12 +48,11 @@ __device__ __forceinline__ uint4 w4a8_ld_nc16(const void* p) {
     return v;
 }
 
-__device__ __forceinline__ void w4a8_mma_s8(int (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
-                                            unsigned b0, unsigned b1) {
+__device__ __forceinline__ void w4a8_mma_s8_k16(int (&d)[4], unsigned a0, unsigned a1, unsigned b0) {
     asm volatile(
-        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
         : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        : "r"(a0), "r"(a1), "r"(b0));
 }
 
 // Decode 8 E2M1 nibbles in w to two int8x4 words representing exact 2 * E2M1 values in [-12, +12].
@@ -63,18 +62,24 @@ __device__ __forceinline__ void w4a8_e2m1x8_s8x4(unsigned w, unsigned& d0, unsig
     const unsigned w1 = w >> 16;
     const unsigned p1 = __byte_perm(0x03020100u, 0x0C080604u, w1);
     const unsigned n1 = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, w1);
-    const unsigned sb0 = ((w & 0x0008u) >> 3) | ((w & 0x0080u) << 1) | ((w & 0x0800u) << 5) | ((w & 0x8000u) << 9);
-    const unsigned sb1 = ((w1 & 0x0008u) >> 3) | ((w1 & 0x0080u) << 1) | ((w1 & 0x0800u) << 5) | ((w1 & 0x8000u) << 9);
-    const unsigned m0 = sb0 * 0xFFu;
-    const unsigned m1 = sb1 * 0xFFu;
+    unsigned s0, s1;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(s0) : "r"(0x80808080u), "r"(0x80808080u), "r"(w));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(s1) : "r"(0x80808080u), "r"(0x80808080u), "r"(w1));
+    const unsigned m0 = (s0 & 0x01010101u) * 0xFFu;
+    const unsigned m1 = (s1 & 0x01010101u) * 0xFFu;
     d0 = (p0 & ~m0) | (n0 & m0);
     d1 = (p1 & ~m1) | (n1 & m1);
 }
 
+// Exact UE4M3 (0..0x7E) -> fp32 * 2^-8 via fp16 bit shift (256x factor folded into epilogue).
+__device__ __forceinline__ float w4a8_e4m3_raw(unsigned b) {
+    const unsigned h = ((b & 0x7Fu) << 7) | ((b & 0x80u) << 8);
+    return __half2float(*reinterpret_cast<const __half*>(&h));
+}
+
 // Exact UE4M3 (0..0x7E) -> fp32 via fp16 bit shift and 2^8 rescale.
 __device__ __forceinline__ float w4a8_e4m3_f32(unsigned b) {
-    const unsigned h = ((b & 0x7Fu) << 7) | ((b & 0x80u) << 8);
-    return __half2float(*reinterpret_cast<const __half*>(&h)) * 256.0f;
+    return w4a8_e4m3_raw(b) * 256.0f;
 }
 
 __device__ __forceinline__ void w4a8_store_scalar(int epi, float* y, uint16_t* y16, int64_t ld, int col, int64_t r,
@@ -156,8 +161,10 @@ struct W4a8Args {
     uint16_t* act_out;
     const int8_t* act;
     const float* asc;
+    float* partial;
+    int32_t* tickets;
     int64_t rows, K;
-    int T, tiles, epi;
+    int T, tiles, epi, ks, cps, nchunks;
 };
 
 // Streaming T=1 dp4a kernel: one warp per row, exact per-16 UE4M3 scaling in fp32.
@@ -226,6 +233,8 @@ w4a8_dp4a_t1_kernel(const W4a8Args a) {
 }
 
 // W4A8 imma kernel for T = 2..16 (NT = 1 or 2) with activations cp.async-staged inside each pipeline stage.
+// Uses full-rate mma.m16n8k16.s8 (matching NVFP4's 16-element scale blocks), bank-conflict-free swizzled xs,
+// and optional Split-K (ks > 1 for NM == 1) to saturate all SMs on narrow-row projections (o_proj, down_proj).
 template <int RS, int NM, int CH, int ST, int NT>
 __global__ void __launch_bounds__(32 * NM * (RS / 16), 1)
 w4a8_imma_kernel(const W4a8Args a) {
@@ -240,15 +249,18 @@ w4a8_imma_kernel(const W4a8Args a) {
     constexpr int kStage = NM * MB + XB;
     extern __shared__ __align__(16) uint8_t smem[];
     __shared__ float xchg[NM == 2 ? RS * kT : 1];
+    __shared__ bool is_last;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
     const int wm = NM == 1 ? 0 : warp / kWarpsPerM;
     const int rw = warp % kWarpsPerM;
     const int64_t row_bytes = a.K / 2;
-    const int nchunks = (int) (a.K / CH);
+    const int nchunks = a.nchunks;
+    const int ks = NM == 1 ? a.ks : 1;
+    const int total_items = a.tiles * ks;
     const int G = gridDim.x;
 
-    auto issue = [&](int item, int kc, int stage) {
-        const int64_t row0 = (int64_t) item * RS;
+    auto issue = [&](int tile, int kc, int stage) {
+        const int64_t row0 = (int64_t) tile * RS;
         uint8_t* st = smem + stage * kStage;
 #pragma unroll
         for (int m = 0; m < NM; ++m) {
@@ -273,19 +285,27 @@ w4a8_imma_kernel(const W4a8Args a) {
         for (int idx = threadIdx.x; idx < nvec; idx += kThreads) {
             const int tt = idx / (CH / 16), c16 = idx - tt * (CH / 16);
             const bool ok = tt < a.T;
-            w4a8_cp_async_z16(xs + tt * CH + c16 * 16,
+            w4a8_cp_async_z16(xs + tt * CH + ((c16 ^ (tt & 7)) << 4),
                               a.act + (int64_t) (ok ? tt : 0) * a.K + (int64_t) kc * CH + c16 * 16, ok);
         }
         w4a8_cp_commit();
     };
-    int iss_item = blockIdx.x, iss_c = 0, iss_q = 0;
+    int iss_item = blockIdx.x, iss_q = 0;
+    int iss_tile = iss_item / ks, iss_sl = iss_item - iss_tile * ks;
+    int iss_c = ks > 1 ? iss_sl * a.cps : 0;
+    int iss_end = ks > 1 ? min(iss_c + a.cps, nchunks) : nchunks;
     auto iss_next = [&]() {
-        if (iss_item < a.tiles) {
-            issue(iss_item, iss_c, iss_q % ST);
+        if (iss_item < total_items) {
+            issue(iss_tile, iss_c, iss_q % ST);
             ++iss_q;
-            if (++iss_c == nchunks) {
-                iss_c = 0;
+            if (++iss_c == iss_end) {
                 iss_item += G;
+                if (iss_item < total_items) {
+                    iss_tile = iss_item / ks;
+                    iss_sl = iss_item - iss_tile * ks;
+                    iss_c = ks > 1 ? iss_sl * a.cps : 0;
+                    iss_end = ks > 1 ? min(iss_c + a.cps, nchunks) : nchunks;
+                }
             }
         } else {
             w4a8_cp_commit();
@@ -294,12 +314,16 @@ w4a8_imma_kernel(const W4a8Args a) {
 #pragma unroll
     for (int i = 0; i < ST - 1; ++i) iss_next();
     int q = 0;
-    for (int item = blockIdx.x; item < a.tiles; item += G) {
-        const int64_t row0 = (int64_t) item * RS;
+    for (int item = blockIdx.x; item < total_items; item += G) {
+        const int tile = item / ks;
+        const int slice = item - tile * ks;
+        const int c0 = ks > 1 ? slice * a.cps : 0;
+        const int c1 = ks > 1 ? min(c0 + a.cps, nchunks) : nchunks;
+        const int64_t row0 = (int64_t) tile * RS;
         float acc[NT][4];
 #pragma unroll
         for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.0f;
-        for (int i = 0; i < nchunks; ++i, ++q) {
+        for (int i = c0; i < c1; ++i, ++q) {
             iss_next();
             w4a8_cp_wait<ST - 1>();
             __syncthreads();
@@ -327,17 +351,18 @@ w4a8_imma_kernel(const W4a8Args a) {
                 unsigned a0, a1, a2, a3;
                 w4a8_e2m1x8_s8x4(w0_0 | (w0_1 << 16), a0, a2);
                 w4a8_e2m1x8_s8x4(w1_0 | (w1_1 << 16), a1, a3);
-                const float s0_0 = w4a8_e4m3_f32(sc0_4 & 0xFFu), s1_0 = w4a8_e4m3_f32(sc1_4 & 0xFFu);
-                const float s0_1 = w4a8_e4m3_f32((sc0_4 >> 8) & 0xFFu), s1_1 = w4a8_e4m3_f32((sc1_4 >> 8) & 0xFFu);
-                const int xk = b * 64 + c * 4;
+                const float s0_0 = w4a8_e4m3_raw(sc0_4 & 0xFFu), s1_0 = w4a8_e4m3_raw(sc1_4 & 0xFFu);
+                const float s0_1 = w4a8_e4m3_raw((sc0_4 >> 8) & 0xFFu), s1_1 = w4a8_e4m3_raw((sc1_4 >> 8) & 0xFFu);
+                const int o0 = (((4 * b + 0) ^ g) << 4) + c * 4;
+                const int o1 = (((4 * b + 1) ^ g) << 4) + c * 4;
 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
-                    const uint8_t* xp = xs + (t * 8 + g) * CH + xk;
-                    const unsigned b0 = *reinterpret_cast<const unsigned*>(xp);
-                    const unsigned b1 = *reinterpret_cast<const unsigned*>(xp + 16);
+                    const uint8_t* xp = xs + (t * 8 + g) * CH;
+                    const unsigned b0 = *reinterpret_cast<const unsigned*>(xp + o0);
+                    const unsigned b1 = *reinterpret_cast<const unsigned*>(xp + o1);
                     int d0[4] = {0, 0, 0, 0}, d1[4] = {0, 0, 0, 0};
-                    w4a8_mma_s8(d0, a0, a1, 0u, 0u, b0, 0u);
-                    w4a8_mma_s8(d1, 0u, 0u, a2, a3, 0u, b1);
+                    w4a8_mma_s8_k16(d0, a0, a1, b0);
+                    w4a8_mma_s8_k16(d1, a2, a3, b1);
                     acc[t][0] = fmaf((float) d0[0], s0_0, fmaf((float) d1[0], s0_1, acc[t][0]));
                     acc[t][1] = fmaf((float) d0[1], s0_0, fmaf((float) d1[1], s0_1, acc[t][1]));
                     acc[t][2] = fmaf((float) d0[2], s1_0, fmaf((float) d1[2], s1_1, acc[t][2]));
@@ -345,16 +370,18 @@ w4a8_imma_kernel(const W4a8Args a) {
                 }
                 w4a8_e2m1x8_s8x4(w0_2 | (w0_3 << 16), a0, a2);
                 w4a8_e2m1x8_s8x4(w1_2 | (w1_3 << 16), a1, a3);
-                const float s0_2 = w4a8_e4m3_f32((sc0_4 >> 16) & 0xFFu), s1_2 = w4a8_e4m3_f32((sc1_4 >> 16) & 0xFFu);
-                const float s0_3 = w4a8_e4m3_f32((sc0_4 >> 24) & 0xFFu), s1_3 = w4a8_e4m3_f32((sc1_4 >> 24) & 0xFFu);
+                const float s0_2 = w4a8_e4m3_raw((sc0_4 >> 16) & 0xFFu), s1_2 = w4a8_e4m3_raw((sc1_4 >> 16) & 0xFFu);
+                const float s0_3 = w4a8_e4m3_raw((sc0_4 >> 24) & 0xFFu), s1_3 = w4a8_e4m3_raw((sc1_4 >> 24) & 0xFFu);
+                const int o2 = (((4 * b + 2) ^ g) << 4) + c * 4;
+                const int o3 = (((4 * b + 3) ^ g) << 4) + c * 4;
 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
-                    const uint8_t* xp = xs + (t * 8 + g) * CH + xk + 32;
-                    const unsigned b0 = *reinterpret_cast<const unsigned*>(xp);
-                    const unsigned b1 = *reinterpret_cast<const unsigned*>(xp + 16);
+                    const uint8_t* xp = xs + (t * 8 + g) * CH;
+                    const unsigned b0 = *reinterpret_cast<const unsigned*>(xp + o2);
+                    const unsigned b1 = *reinterpret_cast<const unsigned*>(xp + o3);
                     int d0[4] = {0, 0, 0, 0}, d1[4] = {0, 0, 0, 0};
-                    w4a8_mma_s8(d0, a0, a1, 0u, 0u, b0, 0u);
-                    w4a8_mma_s8(d1, 0u, 0u, a2, a3, 0u, b1);
+                    w4a8_mma_s8_k16(d0, a0, a1, b0);
+                    w4a8_mma_s8_k16(d1, a2, a3, b1);
                     acc[t][0] = fmaf((float) d0[0], s0_2, fmaf((float) d1[0], s0_3, acc[t][0]));
                     acc[t][1] = fmaf((float) d0[1], s0_2, fmaf((float) d1[1], s0_3, acc[t][1]));
                     acc[t][2] = fmaf((float) d0[2], s1_2, fmaf((float) d1[2], s1_3, acc[t][2]));
@@ -373,7 +400,7 @@ w4a8_imma_kernel(const W4a8Args a) {
                     for (int j = 0; j < 4; ++j) {
                         const int col = t * 8 + 2 * c + (j & 1);
                         const int rl = rw * 16 + g + 8 * (j >> 1);
-                        if (col < a.T) xchg[rl * kT + col] = acc[t][j] * (su * a.asc[col] * 0.5f);
+                        if (col < a.T) xchg[rl * kT + col] = acc[t][j] * (su * a.asc[col] * 128.0f);
                     }
                 }
             }
@@ -386,7 +413,7 @@ w4a8_imma_kernel(const W4a8Args a) {
                         const int col = t * 8 + 2 * c + (j & 1);
                         const int rl = rw * 16 + g + 8 * (j >> 1);
                         if (col >= a.T || row0 + rl >= a.rows) continue;
-                        const float gv = acc[t][j] * (sg * a.asc[col] * 0.5f);
+                        const float gv = acc[t][j] * (sg * a.asc[col] * 128.0f);
                         const float uv = xchg[rl * kT + col];
                         const float hv = gv / (1.0f + expf(-gv)) * uv;
                         if (a.y) a.y[(int64_t) col * a.ld_y + row0 + rl] = hv;
@@ -395,6 +422,38 @@ w4a8_imma_kernel(const W4a8Args a) {
                                 __bfloat16_as_ushort(__float2bfloat16_rn(hv));
                     }
                 }
+            }
+            __syncthreads();
+        } else if (ks > 1) {
+            const float sc0 = a.scale[0] ? *a.scale[0] : 1.0f;
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int col = t * 8 + 2 * c + (j & 1);
+                    const int64_t r = row0 + rw * 16 + g + 8 * (j >> 1);
+                    if (col < a.T && r < a.rows) a.partial[((int64_t) slice * kT + col) * a.rows + r] = acc[t][j];
+                }
+            }
+            __threadfence();
+            __syncthreads();
+            if (threadIdx.x == 0) is_last = (atomicAdd(a.tickets + tile, 1) == ks - 1);
+            __syncthreads();
+            if (is_last) {
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int col = t * 8 + 2 * c + (j & 1);
+                        const int64_t r = row0 + rw * 16 + g + 8 * (j >> 1);
+                        if (col >= a.T || r >= a.rows) continue;
+                        float sum = 0.0f;
+                        for (int s = 0; s < ks; ++s) sum += a.partial[((int64_t) s * kT + col) * a.rows + r];
+                        w4a8_store_scalar(a.epi, a.y, a.y16, a.ld_y, col, r, sum, sc0 * a.asc[col] * 128.0f);
+                    }
+                }
+                __syncthreads();
+                if (threadIdx.x == 0) a.tickets[tile] = 0;
             }
             __syncthreads();
         } else {
@@ -406,7 +465,7 @@ w4a8_imma_kernel(const W4a8Args a) {
                     const int col = t * 8 + 2 * c + (j & 1);
                     const int64_t r = row0 + rw * 16 + g + 8 * (j >> 1);
                     if (col >= a.T || r >= a.rows) continue;
-                    w4a8_store_scalar(a.epi, a.y, a.y16, a.ld_y, col, r, acc[t][j], sc0 * a.asc[col] * 0.5f);
+                    w4a8_store_scalar(a.epi, a.y, a.y16, a.ld_y, col, r, acc[t][j], sc0 * a.asc[col] * 128.0f);
                 }
             }
         }
@@ -417,10 +476,14 @@ w4a8_imma_kernel(const W4a8Args a) {
 struct W4a8Buf {
     int8_t* codes = nullptr;
     float* scales = nullptr;
+    float* partial = nullptr;
+    int32_t* tickets = nullptr;
     size_t cap = 0;
+    size_t part_cap = 0;
+    size_t tick_cap = 0;
 };
 
-W4a8Buf w4a8_scratch(cudaStream_t st, size_t need_bytes) {
+W4a8Buf w4a8_scratch(cudaStream_t st, size_t need_bytes, size_t need_part_floats, size_t need_tickets) {
     static std::mutex mu;
     static std::map<std::pair<int, cudaStream_t>, W4a8Buf> pool;
     int dev = 0;
@@ -438,11 +501,32 @@ W4a8Buf w4a8_scratch(cudaStream_t st, size_t need_bytes) {
         }
         b.cap = cap;
     }
+    if (need_part_floats > b.part_cap) {
+        if (b.partial) cudaFree(b.partial);
+        const size_t pcap = std::max<size_t>(need_part_floats, (size_t) 4 * 16 * 16384);
+        if (cudaMalloc(&b.partial, pcap * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            basalt::log::error("basalt", "w4a8_nvfp4: out of memory for split-k buffer");
+            std::exit(1);
+        }
+        b.part_cap = pcap;
+    }
+    if (need_tickets > b.tick_cap) {
+        if (b.tickets) cudaFree(b.tickets);
+        const size_t tcap = std::max<size_t>(need_tickets, (size_t) 1024);
+        if (cudaMalloc(&b.tickets, tcap * sizeof(int32_t)) != cudaSuccess ||
+            cudaMemset(b.tickets, 0, tcap * sizeof(int32_t)) != cudaSuccess) {
+            cudaGetLastError();
+            basalt::log::error("basalt", "w4a8_nvfp4: out of memory for split-k tickets");
+            std::exit(1);
+        }
+        b.tick_cap = tcap;
+    }
     return b;
 }
 
 template <int RS, int NM, int CH, int ST, int NT>
-void launch_w4a8_imma(const W4a8Args& a, int dev, cudaStream_t st) {
+void launch_w4a8_imma(W4a8Args a, int dev, cudaStream_t st) {
     constexpr int KB = CH / 64, kT = NT * 8;
     constexpr int smem = ST * (NM * (RS * (CH / 2) + KB * RS * 4) + kT * CH);
     constexpr int threads = 32 * NM * (RS / 16);
@@ -463,7 +547,22 @@ void launch_w4a8_imma(const W4a8Args& a, int dev, cudaStream_t st) {
     }
     int sms = 0;
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    const int grid = std::min(a.tiles, std::max(1, per_sm * sms));
+    const int target = std::max(1, per_sm * sms);
+    a.nchunks = (int) (a.K / CH);
+    a.ks = 1;
+    if constexpr (NM == 1) {
+        if (a.tiles < target && a.nchunks >= 8) {
+            const int want = (target + a.tiles - 1) / a.tiles;
+            a.ks = std::max(1, std::min({want, 4, a.nchunks / 4}));
+        }
+    }
+    a.cps = (a.nchunks + a.ks - 1) / a.ks;
+    if (a.ks > 1) {
+        const W4a8Buf sb = w4a8_scratch(st, 0, (size_t) a.ks * kT * (size_t) a.rows, (size_t) a.tiles);
+        a.partial = sb.partial;
+        a.tickets = sb.tickets;
+    }
+    const int grid = std::min(a.tiles * a.ks, target);
     k<<<grid, threads, smem, st>>>(a);
 }
 
@@ -479,7 +578,7 @@ bool w4a8_nvfp4_gemm(const Call& c, const uint16_t* act_bf16, int T, void* strea
     const cudaStream_t st = (cudaStream_t) stream;
     int dev = 0;
     cudaGetDevice(&dev);
-    const W4a8Buf buf = w4a8_scratch(st, (size_t) T * (size_t) c.K);
+    const W4a8Buf buf = w4a8_scratch(st, (size_t) T * (size_t) c.K, 0, 0);
     w4a8_quant_bf16_kernel<<<(unsigned) T, 256, 0, st>>>(act_bf16, c.K, buf.codes, buf.scales);
 
     W4a8Args a{};
