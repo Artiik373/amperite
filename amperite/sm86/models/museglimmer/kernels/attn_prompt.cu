@@ -1,6 +1,8 @@
 // amperite/sm86/models/museglimmer/kernels/attn_prompt.cu - sm_86 twin of src/models/museglimmer/kernels/attn_prompt.cu.
 // Uses cooperative cp.async staging + __syncthreads() double buffering into the same 128-byte-swizzled shared-memory
 // tile layout, keeping the exact same m16n8k16 fp16 FlashAttention-2 fragment math, online softmax, and gate sigmoid.
+#include "basalt/kernels/narrow_bf16.cuh"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "kv_fp4.cuh"
@@ -371,6 +373,63 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     else launch<F8, 48, 1>(a, rows, G, st);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));
+}
+
+namespace {
+
+__global__ void nvfp4_to_bf16_slice_kernel(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+                                           int64_t K, int64_t row0, int64_t n_rows, uint16_t* __restrict__ dst) {
+    const int64_t ng = K / 16;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_rows * ng) return;
+    const int64_t rl = i / ng, gi = i - rl * ng;
+    const int64_t r = row0 + rl;
+    const unsigned sb = __ldg(scales + bk::nvfp4p::scale_index(r, gi, K));
+    const unsigned sc = bk::e4m3x2_bf16x2(sb | (sb << 8));
+    const uint2 c = __ldg(reinterpret_cast<const uint2*>(codes + r * (K / 2) + gi * 8));
+    unsigned h[8];
+    bk::e2m1x8_bf16x2_scaled(c.x, sc, *reinterpret_cast<unsigned(*)[4]>(h));
+    bk::e2m1x8_bf16x2_scaled(c.y, sc, *reinterpret_cast<unsigned(*)[4]>(h + 4));
+    uint4* d = reinterpret_cast<uint4*>(dst + rl * K + gi * 16);
+    d[0] = make_uint4(h[0], h[1], h[2], h[3]);
+    d[1] = make_uint4(h[4], h[5], h[6], h[7]);
+}
+
+__global__ void swiglu_bf16_slice_kernel(const float2* __restrict__ g, const float2* __restrict__ u,
+                                         unsigned* __restrict__ out, int64_t rows, int64_t cols2, int64_t ld_out2) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * cols2) return;
+    const int64_t r = i / cols2, c = i - r * cols2;
+    const float2 gv = g[i], uv = u[i];
+    const float x0 = gv.x / (1.0f + __expf(-gv.x)) * uv.x;
+    const float x1 = gv.y / (1.0f + __expf(-gv.y)) * uv.y;
+    const __nv_bfloat162 b = __floats2bfloat162_rn(x0, x1);
+    out[r * ld_out2 + c] = *reinterpret_cast<const unsigned*>(&b);
+}
+
+}  // namespace
+
+void nvfp4_to_bf16_slice(const void* planes, int64_t total_rows, int64_t K, int64_t row0, int64_t n_rows, uint16_t* out,
+                         void* stream) {
+    if (n_rows <= 0) return;
+    const int64_t n = n_rows * (K / 16);
+    const auto* p = static_cast<const uint8_t*>(planes);
+    const auto* s = p + bk::nvfp4p::scale_offset(total_rows, K);
+    nvfp4_to_bf16_slice_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        p, s, K, row0, n_rows, out);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("museglimmer nvfp4_to_bf16_slice: ") + cudaGetErrorString(e));
+}
+
+void swiglu_bf16_slice(const float* gate, const float* up, uint16_t* out, int64_t rows, int64_t cols, int64_t ld_out,
+                       void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    const int64_t cols2 = cols >> 1, n = rows * cols2;
+    swiglu_bf16_slice_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const float2*>(gate), reinterpret_cast<const float2*>(up),
+        reinterpret_cast<unsigned*>(out), rows, cols2, ld_out >> 1);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("museglimmer swiglu_bf16_slice: ") + cudaGetErrorString(e));
 }
 
 }  // namespace basalt::models::museglimmer

@@ -307,9 +307,16 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
 #pragma unroll
             for (int t = 0; t < NT; ++t) acc[mt][t][0] = acc[mt][t][1] = acc[mt][t][2] = acc[mt][t][3] = 0.0f;
 
-        // the activations of chunk i + 1 load while chunk i computes (NT <= 2), per-chunk (NT == 4), or per-subchunk (NT == 8)
+        // Below sm_90, load activations per subchunk so NT <= 2 keeps registers low and fits more blocks per SM.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+        constexpr bool kPerSub = true;
+        constexpr bool kAhead = false;
+        constexpr int kHoldB = 1;
+#else
+        constexpr bool kPerSub = NT > 4;
         constexpr bool kAhead = NT <= 2;
         constexpr int kHoldB = NT <= 4 ? KB : 1;
+#endif
         uint4 na[kHoldB][NT], nb[kHoldB][NT];
         auto load_x = [&](int i) {
 #pragma unroll
@@ -324,9 +331,9 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         if constexpr (kAhead) load_x(0);
         for (int i = 0; i < n; ++i, ++q) {
             issue_next();
-            if constexpr (!kAhead && NT <= 4) load_x(i);
+            if constexpr (!kAhead && !kPerSub) load_x(i);
             uint4 xa[kHoldB][NT], xb[kHoldB][NT];
-            if constexpr (NT <= 4) {
+            if constexpr (!kPerSub) {
 #pragma unroll
                 for (int b = 0; b < kHoldB; ++b)
 #pragma unroll
@@ -412,7 +419,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             a3[s] = h1[2 * s + 1];
                         }
                     }
-                    if constexpr (NT > 4) {
+                    if constexpr (kPerSub) {
 #pragma unroll
                         for (int t = 0; t < NT; ++t) {
                             const uint16_t* xp = xcol[t] + k0 + i * CH + b * 64;
@@ -420,7 +427,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             xb[0][t] = live[t] ? ld_nc16(xp + 8) : make_uint4(0, 0, 0, 0);
                         }
                     }
-                    const int bi = NT <= 4 ? b : 0;
+                    const int bi = !kPerSub ? b : 0;
 #pragma unroll
                     for (int t = 0; t < NT; ++t) {
                         const unsigned xw[8] = {xa[bi][t].x, xa[bi][t].y, xa[bi][t].z, xa[bi][t].w,

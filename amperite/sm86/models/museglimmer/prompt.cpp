@@ -25,6 +25,11 @@ namespace wg = basalt::kernels::wgemm;
 namespace bk = basalt::kernels;
 namespace fp4d = basalt::prefill::fp4_dense;
 
+void nvfp4_to_bf16_slice(const void* planes, int64_t total_rows, int64_t K, int64_t row0, int64_t n_rows, uint16_t* out,
+                         void* stream);
+void swiglu_bf16_slice(const float* gate, const float* up, uint16_t* out, int64_t rows, int64_t cols, int64_t ld_out,
+                       void* stream);
+
 struct PromptPath::Carve {
     uint8_t* base = nullptr;
     size_t at = 0;
@@ -176,21 +181,26 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
 }
 
-void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
-    bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
-    const uint16_t* wb = wb_;
-    const cublasHandle_t h = (cublasHandle_t) blas_;
+static void product_slice(const Mat& w, int64_t row0, int64_t n_rows, float* y, int64_t ld, const void* act, int rows,
+                          uint16_t* wb, void* blas, void* blas_ws, size_t ws_bytes, float* zero,
+                          MainCardBlas* main_bits, cudaStream_t st) {
+    nvfp4_to_bf16_slice(w.w, w.rows, w.K, row0, n_rows, wb, st);
+    const cublasHandle_t h = (cublasHandle_t) blas;
     cublasSetStream(h, st);
-    cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
-    if (main_bits_) {
-        if (!main_bits_->gemm(w.rows, rows, w.K, w.scale, wb, act, zero_, y, ld, blas_ws_, kBlasWorkspace, st))
+    cublasSetWorkspace(h, blas_ws, ws_bytes);
+    if (main_bits) {
+        if (!main_bits->gemm(n_rows, rows, w.K, w.scale, wb, act, zero, y, ld, blas_ws, ws_bytes, st))
             throw std::runtime_error("museglimmer prompt: the main card's cuBLAS algorithm does not run on this card");
         return;
     }
-    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) w.rows, rows, (int) w.K, w.scale, wb, CUDA_R_16BF,
-                                          (int) w.K, act, CUDA_R_16BF, (int) w.K, zero_, y, CUDA_R_32F, (int) ld,
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n_rows, rows, (int) w.K, w.scale, wb, CUDA_R_16BF,
+                                          (int) w.K, act, CUDA_R_16BF, (int) w.K, zero, y, CUDA_R_32F, (int) ld,
                                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
+}
+
+void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
+    product_slice(w, 0, w.rows, y, ld, act, rows, wb_, blas_, blas_ws_, kBlasWorkspace, zero_, main_bits_.get(), st);
 }
 
 void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
@@ -202,7 +212,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const auto attn_input = [&](int l) {
         wg::norm_pack(x_, m.layer(l).attn_norm, g.rms_eps, E, rows, a4_, nullptr, st);
     };
-    const int64_t gu_cap_rows = std::max<int64_t>(1, ((int64_t) kChunk * QG) / (2 * F));
+    const int64_t f_tile = std::max<int64_t>(128, (((QG / 2) / 128) * 128));
     if (l0 == 0) attn_input(0);
     constexpr int kSlice = 4;
     for (int l = l0; l < l1; ++l) {
@@ -230,13 +240,13 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         wg::norm_pack(x_, w.ffn_norm, g.rms_eps, E, rows, a4_, nullptr, st);
         const uint16_t* a_bf16 = static_cast<const uint16_t*>(a4_);
         uint16_t* d_bf16 = static_cast<uint16_t*>(a4d_);
-        for (int64_t r0 = 0; r0 < rows; r0 += gu_cap_rows) {
-            const int rc = (int) std::min<int64_t>(gu_cap_rows, rows - r0);
+        for (int64_t f0 = 0; f0 < F; f0 += f_tile) {
+            const int64_t fc = std::min<int64_t>(f_tile, F - f0);
             float* gbuf = qg_;
-            float* ubuf = qg_ + (size_t) rc * F;
-            product(w.gate, gbuf, F, a_bf16 + r0 * E, rc, st);
-            product(w.up, ubuf, F, a_bf16 + r0 * E, rc, st);
-            bk::swiglu_bf16(gbuf, ubuf, d_bf16 + r0 * F, rc, F, F, st);
+            float* ubuf = qg_ + (size_t) rows * fc;
+            product_slice(w.gate, f0, fc, gbuf, fc, a_bf16, rows, wb_, blas_, blas_ws_, kBlasWorkspace, zero_, main_bits_.get(), st);
+            product_slice(w.up, f0, fc, ubuf, fc, a_bf16, rows, wb_, blas_, blas_ws_, kBlasWorkspace, zero_, main_bits_.get(), st);
+            swiglu_bf16_slice(gbuf, ubuf, d_bf16 + f0, rows, fc, F, st);
         }
         product(w.down, mlp_, E, d_bf16, rows, st);
         FfnEnd fe;

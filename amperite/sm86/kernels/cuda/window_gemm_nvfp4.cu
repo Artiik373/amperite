@@ -4,7 +4,7 @@
 
 namespace basalt::kernels::wgemm::detail {
 namespace {
-constexpr int F = (int) Format::Nvfp4, CH = 256, ST = 4, MW = 1;
+constexpr int F = (int) Format::Nvfp4, CH = 256, ST = 2, MW = 1;
 }
 
 const Kernel& nvfp4() {
@@ -17,7 +17,8 @@ const Kernel& nvfp4_swiglu() {
     return k;
 }
 
-constexpr int RS_W = 128, MW_W = 2, RS_WG = 64;
+// Keep block tiles aligned with the planning kernels and ST = 2 so sm_86 fits multiple blocks per SM.
+constexpr int RS_W = 64, MW_W = 1, RS_WG = 32;
 const Kernel& nvfp4_wide(int nt) {
     static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, false>(),
                         k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, false>(),
