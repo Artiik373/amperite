@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "tools"))
 
 from gguf_reader import GGUFFile  # noqa: E402
-from model_file import ModelWriter  # noqa: E402
+from model_file import ModelFile, ModelWriter  # noqa: E402
 
 TYPE_F32 = 0
 TYPE_BF16 = 30
@@ -112,6 +112,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True, help="Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
     ap.add_argument("--drafter", default="", help="dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
+    ap.add_argument("--vision-from", default="", help="Optional existing MuseGlimmer .basalt pack to copy the v.* vision tower from")
     ap.add_argument("--out", required=True, help="Output .basalt path")
     a = ap.parse_args()
 
@@ -196,6 +197,20 @@ def main() -> int:
             }
         )
 
+    v_src = None
+    v_meta = None
+    v_sec_off = 0
+    v_mm = None
+    if a.vision_from:
+        vp = Path(a.vision_from)
+        v_src = ModelFile(str(vp))
+        v_meta = json.loads(v_src.read("meta"))
+        v_sec_off = v_src.sections["gguf"][0]
+        v_mm = np.memmap(vp, dtype=np.uint8, mode="r")
+        for k, val in v_meta["gguf_kv"].items():
+            if k.startswith("museglimmer.vision.") or k == "museglimmer.video_token_id":
+                kv[k] = val
+
     out_path = Path(a.out)
     tensors_meta: dict[str, dict] = {}
     off = 0
@@ -277,6 +292,15 @@ def main() -> int:
                 yield from emit(db + "attn_k_norm.weight", TYPE_F32, [dhd], draft.raw_bytes(sb + "attn_k_norm.weight", "F32", [dhd]).tobytes())
                 yield from emit(db + "attn_conv.base", TYPE_F32, [4 * E], draft.raw_bytes(sb + "attn_conv_base", "F32", [E, 2, 2]).tobytes())
                 yield from emit(db + "ffn_conv.base", TYPE_F32, [4 * E], draft.raw_bytes(sb + "ffn_conv_base", "F32", [E, 2, 2]).tobytes())
+
+        if v_meta is not None:
+            print("copying vision tower...")
+            for tname, tinfo in v_meta["tensors"].items():
+                if not tname.startswith("v."):
+                    continue
+                at = v_sec_off + int(tinfo["offset"])
+                nbytes = int(tinfo["bytes"])
+                yield from emit(tname, int(tinfo["type_id"]), list(tinfo["shape"]), bytes(v_mm[at : at + nbytes]))
 
     w = ModelWriter(str(out_path))
     for sname, sbytes in tok_blobs.items():
