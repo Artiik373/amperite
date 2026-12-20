@@ -83,7 +83,7 @@ jobs:
       # the toolkit this archive was built with, for release.json
       - name: Toolkit sidecar
         env:
-          CUDA: ${{ matrix.cuda_version || env.CUDA_VERSION }}
+          CUDA: ${{ env.CUDA_VERSION }}
         run: |
           mkdir meta
           printf '{"cuda_version": "%s"}\n' "$CUDA" > "meta/${{ matrix.platform }}.json"

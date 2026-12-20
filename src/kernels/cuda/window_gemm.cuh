@@ -267,8 +267,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     };
     if constexpr (TM) {
         if (threadIdx.x == 0) {
-#pragma unroll
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll
             for (int j = 0; j < ST; ++j) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(smem_u32(&full[j])) : "memory");
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 #endif
