@@ -2,7 +2,7 @@
 
 # Amperite
 
-**High-throughput MoE inference for NVIDIA Ampere (`sm_86`) — forked from [Basalt](https://github.com/jesdga95/basalt).**
+**High-throughput local inference for NVIDIA Ampere (`sm_86`) — forked from [Basalt](https://github.com/jesdga95/basalt).**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![CUDA 13](https://img.shields.io/badge/CUDA-13-76b900?style=flat-square&logo=nvidia&logoColor=white)
@@ -26,12 +26,12 @@
 ---
 
 > [!NOTE]
-> **Active development.** Targets NVIDIA Ampere `sm_86` exclusively (RTX 3060–3090 Ti, RTX A2000–A6000; other cards are refused). See [Ampere precision & validation](docs/precision/ampere.md) for current parity status.
+> **Active development (synced with Basalt `0.10.0`).** Targets NVIDIA Ampere `sm_86` exclusively (RTX 3060–3090 Ti, RTX A2000–A6000; other cards are refused). See [Ampere precision & validation](docs/precision/ampere.md) for current parity status and measured dev numbers.
 
 ### Why Amperite?
 
-- **Runs massive MoE models on one 24 GB card** — hot experts stay resident in VRAM; cold experts stream from page-locked RAM or a second peer GPU.
-- **Tuned for `sm_86` silicon** — Hopper/Blackwell TMA & cluster kernels ported to `cp.async.cg`, 2-producer-warp INT8/Q8 MMA, MXFP8 prefill, EXL3 & MS trellis weights, and `sm_86` decode overlays.
+- **Runs massive MoE & dense models on one 24 GB card** — hot experts stay resident in VRAM; cold experts stream from page-locked RAM or a second peer GPU.
+- **Tuned for `sm_86` silicon** — Hopper/Blackwell TMA & cluster kernels ported to `cp.async.cg`, 2-producer-warp INT8/Q8 MMA, MXFP8 prefill, EXL3 & MS trellis weights, exact-scale NVFP4 `window_gemm` (`f16` `mma_acc32` + `staged_x`, opt-in `W4A8` `dp4a`/`imma`), INT8 Muse Glimmer prefill with double-buffered async `I8` prompt attention, and `sm_86` decode overlays.
 - **Drop-in `.basalt` compatible** — reads upstream Basalt packs unchanged and serves **OpenAI** + **Anthropic** APIs with a built-in web UI.
 - **Thin overlay architecture** — Ampere twins live in [`amperite/`](amperite/README.md) so upstream Basalt updates merge cleanly.
 
@@ -64,38 +64,51 @@ Create `basalt_config.json` and launch:
 bin/basalt serve --config basalt_config.json
 ```
 
-<sub>Windows: run the two `cmake` commands from an x64 VS 2022 prompt (<a href="docs/platforms.md#building-on-windows">guide</a>). Build a subset of models with <code>-DBASALT_MODELS="qwen4exp;inkling2"</code> (<a href="docs/building.md#building-only-some-models">details</a>). Multi-GPU peer experts: <code>"gpu": "0,1", "gpu-mode": "peer"</code> (<a href="docs/configuration/gpus.md">GPUs</a>).</sub>
+<sub>Windows: run the two `cmake` commands from an x64 VS 2022 prompt (<a href="docs/platforms.md#building-on-windows">guide</a>). Build a subset of models with <code>-DBASALT_MODELS="qwen4exp;museglimmer"</code> (<a href="docs/building.md#building-only-some-models">details</a>). Multi-GPU peer experts: <code>"gpu": "0,1", "gpu-mode": "peer"</code> (<a href="docs/configuration/gpus.md">GPUs</a>).</sub>
+
+### Useful `sm_86` environment switches
+
+| Variable | Effect |
+| :--- | :--- |
+| `BASALT_NVFP4_W4A8=1` | Opt-in exact-scale W4A8 NVFP4 decode (`dp4a` at `T=1`, `m16n8k32.s8` at `T=2..16`; symmetric per-row `int8` activations). |
+| `BASALT_MG_PREFILL_F16=1` | Force `CUBLAS_COMPUTE_16F` instead of the default INT8 `cublasGemmEx` (`i8 -> i32`) path on single-card Muse Glimmer prefill. |
+| `BASALT_MXFP8_F16_ACC=1` | Opt-in FP16-accumulating MXFP8 prefill MMA (fails strict `moe_mxfp8_test`; leave off for full accuracy). |
 
 ---
 
 ## Models
 
-| Model | Target | Drafter | Pack | Docs |
-| :--- | :--- | :--- | :--- | :--- |
-| **Qwen4-35B-A3B** | `qwen4exp` | DFlash 2, MTP | Local convert ([pack](docs/models/qwen4-35b-a3b.md#pack)) · NVFP4 / EXL3 / MS | [Guide](docs/models/qwen4-35b-a3b.md) |
-| **Qwen3.8-Flash-Next** | `qwen4exp` | MTP | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [Guide](docs/models/qwen38-flash-next.md) |
-| **Hy4-flash** | `hy4flash`, `hy4` | DFly2 | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) | [Guide](docs/models/hy4-flash.md) |
-| **Inkling 2 Mini** | `inkling2` | DSpark | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [Guide](docs/models/inkling2.md) |
-| **ERNIE-5.5-Flash** | `ernie55` | DSpark | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) | [Guide](docs/models/ernie55.md) |
-| **GLM-5.3-Flash** | `glm5next` | next-n | From GGUF ([pack](docs/models/glm-5-3-flash.md#pack)) | [Guide](docs/models/glm-5-3-flash.md) |
-| **GigaChat4-37B-A4B** | `gigachat4` | MTP | Converter in tree *(WIP)* | [Status](docs/models/gigachat4.md) |
+| Model | Target | Type | Drafter | Pack | Docs |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Qwen4-35B-A3B** | `qwen4exp` | MoE | DFlash 2, MTP | Local convert · NVFP4 / EXL3 / MS | [Guide](docs/models/qwen4-35b-a3b.md) |
+| **Qwen3.8-Flash-Next** | `qwen4exp` | MoE | MTP | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [Guide](docs/models/qwen38-flash-next.md) |
+| **Qwen3.6-35B-A3B** | `qwen35moe` | MoE | MTP | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) | [Guide](docs/models/qwen36-35b-a3b.md) |
+| **Muse Glimmer 1.5** | `museglimmer` | Dense 30B | DFlash 2 | [Hugging Face](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt) | [Guide](docs/models/museglimmer.md) |
+| **Hy4-flash** | `hy4flash` | MoE | DFly2 | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) | [Guide](docs/models/hy4-flash.md) |
+| **Inkling 2 Mini** | `inkling2` | MoE | DSpark | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [Guide](docs/models/inkling2.md) |
+| **ERNIE-5.5-Flash** | `ernie55` | MoE | DSpark | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) | [Guide](docs/models/ernie55.md) |
+| **Gemma 4** (12B/26B/31B) | `gemma4` | Dense / MoE | Assistant | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt) | [Guide](docs/models/gemma4.md) |
+| **GLM-5.3-Flash** | `glm5next` | MoE | next-n | From GGUF ([pack](docs/models/glm-5-3-flash.md#pack)) | [Guide](docs/models/glm-5-3-flash.md) |
+| **Mistral 5 Nano** *(WIP)* | `mistral5` | MoE | MTP | [Hugging Face](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) | [Guide](docs/models/mistral5.md) |
+| **GigaChat4-37B-A4B** *(WIP)* | `gigachat4` | MoE | MTP | Converter in tree | [Status](docs/models/gigachat4.md) |
 
-<sub>ERNIE-5.5-Flash and GLM-5.3-Flash build for `sm_86` but are not yet benchmarked on Ampere. Full matrix: <a href="docs/models/index.md">docs/models</a>.</sub>
+<sub>`deepseek41` and `qwen35` (sm_120-only paths) are intentionally excluded on `sm_86`. Full matrix: <a href="docs/models/index.md">docs/models</a>.</sub>
 
 ---
 
 ## Benchmarks
 
-Single **RTX 3090 (24 GB)**, `basalt-bench`, `expert-cache: auto`, remaining experts in page-locked RAM:
+Single **RTX 3090 (24 GB)**. MoE runs are `basalt-bench` (`expert-cache: auto`, remaining experts in page-locked RAM); Muse Glimmer numbers are development runs via `bin/basalt --tokens-file` (`--kv int8`).
 
-| Model & Pack | Power | Prefill 16k | Conv | Struct | Prose |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **Qwen4-35B-A3B** NVFP4, MTP, `int8` KV | 350 W | 4,593 t/s | 206 tok/s | 272 tok/s | 205 tok/s |
-| **Inkling 2 Mini** NVFP4-MX8, DSpark | 350 W | 4,282 t/s | 135 tok/s | 289 tok/s | 115 tok/s |
-| **Qwen3.8-Flash-Next** UD-IQ3_XXS, MTP, `int8` KV | 350 W | 1,178 t/s | 54 tok/s | 148 tok/s | 87 tok/s |
-| **Hy4-flash** AD-IQ2_S-IQ2_XXS, DFly2 | 304 W | 1,377 t/s | 50 tok/s | 81 tok/s | 46 tok/s |
+| Model & Pack | Power | Prefill | Decode |
+| :--- | ---: | ---: | ---: |
+| **Qwen4-35B-A3B** NVFP4, MTP, `int8` KV | 350 W | 4,593 t/s (16k) | Conv 206 · Struct 272 · Prose 205 tok/s |
+| **Inkling 2 Mini** NVFP4-MX8, DSpark | 350 W | 4,282 t/s (16k) | Conv 135 · Struct 289 · Prose 115 tok/s |
+| **Qwen3.8-Flash-Next** UD-IQ3_XXS, MTP, `int8` KV | 350 W | 1,178 t/s (16k) | Conv 54 · Struct 148 · Prose 87 tok/s |
+| **Hy4-flash** AD-IQ2_S-IQ2_XXS, DFly2 | 304 W | 1,377 t/s (16k) | Conv 50 · Struct 81 · Prose 46 tok/s |
+| **Muse Glimmer 1.5** 30B NVFP4, DFlash 2, `int8` KV *(dev, `BASALT_NVFP4_W4A8=1`)* | 290.5 W | 2,708 t/s (2k) · 2,337 t/s (16.5k) | 45–48 tok/s (`--spec 0`) · 75–82 tok/s (`--spec 8`) |
 
-<sub>Note: Numbers in Basalt's model/precision pages outside <code>ampere.md</code> and <code>qwen4-35b-a3b.md</code> are upstream Blackwell runs.</sub>
+<sub>Numbers in upstream model/precision pages outside <code>ampere.md</code> and <code>qwen4-35b-a3b.md</code> are Blackwell runs.</sub>
 
 ---
 
@@ -111,7 +124,7 @@ Amperite keeps upstream Basalt files untouched wherever possible. All `sm_86` ke
 | `amperite/overlay.cmake`, `twins.cmake` | Included once from root `CMakeLists.txt`; swaps listed `src/` files for `amperite/sm86/` twins at configure time. |
 | `amperite/sm86/` | `sm_86` kernel and host twins mirroring `src/` and `include/`. Originals stay untouched. |
 | `amperite/overrides.toml` | Manifest of every twin/patch and the upstream Basalt commit it was reconciled with. |
-| `amperite/drift.py`, `sync.sh`, `setup.sh` | Automated upstream drift inspection (`--diff`, `--bump`) and `sync/upstream` merge tooling. |
+| `amperite/drift.py`, `sync.sh`, `setup.sh` | Automated upstream drift inspection (`--check`, `--diff`, `--from`, `--kind`, `--bump`) and `sync/upstream` merge tooling. |
 
 </details>
 
@@ -123,7 +136,8 @@ Trigger **Actions → upstream sync → Run workflow** (set repo secret `SYNC_TO
 ```sh
 amperite/setup.sh                   # once per clone
 git merge upstream/main             # resolve conflicts
-python3 amperite/drift.py --diff    # inspect upstream changes to overridden files
+python3 amperite/drift.py --check   # inspect drift against manifest
+python3 amperite/drift.py --diff    # diff upstream changes to overridden files
 python3 amperite/drift.py --bump    # record the reconciled upstream commit
 ```
 
@@ -136,7 +150,7 @@ python3 amperite/drift.py --bump    # record the reconciled upstream commit
 | Topic | Links |
 | :--- | :--- |
 | **Run & configure** | [Running](docs/running.md) · [Configuration](docs/configuration/index.md) · [Examples](docs/configuration/examples.md) · [Multi-GPU](docs/configuration/gpus.md) · [Adaptive tier](docs/configuration/adaptive.md) · [Platforms](docs/platforms.md) |
-| **Models & packs** | [Model matrix](docs/models/index.md) · [`.basalt` format](docs/model-file.md) · [MS trellis](docs/ms-trellis-qwen4exp.md) · [LoopCD](docs/precision/inkling2-options.md#loopcd) |
+| **Models & packs** | [Model matrix](docs/models/index.md) · [Muse Glimmer](docs/models/museglimmer.md) · [Mistral 5](docs/models/mistral5.md) · [`.basalt` format](docs/model-file.md) · [MS trellis](docs/ms-trellis-qwen4exp.md) · [LoopCD](docs/precision/inkling2-options.md#loopcd) |
 | **Quality & port** | [Ampere validation](docs/precision/ampere.md) · [Qwen4-35B-A3B precision](docs/precision/qwen4-35b-a3b.md) · [Methodology](docs/precision/quality.md) |
 | **Develop** | [Building](docs/building.md) · [Overlay guide](amperite/README.md) · [Contributing](CONTRIBUTING.md) |
 
