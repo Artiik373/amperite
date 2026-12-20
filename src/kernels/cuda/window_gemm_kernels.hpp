@@ -24,7 +24,8 @@ template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, boo
     if constexpr (TM) k.fn_tm = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS, true>;
     else k.fn = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS>;
     k.threads = C::kThreads * CS / MW;
-    k.smem = TM ? ST * NM * (RS * C::CB + (CH / 64) * 512) + 1024 : C::kSmem;
+    k.smem = TM ? ST * NM * (RS * C::CB + (CH / 64) * 512) + 1024
+                : C::kSmem + ST * staged_x_bytes<F, CH, NT, CS, TM>();
     k.rs = RS;
     k.ch = CH;
     k.nm = NM;

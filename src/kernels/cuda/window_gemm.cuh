@@ -93,6 +93,24 @@ template <int N> __device__ __forceinline__ void cp_async(void* smem, const void
     if constexpr (N == 16) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
     else asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s), "l"(gmem), "n"(N));
 }
+__device__ __forceinline__ void cp_async_z16(void* smem, const void* gmem, bool valid) {
+    const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
+    const unsigned n = valid ? 16u : 0u;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(s), "l"(gmem), "r"(n));
+}
+// Stage NVFP4 activation rows inside each shared-memory chunk on pre-sm_90 targets to avoid L1/TEX contention.
+template <int F, int CH, int NT, int CS, bool TM>
+__host__ __device__ constexpr bool use_staged_x() {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 900
+    return !TM && F == (int) Format::Nvfp4 && CS == 1 && NT <= 2;
+#else
+    return false;
+#endif
+}
+template <int F, int CH, int NT, int CS, bool TM>
+__host__ __device__ constexpr int staged_x_bytes() {
+    return use_staged_x<F, CH, NT, CS, TM>() ? (NT * 8 * CS * CH * 2) : 0;
+}
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_wait(unsigned long long* b, unsigned parity) {
@@ -144,6 +162,17 @@ __device__ __forceinline__ void mma(float (&d)[4], unsigned a0, unsigned a1, uns
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+__device__ __forceinline__ void mma_f16_acc32(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                              unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+                 "{%0, %1, %2, %3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ unsigned bf16x2_to_f16x2(unsigned b) {
+    const __half2 h = __floats2half2_rn(__uint_as_float(b << 16), __uint_as_float(b & 0xFFFF0000u));
+    return *reinterpret_cast<const unsigned*>(&h);
+}
 // two int8 (the low 16 bits of x, the low byte the lower half) as bf16x2, exact
 __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
     const float f0 = __int_as_float(0x4B000000 | ((x ^ 0x80u) & 0xffu)) - 8388736.0f;
@@ -175,7 +204,9 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     constexpr int KB = CH / 64;                       // 64-value blocks per chunk
     static_assert(!TM || (F == (int) Format::Nvfp4 && RS % 32 == 0 && RS <= 128), "window gemm: tensor-copied stages");
     constexpr int MBP = RS * C::CB + (TM ? KB * 512 : C::SB);   // a matrix's bytes in a stage (TM: whole 128-row scale lines)
-    constexpr int kStage = NM * MBP;
+    constexpr bool kStagedX = use_staged_x<F, CH, NT, CS, TM>();
+    constexpr int kXB = staged_x_bytes<F, CH, NT, CS, TM>();
+    constexpr int kStage = NM * MBP + kXB;
     __shared__ unsigned long long full[TM ? ST : 1];   // TM: a stage's copies have landed
     constexpr int kWarpsPerM = RS / (16 * MW);        // warps per matrix
     constexpr int kThreads = 32 * NM * kWarpsPerM * CS;
@@ -183,7 +214,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     // TM: the tensor copies' 128-byte swizzle needs stages on 1024-byte boundaries (the allowance has room for the shift)
     uint8_t* const smem = TM ? (uint8_t*) (((uintptr_t) smem_raw + 1023) & ~(uintptr_t) 1023) : smem_raw;
     __shared__ int last;
-    __shared__ float xchg[NM == 2 ? RS * kRows : 1];   // SwiGLU: the up rows for the gate warps
+    constexpr int kXchgCols = NT * 8 * CS;
+    __shared__ float xchg[NM == 2 ? RS * kXchgCols : 1];   // SwiGLU: the up rows for the gate warps
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
     // an item of the grid is (row tile, K slice, row group), the group fastest: the blocks that run together read the
     // same weights, so a call of several groups reads each weight tile once from memory
@@ -200,6 +232,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     };
     auto chunks_of = [&](int item) { return min(a.cps, a.nchunks - ((item / groups) % ks) * a.cps); };
     auto issue = [&](int item, int i, int stage) {
+        const int grp = item % groups;
         item /= groups;
         const int tile = item / ks, mi = matrix_of(tile);
         const int64_t row0 = (int64_t) (tile - a.tile0[mi]) * RS;
@@ -249,6 +282,17 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                     }
                 }
             }
+            if constexpr (kStagedX) {
+                uint16_t* xs = reinterpret_cast<uint16_t*>(st + NM * MBP);
+                const int T_grp = min(kRows, a.T - grp * kRows), c0_grp = grp * kRows;
+                constexpr int kXCols = NT * 8 * CS, kXV = CH / 8;
+                for (int idx = threadIdx.x; idx < kXCols * kXV; idx += kThreads) {
+                    const int tt = idx / kXV, c8 = idx - tt * kXV;
+                    const bool ok = tt < T_grp;
+                    cp_async_z16(xs + tt * CH + c8 * 8,
+                                 a.act + (int64_t) (c0_grp + (ok ? tt : 0)) * a.K + kc * CH + c8 * 8, ok);
+                }
+            }
         }
     };
     int iss_item = blockIdx.x, iss_c = 0, iss_q = 0;
@@ -291,12 +335,14 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         const int grp = item % groups, wi = item / groups;
         const int tile = wi / ks, slice = wi % ks, mi = matrix_of(tile);
         const int T = min(kRows, a.T - grp * kRows), c0 = grp * kRows;   // the group's rows and its first row
-        bool live[NT];
-        const uint16_t* xcol[NT];
+        bool live[kStagedX ? 1 : NT];
+        const uint16_t* xcol[kStagedX ? 1 : NT];
+        if constexpr (!kStagedX) {
 #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            live[t] = ct0 + t * 8 + g < T;
-            xcol[t] = a.act + (int64_t) (c0 + ct0 + t * 8 + g) * a.K + 16 * c;
+            for (int t = 0; t < NT; ++t) {
+                live[t] = ct0 + t * 8 + g < T;
+                xcol[t] = a.act + (int64_t) (c0 + ct0 + t * 8 + g) * a.K + 16 * c;
+            }
         }
         const int64_t row0 = (int64_t) (tile - a.tile0[mi]) * RS;
         const int n = chunks_of(item);
@@ -348,7 +394,9 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                 cp_wait<ST - 1>();
                 __syncthreads();
             }
-            const uint8_t* sm = smem + (q % ST) * kStage + wm * MBP;
+            const uint8_t* st_base = smem + (q % ST) * kStage;
+            const uint8_t* sm = st_base + wm * MBP;
+            const uint16_t* xs_base = kStagedX ? reinterpret_cast<const uint16_t*>(st_base + NM * MBP) : nullptr;
 #pragma unroll
             for (int mt = 0; mt < MW; ++mt) {
                 const int r0l = (rw * MW + mt) * 16 + g, r1l = r0l + 8;
@@ -405,6 +453,75 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             s0 = ss[(r0l & 31) * C::kScalePiece + (r0l >> 5) * 4 + c];
                             s1 = ss[(r1l & 31) * C::kScalePiece + (r1l >> 5) * 4 + c];
                         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+                        // Decode E2M1 -> fp16 and multiply by exact E4M3 * 2^-8 so each lane carries its own scale into
+                        // the f32-accumulate fp16 MMA without fp16 overflow, then rescale by 256 in fp32.
+                        auto e4m3_f16x2_d256 = [](unsigned b) -> __half2 {
+                            const unsigned h = ((b & 0x7Fu) << 7) | ((b & 0x80u) << 8);
+                            const unsigned p = h | (h << 16);
+                            return *reinterpret_cast<const __half2*>(&p);
+                        };
+                        const __half2 sc0 = e4m3_f16x2_d256(s0), sc1 = e4m3_f16x2_d256(s1);
+                        unsigned h0[8], h1[8];
+                        e2m1x8_f16x2(w0.x, *reinterpret_cast<unsigned(*)[4]>(h0));
+                        e2m1x8_f16x2(w0.y, *reinterpret_cast<unsigned(*)[4]>(h0 + 4));
+                        e2m1x8_f16x2(w1.x, *reinterpret_cast<unsigned(*)[4]>(h1));
+                        e2m1x8_f16x2(w1.y, *reinterpret_cast<unsigned(*)[4]>(h1 + 4));
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const __half2 a = __hmul2(*reinterpret_cast<const __half2*>(&h0[j]), sc0);
+                            const __half2 b2 = __hmul2(*reinterpret_cast<const __half2*>(&h1[j]), sc1);
+                            h0[j] = *reinterpret_cast<const unsigned*>(&a);
+                            h1[j] = *reinterpret_cast<const unsigned*>(&b2);
+                        }
+                        if constexpr (kStagedX) {
+#pragma unroll
+                            for (int t = 0; t < NT; ++t) {
+                                const uint16_t* xp = xs_base + (ct0 + t * 8 + g) * CH + b * 64 + 16 * c;
+                                const uint4 xv_a = *reinterpret_cast<const uint4*>(xp);
+                                const uint4 xv_b = *reinterpret_cast<const uint4*>(xp + 8);
+                                const unsigned xw[8] = {bf16x2_to_f16x2(xv_a.x), bf16x2_to_f16x2(xv_a.y),
+                                                        bf16x2_to_f16x2(xv_a.z), bf16x2_to_f16x2(xv_a.w),
+                                                        bf16x2_to_f16x2(xv_b.x), bf16x2_to_f16x2(xv_b.y),
+                                                        bf16x2_to_f16x2(xv_b.z), bf16x2_to_f16x2(xv_b.w)};
+                                float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                                for (int s = 0; s < 4; ++s)
+                                    mma_f16_acc32(d, h0[2 * s], h1[2 * s], h0[2 * s + 1], h1[2 * s + 1], xw[2 * s],
+                                                  xw[2 * s + 1]);
+                                acc[mt][t][0] = fmaf(d[0], 256.0f, acc[mt][t][0]);
+                                acc[mt][t][1] = fmaf(d[1], 256.0f, acc[mt][t][1]);
+                                acc[mt][t][2] = fmaf(d[2], 256.0f, acc[mt][t][2]);
+                                acc[mt][t][3] = fmaf(d[3], 256.0f, acc[mt][t][3]);
+                            }
+                            continue;
+                        }
+                        if constexpr (kPerSub) {
+#pragma unroll
+                            for (int t = 0; t < NT; ++t) {
+                                const uint16_t* xp = xcol[t] + k0 + i * CH + b * 64;
+                                xa[0][t] = live[t] ? ld_nc16(xp) : make_uint4(0, 0, 0, 0);
+                                xb[0][t] = live[t] ? ld_nc16(xp + 8) : make_uint4(0, 0, 0, 0);
+                            }
+                        }
+                        const int bi = !kPerSub ? b : 0;
+#pragma unroll
+                        for (int t = 0; t < NT; ++t) {
+                            const unsigned xw[8] = {bf16x2_to_f16x2(xa[bi][t].x), bf16x2_to_f16x2(xa[bi][t].y),
+                                                    bf16x2_to_f16x2(xa[bi][t].z), bf16x2_to_f16x2(xa[bi][t].w),
+                                                    bf16x2_to_f16x2(xb[bi][t].x), bf16x2_to_f16x2(xb[bi][t].y),
+                                                    bf16x2_to_f16x2(xb[bi][t].z), bf16x2_to_f16x2(xb[bi][t].w)};
+                            float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                            for (int s = 0; s < 4; ++s)
+                                mma_f16_acc32(d, h0[2 * s], h1[2 * s], h0[2 * s + 1], h1[2 * s + 1], xw[2 * s], xw[2 * s + 1]);
+                            acc[mt][t][0] = fmaf(d[0], 256.0f, acc[mt][t][0]);
+                            acc[mt][t][1] = fmaf(d[1], 256.0f, acc[mt][t][1]);
+                            acc[mt][t][2] = fmaf(d[2], 256.0f, acc[mt][t][2]);
+                            acc[mt][t][3] = fmaf(d[3], 256.0f, acc[mt][t][3]);
+                        }
+                        continue;
+#else
                         const unsigned sc0 = e4m3x2_bf16x2(s0 | (s0 << 8)), sc1 = e4m3x2_bf16x2(s1 | (s1 << 8));
                         unsigned h0[8], h1[8];
                         e2m1x8_bf16x2_scaled(w0.x, sc0, *reinterpret_cast<unsigned(*)[4]>(h0));
@@ -418,6 +535,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             a2[s] = h0[2 * s + 1];
                             a3[s] = h1[2 * s + 1];
                         }
+#endif
                     }
                     if constexpr (kPerSub) {
 #pragma unroll
@@ -504,7 +622,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         for (int j = 0; j < 4; ++j) {
                             const int col = ct0 + t * 8 + 2 * c + (j & 1);
                             const int rl = (rw * MW + mt) * 16 + g + 8 * (j >> 1);
-                            if (col < T) xchg[rl * kRows + col] = acc[mt][t][j] * su;
+                            if (col < T) xchg[rl * kXchgCols + col] = acc[mt][t][j] * su;
                         }
             __syncthreads();
             if (wm == 0)
@@ -517,7 +635,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             const int col = ct0 + t * 8 + 2 * c + (j & 1);
                             const int rl = (rw * MW + mt) * 16 + g + 8 * (j >> 1);
                             if (col >= T || row0 + rl >= rows) continue;
-                            const float gv = acc[mt][t][j] * sg, uv = xchg[rl * kRows + col];
+                            const float gv = acc[mt][t][j] * sg, uv = xchg[rl * kXchgCols + col];
                             const float hv = gv / (1.0f + expf(-gv)) * uv;
                             const int64_t cg = c0 + col;
                             if (a.y[0]) a.y[0][cg * a.ld_y[0] + row0 + rl] = hv;

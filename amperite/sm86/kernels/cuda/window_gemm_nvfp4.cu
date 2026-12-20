@@ -1,6 +1,7 @@
 // amperite/sm86/kernels/cuda/window_gemm_nvfp4.cu - sm_86 twin of src/kernels/cuda/window_gemm_nvfp4.cu.
 // Uses cp.async staging (TM = false) with software E2M1 -> BF16 decode and m16n8k16 tensor cores on Ampere.
 #include "window_gemm_kernels.hpp"
+#include "w4a8_nvfp4_sm86.cuh"
 
 namespace basalt::kernels::wgemm::detail {
 namespace {

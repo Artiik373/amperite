@@ -32,12 +32,25 @@ __device__ __forceinline__ unsigned bf16x2_mul_rn(unsigned a, unsigned b) {
     return d;
 }
 
-/// one E4M3 byte as bf16 bits (exact; NaN as the canonical bf16 NaN)
+/// one E4M3 byte as bf16 bits (exact; NaN as the canonical bf16 NaN), branchless on sm_86
 __device__ __forceinline__ unsigned e4m3_bf16_soft(unsigned b) {
-    const unsigned s = (b & 0x80u) << 8, e = (b >> 3) & 15u, m = b & 7u;
-    if (e == 15u && m == 7u) return 0x7FFFu;
-    if (e) return s | ((e + 120u) << 7) | (m << 4);
-    return s | (__float_as_uint((float) m * 0x1p-9f) >> 16);
+    const unsigned s = (b & 0x80u) << 8;
+    const unsigned mag = b & 0x7Fu;
+    const unsigned h = ((mag << 7) & 0x3F80u);
+    const float f = __half2float(*reinterpret_cast<const __half*>(&h)) * 256.0f;
+    const unsigned norm = s | (__float_as_uint(f) >> 16);
+    return (mag == 0x7Fu) ? 0x7FFFu : norm;
+}
+
+/// four bytes of E2M1 pairs -> 4x f16x2 (exact, zero lo byte, single prmt per 4 values)
+__device__ __forceinline__ void e2m1x8_f16x2(unsigned w, unsigned (&h)[4]) {
+    const unsigned idx = w & 0x77777777u;
+    const unsigned hi0 = __byte_perm(0x3E3C3800u, 0x46444240u, idx);
+    const unsigned hi1 = __byte_perm(0x3E3C3800u, 0x46444240u, idx >> 16);
+    h[0] = ((hi0 & 0x000000FFu) << 8) | ((hi0 & 0x0000FF00u) << 16) | ((w << 12) & 0x8000u) | ((w << 24) & 0x80000000u);
+    h[1] = ((hi0 & 0x00FF0000u) >> 8) | (hi0 & 0xFF000000u)         | ((w << 4)  & 0x8000u) | ((w << 16) & 0x80000000u);
+    h[2] = ((hi1 & 0x000000FFu) << 8) | ((hi1 & 0x0000FF00u) << 16) | ((w >> 4)  & 0x8000u) | ((w << 8)  & 0x80000000u);
+    h[3] = ((hi1 & 0x00FF0000u) >> 8) | (hi1 & 0xFF000000u)         | ((w >> 12) & 0x8000u) | (w         & 0x80000000u);
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte .x) as fp32, exact

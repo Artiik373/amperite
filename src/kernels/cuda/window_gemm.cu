@@ -2,11 +2,15 @@
 // dispatch to the kernel instantiations (window_gemm_f8.cu, window_gemm_nvfp4.cu).
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "window_gemm_kernels.hpp"
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 900
+#include "basalt/kernels/w4a8_nvfp4_sm86.hpp"
+#endif
 
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <cstdlib>
 #include <cstring>
 
 #include <algorithm>
@@ -446,6 +450,16 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
 
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 900
+    static const bool kW4a8 = [] {
+        const char* v = std::getenv("BASALT_NVFP4_W4A8");
+        return v && v[0] == '1';
+    }();
+    if (kW4a8 && c.fmt == Format::Nvfp4 && detail::w4a8_nvfp4_gemm(c, (const uint16_t*) act, T, stream)) {
+        check("window gemm w4a8");
+        return;
+    }
+#endif
     const int groups = (T + kRows - 1) / kRows;
     if (groups > 1 && c.fmt == Format::F8) {   // FP8 slices K inside a block: its row groups run as calls of their own
         for (int r0 = 0; r0 < T; r0 += kRows) {
