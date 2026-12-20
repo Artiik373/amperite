@@ -111,5 +111,12 @@ target_link_libraries(q4u_parity PRIVATE window_gemm ${_gpu_runtime_target})
 basalt_gpu_test(NAME q4u_parity COMMAND q4u_parity)
 set_tests_properties(q4u_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
 
+# Q4_U (type 50) routed experts: grouped GPU kernel, CPU rows and prompt dequant parity + decode microbench
+add_executable(q4u_expert_parity ${_amp_tests}/kernels/q4u_expert_parity.cpp)
+target_include_directories(q4u_expert_parity PRIVATE ${AMPERITE_ROOT}/sm86/include ${_gpu_include_directories})
+target_link_libraries(q4u_expert_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+basalt_gpu_test(NAME q4u_expert_parity COMMAND q4u_expert_parity)
+set_tests_properties(q4u_expert_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
+
 # Mistral 5 Nano: kernels, parity test, block plan
 include(${AMPERITE_ROOT}/mistral5.cmake)

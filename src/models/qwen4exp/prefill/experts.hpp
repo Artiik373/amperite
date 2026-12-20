@@ -142,6 +142,9 @@ struct Prefill::Run::Chunk::Experts::Group {
     basalt::kernels::Fitq1Batch fq;   // fitq1_prefill.cpp
     bool fitq1_compute(size_t j, const uint8_t* blob_dev, int slot);
     void fitq1_flush();
+    basalt::kernels::Fitq1Batch q4u;
+    bool q4u_compute(size_t j, const uint8_t* blob_dev, int slot);
+    bool q4u_flush();
     const uint8_t* resident_blob(size_t j);
     bool walk();
     void wait_issued(size_t k) { experts.wait_issued(k); }

@@ -23,6 +23,7 @@ function(amperite_apply)
     target_sources(kernels PRIVATE ${AMPERITE_ROOT}/sm86/kernels/cuda/fitq_kernels.cu
                                    ${AMPERITE_ROOT}/sm86/kernels/cuda/fitq1_dense.cu
                                    ${AMPERITE_ROOT}/sm86/kernels/cuda/fitq1_expert.cu
+                                   ${AMPERITE_ROOT}/sm86/kernels/cuda/q4u_experts_sm86.cu
                                    ${AMPERITE_ROOT}/sm86/kernels/cuda/hc_mean.cu)
     set_source_files_properties(${AMPERITE_ROOT}/sm86/kernels/cuda/fitq_kernels.cu
       DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>")

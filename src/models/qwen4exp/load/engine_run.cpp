@@ -400,6 +400,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                               basalt::ggml_type_name((uint32_t) f.d_type));
                 return fatal_start_error(msg);
             }
+            if ((o.peer_device >= 1 || split_mode) && f.gu_type == 50) {   // peer or split
+                char msg[224];
+                std::snprintf(msg, sizeof msg, "layer %lld's experts are Q4_U (type 50): they run on one GPU only "
+                                               "(not with peer or split)", (long long) l);
+                return fatal_start_error(msg);
+            }
             if (split_mode && f.gu_type == 46) {   // peer mode covers decode; layer split still requires one GPU
                 char msg[224];
                 std::snprintf(msg, sizeof msg, "layer %lld's experts are MXFP8: layer split runs on one GPU only "
@@ -440,6 +446,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                          mx8 ? (tail ? "device-planned tail + tensor-core tiles" : "tensor-core tiles")
                              : tail ? "device-planned tail + grouped kernels" : "grouped kernels",
                          mx8 ? "MXFP8 tensor cores"
+                         : f.gu_type == 50 && f.up_type == 50 && f.d_type == 50 ? "Q4_U prompt MMA"
                          : f.ms_k ? "MMQ on Q8_0 copies"
                          : basalt::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) && basalt::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&
                                  basalt::prefill::mmq::fits(f.d_type, f.n_embd)

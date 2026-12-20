@@ -261,9 +261,132 @@ void mx8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* h
 
 }  // namespace
 
+// Q4_U (type 50) uniform INT4 matrices: [rows x K/256] blocks of 133 bytes, tiled in 16-row mma fragments (q4u_sm86.cu).
+constexpr int kQ4UType = 50;
+constexpr int kQ4UBlockBytes = 133;
+
+bool q4u_fits(int64_t rows, int64_t K) noexcept {
+    return rows > 0 && K > 0 && rows % 16 == 0 && K % 256 == 0;
+}
+
+void q4u_decode_unit(const uint8_t* w, int64_t rows, int64_t K, int64_t row, int64_t u, float* dst) {
+    const int64_t nu = K / 256;
+    const int64_t size = rows * nu;
+    const int64_t ig = row / 16;
+    const int r = (int) (row & 15);
+    const int r_hi = r >> 3, r_lo = r & 7;
+    const uint32_t* xq = reinterpret_cast<const uint32_t*>(w);
+    const uint32_t* xd = reinterpret_cast<const uint32_t*>(w + size * 128);
+    const uint8_t* xm = w + size * 132;
+    const uint32_t dmb = xd[(ig * nu + u) * 16 + r];
+    const float d = ggml_fp16_to_fp32((ggml_fp16_t) (dmb & 0xFFFFu));
+    const float min_v = ggml_fp16_to_fp32((ggml_fp16_t) (dmb >> 16)) * (float) xm[(ig * nu + u) * 16 + r];
+    const int64_t base = (ig * nu + u) * 128;
+    for (int idx = 0; idx < 256; ++idx) {
+        const int j = idx >> 6;
+        const int off = idx & 63;
+        const int hi_nib = off >> 5;
+        const int rem = off & 31;
+        const int word = rem >> 4;
+        const int t = (rem & 15) >> 2;
+        const int b = rem & 3;
+        const uint32_t w32 = xq[(base + j * 32 + r_lo * 4 + t) * 4 + word * 2 + r_hi] ^ 0x88888888u;
+        const int q = (int) ((w32 >> (b * 8 + hi_nib * 4)) & 0xFu);
+        dst[idx] = d * (float) q - min_v;
+    }
+}
+
+void q4u_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
+                 int r1) {
+    if (nt <= 0 || r0 >= r1) return;
+    const SwiGlu glu = glu_of(f);
+    const int rows = (int) f.n_ff;
+    const int64_t K = f.n_embd;
+    const int nu = (int) (K / 256);
+    thread_local std::vector<float> g, u, buf;
+    g.assign((size_t) nt, 0.f);
+    u.assign((size_t) nt, 0.f);
+    buf.resize(256);
+    for (int r = r0; r < r1; ++r) {
+        std::fill(g.begin(), g.end(), 0.f);
+        std::fill(u.begin(), u.end(), 0.f);
+        for (int uu = 0; uu < nu; ++uu) {
+            q4u_decode_unit(blob, rows, K, r, uu, buf.data());
+            for (int t = 0; t < nt; ++t) {
+                const float* a = (const float*) act[t] + (size_t) uu * 256;
+                float s = 0.f;
+                for (int i = 0; i < 256; ++i) s += buf[(size_t) i] * a[i];
+                g[(size_t) t] += s;
+            }
+            q4u_decode_unit(blob + f.up_off, rows, K, r, uu, buf.data());
+            for (int t = 0; t < nt; ++t) {
+                const float* a = (const float*) act[t] + (size_t) uu * 256;
+                float s = 0.f;
+                for (int i = 0; i < 256; ++i) s += buf[(size_t) i] * a[i];
+                u[(size_t) t] += s;
+            }
+        }
+        for (int t = 0; t < nt; ++t) ff[t][r] = swiglu(glu, g[(size_t) t], u[(size_t) t]);
+    }
+}
+
+void q4u_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out, int r0,
+                   int r1) {
+    if (nt <= 0 || r0 >= r1) return;
+    const int rows = (int) f.n_embd;
+    const int64_t K = f.n_ff;
+    const int nu = (int) (K / 256);
+    thread_local std::vector<float> acc, buf;
+    acc.assign((size_t) nt, 0.f);
+    buf.resize(256);
+    for (int r = r0; r < r1; ++r) {
+        std::fill(acc.begin(), acc.end(), 0.f);
+        for (int uu = 0; uu < nu; ++uu) {
+            q4u_decode_unit(blob + f.down_off, rows, K, r, uu, buf.data());
+            for (int t = 0; t < nt; ++t) {
+                const float* a = (const float*) hq[t] + (size_t) uu * 256;
+                float s = 0.f;
+                for (int i = 0; i < 256; ++i) s += buf[(size_t) i] * a[i];
+                acc[(size_t) t] += s;
+            }
+        }
+        for (int t = 0; t < nt; ++t) out[t][r] = acc[(size_t) t];
+    }
+}
+
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit, int up_type) {
     if (up_type < 0) up_type = gu_type;
+    if (gu_type == kQ4UType || d_type == kQ4UType || up_type == kQ4UType) {
+        if (gu_type != kQ4UType || d_type != kQ4UType || up_type != kQ4UType) {
+            err = "native experts: a Q4_U layer needs gate, up and down of type 50";
+            return false;
+        }
+        if (!q4u_fits(n_ff, n_embd) || !q4u_fits(n_embd, n_ff)) {
+            err = "native experts: Q4_U expert geometry is not whole 16-row / 256-value blocks";
+            return false;
+        }
+        f.gu_type = f.up_type = f.d_type = kQ4UType;
+        f.gu_act = f.d_act = kNativeActF32;
+        f.n_embd = n_embd;
+        f.n_ff = f.n_ffk = n_ff;
+        f.swiglu_limit = swiglu_limit;
+        f.gate_softcap = f.up_softcap = 0.f;
+        f.gu_row = (size_t) (n_embd / 256) * kQ4UBlockBytes;
+        f.up_row = f.gu_row;
+        f.d_row = (size_t) (n_ff / 256) * kQ4UBlockBytes;
+        f.up_off = f.gu_row * (size_t) n_ff;
+        f.down_off = 2 * f.up_off;
+        f.tail = 0;
+        f.bytes = f.down_off + f.d_row * (size_t) n_embd;
+        f.act_bytes = sizeof(float) * (size_t) n_embd;
+        f.h_bytes = sizeof(float) * (size_t) n_ff;
+        if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
+            err = "native experts: activation larger than the pool's buffers";
+            return false;
+        }
+        return true;
+    }
     if (basalt::ms_tensor_type((uint32_t) gu_type) || basalt::ms_tensor_type((uint32_t) d_type) ||
         basalt::ms_tensor_type((uint32_t) up_type)) {
         const int kg = basalt::ms_bits((uint32_t) gu_type);
@@ -525,6 +648,10 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         return;
     }
     if (fitq_native_gu_rows(f, blob, act, nt, ff, r0, r1)) return;
+    if (f.gu_type == kQ4UType) {
+        q4u_gu_rows(f, blob, act, nt, ff, r0, r1);
+        return;
+    }
     if (f.relu2_cap > 0.f) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
         NativeFmt u = f;
         u.relu2_cap = 0.f;
@@ -665,6 +792,10 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         return;
     }
     if (fitq_native_down_rows(f, blob, hq, nt, out, r0, r1)) return;
+    if (f.d_type == kQ4UType) {
+        q4u_down_rows(f, blob, hq, nt, out, r0, r1);
+        return;
+    }
     if (exl3_supported(f.d_type) || stq_pair_supported(f.d_type)) {
         if (stq_pair_supported(f.d_type)) stq_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
         else exl3_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);

@@ -9,6 +9,7 @@
 #include "basalt/kernels/fitq_kernels.hpp"
 #include "basalt/kernels/fitq1_blob.hpp"
 #include "basalt/kernels/fitq1_gpu.hpp"
+#include "basalt/kernels/q4u_experts.hpp"
 #include "basalt/kernels/ms_kernels.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -193,6 +194,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 46: return (size_t) (n / 128) * sizeof(block_mxfp8);
         case 47: return (size_t) (n / 128) * sizeof(block_f8b128);
         case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
+        case q4u::kTypeQ4U: return (size_t) (n / 256) * q4u::kBlockBytes;
         default: return 0;
     }
 }
@@ -276,6 +278,14 @@ void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream)
 void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream,
                        const float* scale, int up_type) {
     if (up_type < 0) up_type = t;
+    if (t == q4u::kTypeQ4U || up_type == q4u::kTypeQ4U) {
+        if (t != q4u::kTypeQ4U || up_type != q4u::kTypeQ4U) {
+            basalt::log::error("basalt", "iq_dequant_gu_f16: Q4_U needs gate and up of type 50");
+            std::exit(1);
+        }
+        q4u::dequant_gu_f16((const uint8_t*) gate, (const uint8_t*) up, n_ff, n_embd, dst, stream);
+        return;
+    }
     if (fitq::is_fitq(t) && fitq::is_fitq(up_type)) {
         fitq_dequant_gu_f16(t, gate, up, n_ff, n_embd, dst, stream, up_type);
         return;
@@ -299,6 +309,9 @@ void native_expert_act_rows(const cpu::NativeFmt& f, const float* x, int64_t row
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) noexcept {
+    if (gu_type == q4u::kTypeQ4U || d_type == q4u::kTypeQ4U || up_type == q4u::kTypeQ4U)
+        return gu_type == q4u::kTypeQ4U && d_type == q4u::kTypeQ4U && (up_type < 0 || up_type == q4u::kTypeQ4U) &&
+               q4u::expert_fits(n_embd, n_ff);
     if (basalt::fitq1_tensor_type((uint32_t) gu_type) || basalt::fitq1_tensor_type((uint32_t) d_type))
         return basalt::fitq1_tensor_type((uint32_t) gu_type) && basalt::fitq1_tensor_type((uint32_t) d_type) &&
                (up_type < 0 || up_type == gu_type) && n_embd > 0 && n_ff > 0 && n_embd % 128 == 0 && n_ff % 128 == 0;
@@ -393,6 +406,7 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 }
 
 size_t native_expert_scratch_bytes(const NativeExpertLayout& L, int64_t cap) {
+    if (L.gu_type == q4u::kTypeQ4U) return q4u::expert_scratch_bytes(cap, L.n_embd, L.n_ff);
     if (basalt::fitq1_tensor_type((uint32_t) L.gu_type)) return fitq1_expert_scratch_bytes(cap, L.n_embd, L.n_ff);
     if (fitq::is_fitq(L.gu_type)) return fitq_expert_scratch_bytes(cap, L.n_embd, L.n_ff);
     if (exl3_family(L.gu_type)) return exl3_expert_scratch_bytes(cap, L.n_embd, L.n_ff);
@@ -621,6 +635,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
+    if (L.gu_type == q4u::kTypeQ4U) {   // x_q8_1 holds the tokens' float rows (native_expert_act_rows)
+        if (L.up_type != L.gu_type || L.d_type != L.gu_type || L.relu2_cap > 0.0f || L.gelu ||
+            L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.swiglu_limit > 0.0f) {
+            basalt::log::error("basalt", "native_expert_grouped: Q4_U supports plain SwiGLU only");
+            std::exit(1);
+        }
+        if (!q4u::grouped_experts(L.n_embd, L.n_ff, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups,
+                                  cap_entries, (const float*) x_q8_1, scratch, out, stream)) {
+            basalt::log::error("basalt", "native_expert_grouped: Q4_U bad shape or arguments");
+            std::exit(1);
+        }
+        return;
+    }
     if (basalt::fitq1_tensor_type((uint32_t) L.gu_type)) {   // x_q8_1 holds the tokens' float rows
         if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f) {
             basalt::log::error("basalt", "native_expert_grouped: FITQ1 has no GELU gate or softcap");
@@ -665,6 +692,18 @@ void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_lim
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                    const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                                    void* scratch, float* out, void* stream, int64_t grid_groups) {
+    if (L.gu_type == q4u::kTypeQ4U) {
+        if (swiglu_limit > 0.0f) {
+            basalt::log::error("basalt", "native_expert_grouped_clamped: Q4_U has no clamped SwiGLU");
+            std::exit(1);
+        }
+        if (!q4u::grouped_experts(L.n_embd, L.n_ff, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups,
+                                  cap_entries, (const float*) x_q8_1, scratch, out, stream)) {
+            basalt::log::error("basalt", "native_expert_grouped_clamped: Q4_U bad shape or arguments");
+            std::exit(1);
+        }
+        return;
+    }
     if (basalt::fitq1_tensor_type((uint32_t) L.gu_type)) {
         fitq1_expert_grouped(L.n_embd, L.n_ff, swiglu_limit, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups,
                              cap_entries, (const float*) x_q8_1, scratch, out, stream, grid_groups);

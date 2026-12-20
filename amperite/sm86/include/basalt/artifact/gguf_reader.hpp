@@ -163,6 +163,8 @@ inline const char* ggml_type_name(uint32_t t) {
         return "MS_C6";
     case 46:
         return "MXFP8";
+    case 50:
+        return "Q4_U";
     case 47:
         return "F8_B128";
     case 58:
