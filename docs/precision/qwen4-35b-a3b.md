@@ -32,6 +32,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Stage | Format |
 | --- | --- |
 | Routed experts | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): from BF16, rounded against statistics of each expert's inputs (`--expert-stats`: weighted scales and GPTQ error feedback, the published pack), else per 16 values the scale of least squared error; or the checkpoint's own codes and scales for an NVFP4 checkpoint |
+| Routed experts, Q4_U pack (`--experts-q4u`) | Affine uniform 4-bit per 256 values (fp16 scale and min, 133 B/256) in the 16-row `mma.m16n8k64` fragment layout, rounded once from BF16; decode and prompt read it directly with 12-bit 3-plane activations, CPU tier scalar rows; DFlash 2 projections Q4_U where their shapes fit |
 | Routed experts, MXFP8 pack (`--experts-mxfp8`) | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values), rounded once from BF16, the scale bringing each block's largest magnitude within 448: 2.66% relative RMS against BF16 per matrix (Q8_0 0.56%, the published NVFP4 9.2%); a least-squared-error scale search gives the same codes. Decode reads them with bf16 activations, the prompt path with MXFP8 activations |
 | Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212, 1.50 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU, fp16 dequant and fp16 GEMM on prompt |
 | Routed experts (GGUF packs) | GGUF blocks kept as stored (e.g. `IQ4_XS` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`): `q8_1` activations on the GPU grouped and device-planned decode tail kernels (`Q4_K` down covered on the tail at `2048 x 512`), fused int8 v2 prompt kernels (`IQ2`..`IQ4_XS`, `Q4_K`, `Q8_0` gate/up and `Q2_0`, `IQ4_NL`, `Q4_K`, `Q8_0` down) or MMQ, and `ggml` dot products on the CPU tier |
@@ -41,7 +42,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | n-gram table (PLE) | Q8_0 |
 | Output head, token embedding | Q8_0 |
 | MTP drafter | Q8_0 and BF16 dense; Q2_0 experts |
-| DFlash 2 drafter | q, k, v, o, gate, up, down NVFP4 (rounded at load from their Q8_0); fc and convolutions Q8_0; selector BF16 (drafts only: the target verifies every draft; the VRAM freed can move expert and KV placement) |
+| DFlash 2 drafter | q, k, v, o, gate, up, down NVFP4 (rounded at load from their Q8_0), or Q4_U on a `--drafter-q4u` pack where their shapes fit; fc and convolutions Q8_0; selector BF16 (drafts only: the target verifies every draft; the VRAM freed can move expert and KV placement) |
 | KV cache | fp16 (default), int8, or nvfp4 (rotated by a FWHT-256, then E2M1 codes with an E4M3 scale per 16 values; [KV cache](#kv-cache)); `k8v4` and `k8v5` are accepted and not measured on this model |
 
 ## Quality against BF16
@@ -184,6 +185,20 @@ The two packs above differ only in their experts' codes and scales: RadixArk's c
 conversations are written text read teacher-forced, not the model's own greedy turns, so their KLD runs higher than a
 reference of model-written streams ([Qwen3.6-35B-A3B's](qwen36-35b-a3b.md#quality-against-bf16) is one); compare the rows
 with each other, not with another model's page.
+
+## Q4_U pack
+
+`--experts-q4u 0-39` with `--drafter-q4u` packs the routed experts and the DFlash 2 projections as Q4_U (type 50):
+each 256-value block is an affine 4-bit grid (`d * q - min`, `q` 0..15) with fp16 `d` and `min`, 133 bytes per 256
+weights, stored in the 16-row `mma.m16n8k64` fragment layout. The block range is the better of least-squares refinement
+from the exact min/max and from a 2.8-sigma clipped range. Dense projections, n-gram table, head, vision tower and MTP
+drafter are the converter's usual formats.
+
+Decode and the `sm_86` prompt path read the Q4_U weights directly with 12-bit 3-plane activations on
+`mma.m16n8k64.s4.{s4|u4}`: decode groups up to eight routed entries per expert task from float rows, the prompt path
+batches up to 64 experts' FP16 rows (gate/up with SwiGLU and down in one call). Q4_U runs on one GPU only; peer and
+layer-split starts are refused. Greedy output is identical across the Q4_U drafter and window configurations and matches
+the earlier Q4_U dequant-to-FP16 prompt path; the full quality suite (KLD against BF16) has not been run yet.
 
 ## MS experts
 

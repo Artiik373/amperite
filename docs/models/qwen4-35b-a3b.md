@@ -26,6 +26,21 @@ is dequantized and rounded to NVFP4 once.
 
 EXL3 packs are converted locally from ExLlamaV3's EXL3 quants and not published: [model file](../model-file/qwen4-35b-a3b.md#qwen4-35b-a3b-exl3-pack), [precision](../precision/exl3.md).
 
+### Q4_U pack
+
+A local Q4_U pack is built in one command from the BF16 checkpoint and the DFlash 2 drafter:
+
+```sh
+python3 amperite/sm86/tools/convert/convert.py --checkpoint Qwen4-35B-A3B \
+    --experts-q4u 0-39 --drafter Qwen4-35B-A3B-Dflash2 --drafter-q4u \
+    --out Qwen4-35B-A3B-Q4U.basalt
+```
+
+The routed experts and the DFlash 2 projections are Q4_U (type 50, 133 B/256 weights, uniform affine 4-bit in the
+`mma.m16n8k64` layout); the dense projections, n-gram table, head, vision tower and MTP drafter are the converter's
+usual formats. It runs on one GPU only (`--gpu-mode peer` and `split` are refused at start). All 40 layers of experts
+fit in 15.6 GiB. [Precision](../precision/qwen4-35b-a3b.md#q4_u-pack).
+
 ### Community STQ packs
 
 STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each routed expert individually between 1.50 and 4.00 bpw directly from BF16 while keeping the published pack's `dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP and vision tower. Published on [Hugging Face](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt) ([precision](../precision/qwen4-35b-a3b.md#stq-packs)):
