@@ -97,12 +97,13 @@ struct Cfg {
     }
 };
 
-template <int kKeys>
+template <int kKeys, int kWarps = kConsumers>
 __device__ __forceinline__ void load_raw_i8(uint8_t* raw, const SegKv& kv, int n_kv, int h, int c0, int cap,
                                             int valid_cells, int tid) {
+    constexpr int kThr = kWarps * 32;
     constexpr int chunks_per_row = HD / 16;   // 8 x 16B code chunks
     constexpr int total_c = 2 * kKeys * chunks_per_row;
-    for (int i = tid; i < total_c; i += kThreads) {
+    for (int i = tid; i < total_c; i += kThr) {
         const int part = i / (kKeys * chunks_per_row);
         const int rem = i - part * (kKeys * chunks_per_row);
         const int r = rem / chunks_per_row;
@@ -118,7 +119,7 @@ __device__ __forceinline__ void load_raw_i8(uint8_t* raw, const SegKv& kv, int n
     constexpr int sc_bytes = (HD / kKvGroup) * 2;
     constexpr int total_s = 2 * kKeys;
     uint8_t* sc_dst_base = raw + 2 * kKeys * HD;
-    for (int i = tid; i < total_s; i += kThreads) {
+    for (int i = tid; i < total_s; i += kThr) {
         const int part = i / kKeys;
         const int r = i - part * kKeys;
         const int cell = c0 + r;
@@ -130,13 +131,14 @@ __device__ __forceinline__ void load_raw_i8(uint8_t* raw, const SegKv& kv, int n
     }
 }
 
-template <int kKeys>
+template <int kKeys, int kWarps = kConsumers>
 __device__ __forceinline__ void decode_raw_i8(const uint8_t* raw, __half* stage, int tid) {
+    constexpr int kThr = kWarps * 32;
     constexpr int chunks_per_row = HD / 8;
     constexpr int total = 2 * kKeys * chunks_per_row;
     const __half* sc_base = reinterpret_cast<const __half*>(raw + 2 * kKeys * HD);
     const __half2 bias = __half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480));
-    for (int i = tid; i < total; i += kThreads) {
+    for (int i = tid; i < total; i += kThr) {
         const int part = i / (kKeys * chunks_per_row);
         const int rem = i - part * (kKeys * chunks_per_row);
         const int r = rem / chunks_per_row;
@@ -159,13 +161,13 @@ __device__ __forceinline__ void decode_raw_i8(const uint8_t* raw, __half* stage,
     }
 }
 
-template <int KF, int kKeys>
+template <int KF, int kKeys, int kWarps = kConsumers>
 __device__ __forceinline__ void load_tile_direct(__half* stage, const SegKv& kv, int h, int c0, int cap,
                                                  int valid_cells, int tid) {
     // 2 parts (K, V) x kKeys rows x (HD / 8 = 16) 16-byte chunks
     constexpr int chunks_per_row = HD / 8;
     constexpr int total = 2 * kKeys * chunks_per_row;
-    for (int i = tid; i < total; i += kThreads) {
+    for (int i = tid; i < total; i += kWarps * 32) {
         const int part = i / (kKeys * chunks_per_row);
         const int rem = i - part * (kKeys * chunks_per_row);
         const int r = rem / chunks_per_row;
@@ -233,8 +235,8 @@ __device__ __forceinline__ void load_tile_convert(__half* stage, const SegKv& kv
     }
 }
 
-template <int KF, int kKeys, int kStages>
-__global__ void __launch_bounds__(kThreads, 1)
+template <int KF, int kKeys, int kStages, int kWarps = kConsumers, int kMinBlks = 1>
+__global__ void __launch_bounds__(kWarps * 32, kMinBlks)
     attn_prompt_kernel(const PromptArgs a, int rows) {
     using C = Cfg<KF, kKeys, kStages>;
     static constexpr int KS = HD / 16, NT = HD / 8, NK = kKeys / 8;
@@ -243,7 +245,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     const int G = sh.n_head / sh.n_kv, W = sh.window;
     const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, g = lane >> 2, t = lane & 3;
     const int b = blockIdx.x, n_kv = sh.n_kv, big = b < a.big, j = big ? b / n_kv : (b - a.big) / n_kv;
-    const int h = b % n_kv, top = big ? rows : a.split, per = big ? 16 * kConsumers / G : a.small;
+    const int h = b % n_kv, top = big ? rows : a.split, per = big ? 16 * kWarps / G : a.small;
     const int last = top - 1 - j * per, first = max(0, top - (j + 1) * per);
     const int P = last - first + 1;
     const int active = (P * G + 15) / 16;
@@ -298,6 +300,8 @@ __global__ void __launch_bounds__(kThreads, 1)
             }
     };
     const auto soft_pv = [&](int tile, const float (&s)[NK][4], const __half* Vt) {
+        const int tile_lo = tile * kKeys, tile_hi = tile_lo + kKeys - 1;
+        const bool need_mask = tile_lo < rlo[0] || tile_lo < rlo[1] || tile_hi > rhi[0] || tile_hi > rhi[1];
         float p[2][NK][2];
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
@@ -306,9 +310,13 @@ __global__ void __launch_bounds__(kThreads, 1)
             for (int nt = 0; nt < NK; ++nt)
 #pragma unroll
                 for (int c = 0; c < 2; ++c) {
-                    const int key = tile * kKeys + nt * 8 + 2 * t + c;
-                    const bool ok = key >= rlo[e] && key <= rhi[e];
-                    v[nt][c] = ok ? s[nt][2 * e + c] * kLog2e : -INFINITY;
+                    if (need_mask) {
+                        const int key = tile_lo + nt * 8 + 2 * t + c;
+                        const bool ok = key >= rlo[e] && key <= rhi[e];
+                        v[nt][c] = ok ? s[nt][2 * e + c] * kLog2e : -INFINITY;
+                    } else {
+                        v[nt][c] = s[nt][2 * e + c] * kLog2e;
+                    }
                     mx = fmaxf(mx, v[nt][c]);
                 }
             mx = qmax(mx);
@@ -346,12 +354,13 @@ __global__ void __launch_bounds__(kThreads, 1)
 
     if constexpr (C::kDirect) {
         const int ntiles = t1 - t0 + 1;
-        load_tile_direct<KF, kKeys>(stage_ptr(0), cache, h, cell0(t0), cap, a.valid_cells, tid);
+        load_tile_direct<KF, kKeys, kWarps>(stage_ptr(0), cache, h, cell0(t0), cap, a.valid_cells, tid);
         cp_commit();
         for (int i = 0; i < ntiles; ++i) {
             const int cur = i % kStages;
             if (i + 1 < ntiles) {
-                load_tile_direct<KF, kKeys>(stage_ptr((i + 1) % kStages), cache, h, cell0(t0 + i + 1), cap, a.valid_cells, tid);
+                load_tile_direct<KF, kKeys, kWarps>(stage_ptr((i + 1) % kStages), cache, h, cell0(t0 + i + 1), cap,
+                                                    a.valid_cells, tid);
                 cp_commit();
                 cp_wait<1>();
             } else {
@@ -370,20 +379,20 @@ __global__ void __launch_bounds__(kThreads, 1)
         const int ntiles = t1 - t0 + 1;
         uint8_t* const raw0 = sm + C::kStage;
         __half* const st = stage_ptr(0);
-        load_raw_i8<kKeys>(raw0, cache, n_kv, h, cell0(t0), cap, a.valid_cells, tid);
+        load_raw_i8<kKeys, kWarps>(raw0, cache, n_kv, h, cell0(t0), cap, a.valid_cells, tid);
         cp_commit();
         for (int i = 0; i < ntiles; ++i) {
             const int cur = i % kStages;
             if (i + 1 < ntiles) {
-                load_raw_i8<kKeys>(raw0 + ((i + 1) % kStages) * C::kRawI8Stage, cache, n_kv, h, cell0(t0 + i + 1), cap,
-                                   a.valid_cells, tid);
+                load_raw_i8<kKeys, kWarps>(raw0 + ((i + 1) % kStages) * C::kRawI8Stage, cache, n_kv, h, cell0(t0 + i + 1),
+                                           cap, a.valid_cells, tid);
                 cp_commit();
                 cp_wait<1>();
             } else {
                 cp_wait<0>();
             }
             __syncthreads();
-            decode_raw_i8<kKeys>(raw0 + cur * C::kRawI8Stage, st, tid);
+            decode_raw_i8<kKeys, kWarps>(raw0 + cur * C::kRawI8Stage, st, tid);
             __syncthreads();
             if (wp < active) {
                 float sc[NK][4] = {};
@@ -424,11 +433,12 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
 }
 
+template <int kWarps = kConsumers>
 int shape(PromptArgs& a, int rows, int G) {
     int dev = 0, sms = 1;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    const int n_kv = a.sh.n_kv, per = 16 * kConsumers / G, full = n_kv * ((rows + per - 1) / per);
+    const int n_kv = a.sh.n_kv, per = 16 * kWarps / G, full = n_kv * ((rows + per - 1) / per);
     const int big = full / sms * sms / n_kv * n_kv;
     const int covered = std::min(rows, big / n_kv * per);
     a.big = big, a.split = rows - covered;
@@ -437,10 +447,212 @@ int shape(PromptArgs& a, int rows, int G) {
     return big + n_kv * ((a.split + a.small - 1) / a.small);
 }
 
-template <int KF, int kKeys, int kStages>
+template <int kKeys, int kWarps, int kFlushTiles, int kMinBlks = 2>
+__global__ void __launch_bounds__(kWarps * 32, kMinBlks)
+    attn_prompt_i8_global_chunked_kernel(const PromptArgs a, int rows) {
+    using C = Cfg<(int) KvType::I8, kKeys, 2>;
+    static constexpr int KS = HD / 16, NT = HD / 8, NK = kKeys / 8;
+    extern __shared__ __align__(1024) uint8_t sm[];
+    const int n_head = a.sh.n_head, n_kv = a.sh.n_kv, G = n_head / n_kv;
+    const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, g = lane >> 2, t = lane & 3;
+    const int b = blockIdx.x, big = b < a.big, j = big ? b / n_kv : (b - a.big) / n_kv;
+    const int h = b % n_kv, top = big ? rows : a.split, per = big ? 16 * kWarps / G : a.small;
+    const int last = top - 1 - j * per, first = max(0, top - (j + 1) * per);
+    const int P = last - first + 1;
+    const int active = (P * G + 15) / 16;
+    const int kmax = (int) a.pos0 + last;
+    const int ntiles = kmax / kKeys + 1;
+    const int cap = (int) a.kv.cap;
+    __half* const st = reinterpret_cast<__half*>(sm);
+    uint8_t* const raw0 = sm + C::kStage;
+
+    int rhi[2] = {};
+    unsigned qf[KS][4];
+    unsigned o16[NT][2];
+    float m_w[2] = {-INFINITY, -INFINITY}, l_w[2] = {0.f, 0.f};
+    float m_g[2] = {-INFINITY, -INFINITY}, l_g[2] = {0.f, 0.f};
+    if (wp < active) {
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int rr = wp * 16 + g + 8 * e;
+            const bool ok = rr < P * G;
+            const int rrow = ok ? first + rr % P : last;
+            const int rhead = h * G + (ok ? rr / P : 0);
+            rhi[e] = (int) a.pos0 + rrow;
+#pragma unroll
+            for (int ks = 0; ks < KS; ++ks) {
+                const float2 v0 = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow * n_head + rhead) * HD + ks * 16 + 2 * t);
+                const float2 v1 = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow * n_head + rhead) * HD + ks * 16 + 2 * t + 8);
+                qf[ks][e] = h2(v0.x, v0.y);
+                qf[ks][e + 2] = h2(v1.x, v1.y);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < NT; ++i) o16[i][0] = o16[i][1] = 0u;
+    }
+
+    auto flush_merge = [&](bool first_flush, bool final_flush) {
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const float lwt = qsum(l_w[e]);
+            const int rr = wp * 16 + g + 8 * e;
+            if (rr >= P * G) continue;
+            const int rrow = first + rr % P;
+            const int rhead = h * G + rr / P;
+            const float mn = fmaxf(m_g[e], m_w[e]);
+            const float cg = (first_flush || m_g[e] == -INFINITY) ? 0.f : ex2(m_g[e] - mn);
+            const float cw = (m_w[e] == -INFINITY) ? 0.f : ex2(m_w[e] - mn);
+            const float l_new = l_g[e] * cg + lwt * cw;
+            const float inv = l_new > 0.f ? (1.0f / l_new) : 0.f;
+            const float ag = (l_g[e] * cg) * inv;
+            const float aw = cw * inv;
+            float* op = a.out + ((size_t) rrow * n_head + rhead) * HD + 2 * t;
+            const float* gt = final_flush ? (a.gate + (size_t) rrow * a.ld_gate + (size_t) rhead * HD + 2 * t) : nullptr;
+#pragma unroll
+            for (int dt = 0; dt < NT; ++dt) {
+                const float2 ov = __half22float2(*reinterpret_cast<const __half2*>(&o16[dt][e]));
+                float r0, r1;
+                if (first_flush) {
+                    r0 = ov.x * aw;
+                    r1 = ov.y * aw;
+                } else {
+                    const float2 prev = *reinterpret_cast<const float2*>(op + dt * 8);
+                    r0 = prev.x * ag + ov.x * aw;
+                    r1 = prev.y * ag + ov.y * aw;
+                }
+                if (final_flush) {
+                    const float2 gv = *reinterpret_cast<const float2*>(gt + dt * 8);
+                    r0 *= 1.0f / (1.0f + expf(-gv.x));
+                    r1 *= 1.0f / (1.0f + expf(-gv.y));
+                }
+                *reinterpret_cast<float2*>(op + dt * 8) = make_float2(r0, r1);
+                if (!final_flush) o16[dt][e] = 0u;
+            }
+            m_g[e] = mn;
+            l_g[e] = l_new;
+            m_w[e] = -INFINITY;
+            l_w[e] = 0.f;
+        }
+    };
+
+    bool flushed_once = false;
+    load_raw_i8<kKeys, kWarps>(raw0, a.kv, n_kv, h, 0, cap, a.valid_cells, tid);
+    cp_commit();
+    for (int i = 0; i < ntiles; ++i) {
+        const int cur = i & 1;
+        if (i + 1 < ntiles) {
+            load_raw_i8<kKeys, kWarps>(raw0 + (cur ^ 1) * C::kRawI8Stage, a.kv, n_kv, h, (i + 1) * kKeys,
+                                       cap, a.valid_cells, tid);
+            cp_commit();
+            cp_wait<1>();
+        } else {
+            cp_wait<0>();
+        }
+        __syncthreads();
+        decode_raw_i8<kKeys, kWarps>(raw0 + cur * C::kRawI8Stage, st, tid);
+        __syncthreads();
+        if (wp < active) {
+            float s[NK][4] = {};
+#pragma unroll
+            for (int kb = 0; kb < kKeys / 16; ++kb)
+#pragma unroll
+                for (int ks = 0; ks < KS; ++ks) {
+                    unsigned b0, b1, b2, b3;
+                    ldsm4(b0, b1, b2, b3,
+                          st + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
+                    mma(s[2 * kb], qf[ks], b0, b1);
+                    mma(s[2 * kb + 1], qf[ks], b2, b3);
+                }
+            const int tile_lo = i * kKeys, tile_hi = tile_lo + kKeys - 1;
+            const bool need_mask = tile_hi > rhi[0] || tile_hi > rhi[1];
+            float p[2][NK][2];
+            float corr_e[2];
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                float mx = -INFINITY;
+#pragma unroll
+                for (int nt = 0; nt < NK; ++nt) {
+                    float v0 = s[nt][2 * e] * kLog2e, v1 = s[nt][2 * e + 1] * kLog2e;
+                    if (need_mask) {
+                        const int k0 = tile_lo + nt * 8 + 2 * t;
+                        if (k0 > rhi[e]) v0 = -INFINITY;
+                        if (k0 + 1 > rhi[e]) v1 = -INFINITY;
+                    }
+                    s[nt][2 * e] = v0;
+                    s[nt][2 * e + 1] = v1;
+                    mx = fmaxf(mx, fmaxf(v0, v1));
+                }
+                mx = qmax(mx);
+                const float mn = fmaxf(m_w[e], mx);
+                const float corr = (m_w[e] == -INFINITY || mn == -INFINITY) ? 0.f : ex2(m_w[e] - mn);
+                corr_e[e] = corr;
+                float sum = 0.f;
+#pragma unroll
+                for (int nt = 0; nt < NK; ++nt) {
+                    const float p0 = s[nt][2 * e] == -INFINITY ? 0.f : ex2(s[nt][2 * e] - mn);
+                    const float p1 = s[nt][2 * e + 1] == -INFINITY ? 0.f : ex2(s[nt][2 * e + 1] - mn);
+                    p[e][nt][0] = p0;
+                    p[e][nt][1] = p1;
+                    sum += p0 + p1;
+                }
+                l_w[e] = l_w[e] * corr + sum;
+                m_w[e] = mn;
+            }
+            const __half2 c0 = __float2half2_rn(corr_e[0]), c1 = __float2half2_rn(corr_e[1]);
+#pragma unroll
+            for (int dt = 0; dt < NT; ++dt) {
+                const __half2 a16 = __hmul2(*reinterpret_cast<const __half2*>(&o16[dt][0]), c0);
+                const __half2 b16 = __hmul2(*reinterpret_cast<const __half2*>(&o16[dt][1]), c1);
+                o16[dt][0] = *reinterpret_cast<const unsigned*>(&a16);
+                o16[dt][1] = *reinterpret_cast<const unsigned*>(&b16);
+            }
+            const __half* Vt = st + kKeys * HD;
+#pragma unroll
+            for (int kb = 0; kb < kKeys / 16; ++kb) {
+                const unsigned pa[4] = {
+                    h2(p[0][2 * kb][0], p[0][2 * kb][1]), h2(p[1][2 * kb][0], p[1][2 * kb][1]),
+                    h2(p[0][2 * kb + 1][0], p[0][2 * kb + 1][1]), h2(p[1][2 * kb + 1][0], p[1][2 * kb + 1][1])};
+#pragma unroll
+                for (int dt = 0; dt < NT; dt += 2) {
+                    unsigned b0, b1, b2, b3;
+                    ldsm4t(b0, b1, b2, b3, Vt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, dt * 8 + (lane >> 4) * 8));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                                 : "+r"(o16[dt][0]), "+r"(o16[dt][1])
+                                 : "r"(pa[0]), "r"(pa[1]), "r"(pa[2]), "r"(pa[3]), "r"(b0), "r"(b1));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                                 : "+r"(o16[dt + 1][0]), "+r"(o16[dt + 1][1])
+                                 : "r"(pa[0]), "r"(pa[1]), "r"(pa[2]), "r"(pa[3]), "r"(b2), "r"(b3));
+                }
+            }
+            if ((i + 1) % kFlushTiles == 0 && (i + 1) < ntiles) {
+                flush_merge(!flushed_once, false);
+                flushed_once = true;
+            }
+        }
+        __syncthreads();
+    }
+    if (wp < active) flush_merge(!flushed_once, true);
+}
+
+template <int kKeys, int kWarps, int kFlushTiles, int kMinBlks = 2>
+void launch_i8_chunked(PromptArgs a, int rows, int G, cudaStream_t st) {
+    using C = Cfg<(int) KvType::I8, kKeys, 2>;
+    static_assert(C::smem() * kMinBlks <= 100 * 1024, "smem budget");
+    SegKv& kv = a.kv;
+    const int64_t cb = kv_cell_bytes(KvType::I8, a.sh.n_kv, HD);
+    if (kv.cs == 0) kv.cs = cb;
+    if (kv.vcs == 0) kv.vcs = cb;
+    a.valid_cells = (int) std::min<int64_t>(kv.cap, a.pos0 + rows);
+    const dim3 grid((unsigned) shape<kWarps>(a, rows, G));
+    const auto kernel = attn_prompt_i8_global_chunked_kernel<kKeys, kWarps, kFlushTiles, kMinBlks>;
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
+    bk::launch_pdl(kernel, grid, dim3(kWarps * 32), C::smem(), st, a, rows);
+}
+
+template <int KF, int kKeys, int kStages, int kWarps = kConsumers, int kMinBlks = 1>
 void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
     using C = Cfg<KF, kKeys, kStages>;
-    static_assert(C::smem() <= 99 * 1024, "one block an SM");
+    static_assert(C::smem() * kMinBlks <= 100 * 1024, "smem budget");
     SegKv& kv = a.kv;
     const int64_t cb = kv_cell_bytes((KvType) KF, a.sh.n_kv, HD);
     if (kv.cs == 0) kv.cs = cb;
@@ -448,10 +660,10 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
     if (a.sh.window > 0 && kv.cap % kKeys != 0)
         throw std::runtime_error("museglimmer attn_prompt: a ring of part tiles (ring_cells)");
     a.valid_cells = (int) std::min<int64_t>(kv.cap, a.pos0 + rows);
-    const dim3 grid((unsigned) shape(a, rows, G));
-    const auto kernel = attn_prompt_kernel<KF, kKeys, kStages>;
+    const dim3 grid((unsigned) shape<kWarps>(a, rows, G));
+    const auto kernel = attn_prompt_kernel<KF, kKeys, kStages, kWarps, kMinBlks>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
-    bk::launch_pdl(kernel, grid, dim3(kThreads), C::smem(), st, a, rows);
+    bk::launch_pdl(kernel, grid, dim3(kWarps * 32), C::smem(), st, a, rows);
 }
 
 }  // namespace
@@ -465,9 +677,15 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     PromptArgs a{p.q, p.pos0, p.gate, p.ld_gate, p.sh, p.kv, p.out, 0, 0, 0, 0};
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
-    if (p.kv_type == KvType::F16) launch<F16, 48, 2>(a, rows, G, st);
-    else if (p.kv_type == KvType::I8) launch<I8, 96, 2>(a, rows, G, st);
-    else if (p.kv_type == KvType::N4) launch<N4, 32, 1>(a, rows, G, st);
+    if (p.kv_type == KvType::F16) {
+        if ((16 * 8) % G == 0) launch<F16, 32, 2, 8, 2>(a, rows, G, st);
+        else launch<F16, 48, 2>(a, rows, G, st);
+    } else if (p.kv_type == KvType::I8) {
+        if ((16 * 8) % G == 0 && rows >= 512) {
+            if (p.sh.window == 0 && p.pos0 + rows >= 4096) launch_i8_chunked<32, 8, 32, 2>(a, rows, G, st);
+            else launch<I8, 32, 2, 8, 2>(a, rows, G, st);
+        } else launch<I8, 96, 2>(a, rows, G, st);
+    } else if (p.kv_type == KvType::N4) launch<N4, 32, 1>(a, rows, G, st);
     else launch<F8, 48, 1>(a, rows, G, st);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));
@@ -912,6 +1130,60 @@ void i32_to_f32_scaled(const int32_t* src, const float* wsc, const float* asc, i
         reinterpret_cast<float4*>(dst));
 }
 
+__global__ void swiglu_i32_bf16_slice_amax_kernel(const int4* __restrict__ g, const int4* __restrict__ u,
+                                                   const float4* __restrict__ wg, const float4* __restrict__ wu,
+                                                   const float* __restrict__ asc, uint2* __restrict__ out,
+                                                   unsigned* __restrict__ amax_u32, int64_t cols4, int64_t ld_out4) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t r = blockIdx.y;
+    float mx = 0.0f;
+    if (c < cols4) {
+        const int64_t idx = r * cols4 + c;
+        const int4 gi = g[idx], ui = u[idx];
+        const float4 wgv = __ldg(wg + c), wuv = __ldg(wu + c);
+        const float sa = __ldg(asc + r);
+        const float g0 = (float) gi.x * wgv.x * sa, u0 = (float) ui.x * wuv.x * sa;
+        const float g1 = (float) gi.y * wgv.y * sa, u1 = (float) ui.y * wuv.y * sa;
+        const float g2 = (float) gi.z * wgv.z * sa, u2 = (float) ui.z * wuv.z * sa;
+        const float g3 = (float) gi.w * wgv.w * sa, u3 = (float) ui.w * wuv.w * sa;
+        const float y0 = g0 / (1.0f + __expf(-g0)) * u0;
+        const float y1 = g1 / (1.0f + __expf(-g1)) * u1;
+        const float y2 = g2 / (1.0f + __expf(-g2)) * u2;
+        const float y3 = g3 / (1.0f + __expf(-g3)) * u3;
+        const __nv_bfloat162 a = __floats2bfloat162_rn(y0, y1);
+        const __nv_bfloat162 b = __floats2bfloat162_rn(y2, y3);
+        const float2 af = __bfloat1622float2(a), bf = __bfloat1622float2(b);
+        mx = fmaxf(fmaxf(fabsf(af.x), fabsf(af.y)), fmaxf(fabsf(bf.x), fabsf(bf.y)));
+        out[r * ld_out4 + c] = make_uint2(*reinterpret_cast<const unsigned*>(&a), *reinterpret_cast<const unsigned*>(&b));
+    }
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if ((threadIdx.x & 31) == 0 && mx > 0.0f) atomicMax(amax_u32 + r, __float_as_uint(mx));
+}
+
+__global__ void quantize_bf16_with_amax_kernel(const uint4* __restrict__ src, const unsigned* __restrict__ amax_u32,
+                                               int64_t K8, uint2* __restrict__ dst, float* __restrict__ scales) {
+    const int64_t r = blockIdx.y;
+    const float mx = __uint_as_float(__ldg(amax_u32 + r));
+    const float inv = mx > 0.0f ? (127.0f / mx) : 0.0f;
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c == 0 && blockIdx.x == 0) scales[r] = mx * (1.0f / 127.0f);
+    if (c >= K8) return;
+    const uint4 v = src[r * K8 + c];
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
+    auto pack4 = [&](float a, float b, float cc, float d) -> unsigned {
+        const int q0 = max(-127, min(127, __float2int_rn(a * inv)));
+        const int q1 = max(-127, min(127, __float2int_rn(b * inv)));
+        const int q2 = max(-127, min(127, __float2int_rn(cc * inv)));
+        const int q3 = max(-127, min(127, __float2int_rn(d * inv)));
+        return (unsigned) (q0 & 0xFF) | ((unsigned) (q1 & 0xFF) << 8) |
+               ((unsigned) (q2 & 0xFF) << 16) | ((unsigned) (q3 & 0xFF) << 24);
+    };
+    dst[r * K8 + c] = make_uint2(pack4(f0.x, f0.y, f1.x, f1.y), pack4(f2.x, f2.y, f3.x, f3.y));
+}
+
 void swiglu_i32_bf16_slice(const int32_t* gate, const int32_t* up, const float* wsc_g, const float* wsc_u,
                            const float* asc, uint16_t* out, int64_t rows, int64_t cols, int64_t ld_out, void* stream) {
     if (rows <= 0 || cols <= 0) return;
@@ -921,6 +1193,27 @@ void swiglu_i32_bf16_slice(const int32_t* gate, const int32_t* up, const float* 
         reinterpret_cast<const int4*>(gate), reinterpret_cast<const int4*>(up),
         reinterpret_cast<const float4*>(wsc_g), reinterpret_cast<const float4*>(wsc_u),
         asc, reinterpret_cast<uint2*>(out), cols4, ld_out >> 2);
+}
+
+void swiglu_i32_bf16_slice_amax(const int32_t* gate, const int32_t* up, const float* wsc_g, const float* wsc_u,
+                                const float* asc, uint16_t* out, unsigned* amax_u32, int64_t rows, int64_t cols,
+                                int64_t ld_out, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    const int64_t cols4 = cols >> 2;
+    const dim3 grid((unsigned) ((cols4 + 255) / 256), (unsigned) rows);
+    swiglu_i32_bf16_slice_amax_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const int4*>(gate), reinterpret_cast<const int4*>(up),
+        reinterpret_cast<const float4*>(wsc_g), reinterpret_cast<const float4*>(wsc_u),
+        asc, reinterpret_cast<uint2*>(out), amax_u32, cols4, ld_out >> 2);
+}
+
+void quantize_bf16_with_amax(const uint16_t* src, const unsigned* amax_u32, int64_t rows, int64_t K,
+                             int8_t* dst_codes, float* dst_scales, void* stream) {
+    if (rows <= 0 || K <= 0) return;
+    const int64_t K8 = K >> 3;
+    const dim3 grid((unsigned) ((K8 + 255) / 256), (unsigned) rows);
+    quantize_bf16_with_amax_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const uint4*>(src), amax_u32, K8, reinterpret_cast<uint2*>(dst_codes), dst_scales);
 }
 
 }  // namespace basalt::models::museglimmer
