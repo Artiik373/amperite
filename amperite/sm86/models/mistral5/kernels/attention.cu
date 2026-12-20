@@ -4,8 +4,9 @@
 // run with it). Each block (4 warps, 128 threads) handles one token and one range over all 16 query heads: Q*K^T on BF16
 // tensor cores (mma m16n8k16), online softmax in fp32, and P*V in full fp32 for reference-grade accuracy.
 //
-// The int8 caches go through the same kernel: K codes are widened to bf16 as the tile is staged, V codes stay int8 in shared
-// memory and are widened to fp32 (exactly) in the P*V loop.
+// The int8 caches go through the same kernel: K codes are widened to bf16 (exactly) as the tile is staged and Q*K^T runs per
+// 64-channel group, each group's sum times the key's scale; V codes stay int8 in shared memory and are widened to fp32
+// (exactly) in the P*V loop.
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include <cuda_bf16.h>
@@ -81,6 +82,7 @@ partial_kernel(const float* __restrict__ q, KvSrc kv, const int32_t* __restrict_
     __shared__ int rows[kTile];
     __shared__ float sm_m[kHeads], sm_l[kHeads];
     __shared__ float vsc[kTile][kGroups];
+    __shared__ float ksc[kTile][kGroups];
     const int8_t* vs8 = reinterpret_cast<const int8_t*>(vs);   // int8: V codes, row stride 2 * kStride bytes
 
     const int t = blockIdx.x, sp = blockIdx.y;
@@ -117,7 +119,8 @@ partial_kernel(const float* __restrict__ q, KvSrc kv, const int32_t* __restrict_
         if (rows[0] < 0) break;
 
         if constexpr (I8) {
-            // 16 codes per uint4: 32 rows x 16 uint4 per cache (2 per thread each). K widens to bf16 (code * scale rounded).
+            // 16 codes per uint4: 32 rows x 16 uint4 per cache (2 per thread each). K codes widen to bf16 exactly; their
+            // scales apply per 64-channel group after the product.
             const int8_t* kq = static_cast<const int8_t*>(kv.k);
             const int8_t* vq = static_cast<const int8_t*>(kv.v);
 #pragma unroll
@@ -126,14 +129,15 @@ partial_kernel(const float* __restrict__ q, KvSrc kv, const int32_t* __restrict_
                 const int r = i >> 4, c16 = i & 15;
                 const int row_id = rows[r];
                 uint4 kw = make_uint4(0, 0, 0, 0), vw = make_uint4(0, 0, 0, 0);
-                float s = 0.f;
                 if (row_id >= 0) {
                     kw = __ldg(reinterpret_cast<const uint4*>(kq + (size_t) row_id * kDim) + c16);
                     vw = __ldg(reinterpret_cast<const uint4*>(vq + (size_t) row_id * kDim) + c16);
-                    s = __half2float(__ushort_as_half(__ldg(kv.ks + (size_t) row_id * kGroups + (c16 >> 2))));
-                    if ((c16 & 3) == 0)
+                    if ((c16 & 3) == 0) {
+                        ksc[r][c16 >> 2] = __half2float(__ushort_as_half(__ldg(kv.ks + (size_t) row_id * kGroups + (c16 >> 2))));
                         vsc[r][c16 >> 2] = __half2float(__ushort_as_half(__ldg(kv.vs + (size_t) row_id * kGroups + (c16 >> 2))));
+                    }
                 } else if ((c16 & 3) == 0) {
+                    ksc[r][c16 >> 2] = 0.f;
                     vsc[r][c16 >> 2] = 0.f;
                 }
                 const uint32_t w[4] = {kw.x, kw.y, kw.z, kw.w};
@@ -142,7 +146,7 @@ partial_kernel(const float* __restrict__ q, KvSrc kv, const int32_t* __restrict_
                 for (int j = 0; j < 4; ++j) {
                     const float a = (float) (int8_t) (w[j] & 0xFF), b = (float) (int8_t) ((w[j] >> 8) & 0xFF);
                     const float c = (float) (int8_t) ((w[j] >> 16) & 0xFF), e = (float) (int8_t) (w[j] >> 24);
-                    const __nv_bfloat162 lo = __floats2bfloat162_rn(a * s, b * s), hi = __floats2bfloat162_rn(c * s, e * s);
+                    const __nv_bfloat162 lo = __floats2bfloat162_rn(a, b), hi = __floats2bfloat162_rn(c, e);
                     o[2 * j] = *reinterpret_cast<const uint32_t*>(&lo);
                     o[2 * j + 1] = *reinterpret_cast<const uint32_t*>(&hi);
                 }
@@ -175,12 +179,32 @@ partial_kernel(const float* __restrict__ q, KvSrc kv, const int32_t* __restrict_
         if (warp < 4) {
             float s_acc[4] = {0.f, 0.f, 0.f, 0.f};
             const int k_warp = warp * 8;
+            if constexpr (I8) {
+                // per group: Q times the codes, then the key's scale (columns 2 tq, 2 tq + 1 are keys)
 #pragma unroll
-            for (int kk = 0; kk < kDim; kk += 16) {
-                uint32_t a[4], b0, b1;
-                ldmatrix_x4(a, qs + (lane & 15) * kStride + kk + ((lane >> 4) & 1) * 8);
-                ldmatrix_x2(b0, b1, ks + (k_warp + (lane & 7)) * kStride + kk + ((lane >> 3) & 1) * 8);
-                mma_bf16(s_acc, a, b0, b1);
+                for (int gr = 0; gr < kGroups; ++gr) {
+                    float gacc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                    for (int kk = gr * kKvGroup; kk < (gr + 1) * kKvGroup; kk += 16) {
+                        uint32_t a[4], b0, b1;
+                        ldmatrix_x4(a, qs + (lane & 15) * kStride + kk + ((lane >> 4) & 1) * 8);
+                        ldmatrix_x2(b0, b1, ks + (k_warp + (lane & 7)) * kStride + kk + ((lane >> 3) & 1) * 8);
+                        mma_bf16(gacc, a, b0, b1);
+                    }
+                    const float s0 = ksc[k_warp + 2 * tq][gr], s1 = ksc[k_warp + 2 * tq + 1][gr];
+                    s_acc[0] = fmaf(gacc[0], s0, s_acc[0]);
+                    s_acc[1] = fmaf(gacc[1], s1, s_acc[1]);
+                    s_acc[2] = fmaf(gacc[2], s0, s_acc[2]);
+                    s_acc[3] = fmaf(gacc[3], s1, s_acc[3]);
+                }
+            } else {
+#pragma unroll
+                for (int kk = 0; kk < kDim; kk += 16) {
+                    uint32_t a[4], b0, b1;
+                    ldmatrix_x4(a, qs + (lane & 15) * kStride + kk + ((lane >> 4) & 1) * 8);
+                    ldmatrix_x2(b0, b1, ks + (k_warp + (lane & 7)) * kStride + kk + ((lane >> 3) & 1) * 8);
+                    mma_bf16(s_acc, a, b0, b1);
+                }
             }
             sc[g * (kTile + 4) + k_warp + 2 * tq] = s_acc[0];
             sc[g * (kTile + 4) + k_warp + 2 * tq + 1] = s_acc[1];

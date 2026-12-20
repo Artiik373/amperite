@@ -216,7 +216,7 @@ bool home_region_used(const HomeRegion& r, const std::vector<uint64_t>& offsets)
 // ================================ THE FILE-BACKED SOURCE ================================
 
 FileExpertSource::FileExpertSource() = default;
-FileExpertSource::~FileExpertSource() { advise_worker_.reset(); close(); }
+FileExpertSource::~FileExpertSource() { close(); }
 
 bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t n_expert, std::string& err) {
     close();
@@ -354,6 +354,9 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
 }
 
 void FileExpertSource::close() {
+    // Keep a concurrent advice request from starting another worker until the source is closed.
+    std::lock_guard<std::mutex> g(advise_mu_);
+    advise_worker_.reset();   // stop and join before clearing the source buffers
     repin_join();
     if (complement_arena_ != nullptr) {
         if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
@@ -638,7 +641,7 @@ struct FileExpertSource::AdviseWorker {
             {
                 std::unique_lock<std::mutex> g(mu);
                 cv.wait(g, [this] { return stop || !q.empty(); });
-                if (q.empty()) return;
+                if (q.empty() && stop) return;
                 batch.swap(q);
             }
             (void) src->advise_pairs(batch.data(), (int64_t) batch.size());
@@ -655,8 +658,10 @@ struct FileExpertSource::AdviseWorker {
 };
 
 void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const {
-    if (base_ == nullptr || ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
-    std::call_once(advise_once_, [this] { advise_worker_.reset(new AdviseWorker(this)); });
+    if (ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
+    std::lock_guard<std::mutex> wg(advise_mu_);
+    if (base_ == nullptr) return;
+    if (!advise_worker_) advise_worker_.reset(new AdviseWorker(this));
     AdviseWorker& w = *advise_worker_;
     {
         std::lock_guard<std::mutex> g(w.mu);
@@ -676,7 +681,7 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
         return r >= 0 && homes_[(size_t) r].pinned;
     }
     if (complement_offsets_[index] >= complement_bytes_) return top_pinned_;
-    if (!complement_pinned_ || complement_host_ == nullptr) return false;
+    if (unpinned_ || !complement_pinned_ || complement_host_ == nullptr) return false;
     // a partial pin (CS-T): only the registered prefix
     return !complement_partial_ ||
            complement_offsets_[index] + bytes <= complement_pin_limit_;
@@ -697,7 +702,7 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
 }
 
 bool FileExpertSource::pcie_layer(int64_t layer) const {
-    if (complement_ready_ && complement_pinned_ && complement_device_ != nullptr)
+    if (complement_ready_ && complement_pinned_ && !unpinned_ && complement_device_ != nullptr)
         return layer >= 0 && layer < n_layers_;
     return device_alias(layer, 0) != nullptr;
 }

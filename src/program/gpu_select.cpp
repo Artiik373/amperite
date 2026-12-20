@@ -204,7 +204,7 @@ std::string arch_name(const GpuCard& c) { return "sm_" + std::to_string(c.cc_maj
 
 // A card of this build's compute capability, or of unknown capability (nothing to check against), runs any role.
 bool gpu_main_supported(const GpuCard& c) { return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor); }
-bool gpu_peer_supported(const GpuCard& c) { return gpu_main_supported(c); }
+bool gpu_peer_supported(const GpuCard& c) { return c.cc_major == 0 || core::cuda_cc_peer_compiled(c.cc_major, c.cc_minor); }
 
 std::string gpu_label(const std::vector<GpuCard>& visible, int index) {
     std::string s = "GPU " + std::to_string(index);
@@ -304,6 +304,8 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
         const int takes[3] = {m.peer, m.split, m.tensor};
         for (int i = 0; i < 3; ++i)
             if (takes[i] > 0) runs += (runs.empty() ? "" : " or ") + std::string(names[i]);
+        // a model that takes no second card runs on one card only
+        if (runs.empty()) return head + " does not run it; it runs on one card";
         return head + " does not run it" + (c.mode == GpuMode::Tensor ? " (not built)" : "") + "; it runs " + runs;
     }
     if ((int) c.cards.size() > most)

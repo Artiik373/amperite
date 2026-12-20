@@ -193,9 +193,25 @@ void experts_forward(const ExpertDims& d, const uint8_t* const* blobs, const Exp
 
 /// experts_forward in parts, for a caller that brings the blobs in by batches: experts_groups fills y_ws for the groups
 /// [first, end) of experts_plan's order (only blobs[] of their experts are read), experts_combine sums y_ws into out.
+/// h_by_group: when true, h_ws row for entry rr of group g is (g - first) * kExpertGroupRows + rr (smaller prompt workspace).
 void experts_groups(const ExpertDims& d, const uint8_t* const* blobs, const ExpertGroup* groups, const int32_t* n_groups,
                     const float* x, const float* weights, int n_tokens, uint16_t* h_ws, float* y_ws, int first, int end,
-                    void* stream);
+                    void* stream, bool h_by_group = false);
+
+constexpr int kExpertGroupRowsW = 32;  ///< pairs of one expert handled together on the wide prompt path
+
+struct ExpertGroupW {
+    int32_t expert;
+    int32_t n;
+    int32_t pair[kExpertGroupRowsW];
+};
+
+/// Convert fp32 activations to fp16(bf16r(x)) once before wide expert launches.
+void half_of_bf16r(const float* x, uint16_t* out, int64_t n, void* stream);
+
+/// Wide grouped MXFP4 experts for prompt parts (kExpertGroupRowsW pairs/group, pre-converted fp16 inputs, h by group).
+void experts_groups_wide(const ExpertDims& d, const uint8_t* const* blobs, const ExpertGroupW* groups, const uint16_t* x16,
+                         const float* weights, uint16_t* h_ws, float* y_ws, int first, int end, void* stream);
 void experts_combine(const ExpertDims& d, const float* y_ws, float* out, int n_tokens, void* stream);
 /// Hybrid combine: sums GPU-computed slots (where gpu_mask[t * top_k + j] != 0) from y_ws plus optional cpu_add [T][latent],
 /// rounded to bf16 into out [T][latent].
@@ -229,5 +245,8 @@ void moe_d2h_signal(const int32_t* ids, const float* rw, const float* lat, int n
 
 /// Copy one sampled token id to mapped host memory and publish incremented d_seq to h_flag_dev with system fence.
 void pick_d2h_signal(const int32_t* pick, int32_t* h_pick_dev, uint32_t* h_flag_dev, uint32_t* d_seq, void* stream);
+
+/// Copy n routing ids to mapped host memory and publish incremented d_seq to h_flag_dev with system fence.
+void ids_d2h_signal(const int32_t* ids, int n, int32_t* h_ids_dev, uint32_t* h_flag_dev, uint32_t* d_seq, void* stream);
 
 }  // namespace basalt::models::mistral5

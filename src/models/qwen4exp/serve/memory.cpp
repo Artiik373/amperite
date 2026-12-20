@@ -134,7 +134,8 @@ bool Engine::ram_idle_point() {
 // `for_sleep` (SLEEP and WAKE): the cache goes to its smallest size and comes back to the same placement, with no
 // request between the two, so neither --vram-elastic (any segmented cache does) nor a peer card's tier stands in
 // the way
-bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply) {
+bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply,
+                          const std::function<bool(std::string&)>& before_reclaim) {
     // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
     char* end = nullptr;
     const bool bare = cmd.find_first_not_of(' ', 4) == std::string::npos;
@@ -278,6 +279,8 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         vram_evicted.swap(keep_out);
         res_upload();
         relend();
+        // Peer wake copies may still refer to these RAM homes. Wait before moving or freeing them.
+        if (src.complement_ready() && before_reclaim && !before_reclaim(e)) return false;
         release_loan_homes("VRAM");
     }
     release_quota_homes();

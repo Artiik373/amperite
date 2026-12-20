@@ -181,6 +181,25 @@ moe_d2h_signal_kernel(const int32_t* __restrict__ ids, const float* __restrict__
     }
 }
 
+// One block: the ids to mapped host memory, then the flag (after a system-scope fence).
+__global__ void __launch_bounds__(1024)
+ids_d2h_signal_kernel(const int32_t* __restrict__ ids, int n, int32_t* __restrict__ h_ids, uint32_t* __restrict__ h_flag,
+                      uint32_t* __restrict__ d_seq) {
+    const int n4 = n >> 2;
+    const int4* src4 = reinterpret_cast<const int4*>(ids);
+    int4* dst4 = reinterpret_cast<int4*>(h_ids);
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) dst4[i] = src4[i];
+    for (int i = n4 * 4 + threadIdx.x; i < n; i += blockDim.x) h_ids[i] = ids[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        const uint32_t next = *d_seq + 1u;
+        *d_seq = next;
+        *reinterpret_cast<volatile uint32_t*>(h_flag) = next;
+    }
+}
+
 __global__ void __launch_bounds__(1)
 pick_d2h_signal_kernel(const int32_t* __restrict__ pick, int32_t* __restrict__ h_pick,
                        uint32_t* __restrict__ h_flag, uint32_t* __restrict__ d_seq) {
@@ -236,6 +255,12 @@ void kv_store_int8(const float* k, const float* v, int8_t* kq, uint16_t* ks, int
     if (dim % kKvGroup || dim / kKvGroup > 32) throw std::runtime_error("mistral5 kv_store_int8: dim must be 64 .. 2048 in steps of 64");
     store_int8_kernel<<<n_tokens, dim / kKvGroup * 32, 0, as_stream(stream)>>>(k, v, kq, ks, vq, vs, pos0, dim);
     finish("kv_store_int8", stream);
+}
+
+void ids_d2h_signal(const int32_t* ids, int n, int32_t* h_ids_dev, uint32_t* h_flag_dev, uint32_t* d_seq, void* stream) {
+    if (n <= 0) return;
+    ids_d2h_signal_kernel<<<1, 1024, 0, as_stream(stream)>>>(ids, n, h_ids_dev, h_flag_dev, d_seq);
+    finish("ids_d2h_signal", stream);
 }
 
 void moe_d2h_signal(const int32_t* ids, const float* rw, const float* lat, int np, int lat_floats,

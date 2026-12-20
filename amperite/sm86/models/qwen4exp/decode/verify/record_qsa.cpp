@@ -105,17 +105,41 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         }
         cudaEventRecord(v_.qev_[0], cs);
         for (cudaStream_t q : v_.qs_) cudaStreamWaitEvent(q, v_.qev_[0], 0);
-        {
+        if (v_.batch_rec_) {
+            {
+                PdlScope pz(pdl, true);
+                bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
+                                          IQ * ID, N, IQ * ID, n, v_.qs_[1]);
+            }
+            {
+                QsaDecQPost qi2 = q_post_args();
+                qi2.part = 2;
+                qsa_dec_q_post(qi2, n, s, rope_scaling(), v_.qs_[1]);
+            }
+            cudaEventRecord(v_.qev_[4], v_.qs_[1]);
+            {
+                PdlScope pz(pdl, true);
+                bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID,
+                                          n, v_.qs_[2]);
+            }
+            {
+                QsaDecKvPost ia = kv_post_args();
+                ia.part = 2;
+                kv_post(ia, v_.qs_[2]);
+            }
+            cudaStreamWaitEvent(v_.qs_[2], v_.qev_[4], 0);
+            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
+            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+        } else {
             PdlScope pz(pdl, true);
-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
-                                      IQ * ID, N, IQ * ID, n, v_.qs_[1]);
+            bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, ID,
+                                     (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, v_.qs_[2]);
+            qsa_dec_idx_post(kv_post_args(), q_post_args(), n, s, rope_scaling(), v_.qs_[2]);
+            qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
+                             s, v_.scores_, v_.qs_[2], -1, true);
+            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
         }
-        {
-            QsaDecQPost qi2 = q_post_args();
-            qi2.part = 2;
-            qsa_dec_q_post(qi2, n, s, rope_scaling(), v_.qs_[1]);
-        }
-        cudaEventRecord(v_.qev_[4], v_.qs_[1]);
+        cudaEventRecord(v_.qev_[2], v_.qs_[2]);
         {
             PdlScope pz(pdl, true);
             const bool allow_dtc = !(n == 1 && v_.single_tok_native());
@@ -123,30 +147,6 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                        n, v_.qs_[1], allow_dtc, xm);
         }
         cudaEventRecord(v_.qev_[1], v_.qs_[1]);
-        {
-            PdlScope pz(pdl, true);
-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID,
-                                      n, v_.qs_[2]);
-        }
-        {
-            QsaDecKvPost ia = kv_post_args();
-            ia.part = 2;
-            kv_post(ia, v_.qs_[2]);
-        }
-        cudaStreamWaitEvent(v_.qs_[2], v_.qev_[4], 0);
-        if (v_.batch_rec_) {
-            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
-            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
-        } else {
-            {
-                PdlScope pb(pdl);   // after the indexer query post
-                qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_,
-                                 v_.qs_[2], -1, true);
-            }
-            PdlScope pt(pdl);   // after the scores kernel
-            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
-        }
-        cudaEventRecord(v_.qev_[2], v_.qs_[2]);
         {
             PdlScope pz(pdl, true);
             const bool allow_dtc = !(n == 1 && v_.single_tok_native());

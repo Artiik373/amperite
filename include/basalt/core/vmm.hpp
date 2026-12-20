@@ -38,10 +38,10 @@ uint64_t granularity();
 uint64_t host_granularity();
 /// Whether GPU `dev` can be given access to host VMM memory.
 bool host_mappable(int dev);
-/// CUDA-pinned system memory accessible to the CPU, the current GPU and every other GPU host_mappable names (a layer
-/// split's later stages read the RAM copy's device aliases on their own cards).  Returns the padded mapping size for
-/// free_host; no portable registration is involved.
-uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped);
+/// CUDA-pinned system memory accessible to the CPU, the current GPU, and (when `all_devices` is true) every other GPU
+/// host_mappable names (a layer split's later stages read the RAM copy's device aliases on their own cards).
+/// Returns the padded mapping size for free_host; no portable registration is involved.
+uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices = true);
 void free_host(uint8_t* ptr, uint64_t mapped);
 /// The size of the separate physical pieces alloc_host maps; offsets and sizes below are piece-aligned.
 uint64_t host_piece_bytes();
@@ -50,8 +50,9 @@ uint64_t host_piece_bytes();
 bool unmap_host_piece(uint8_t* ptr, uint64_t off, uint64_t bytes);
 /// Backs a range unmap_host_piece gave back with new pinned memory (contents undefined).
 bool map_host_piece(uint8_t* ptr, uint64_t off, uint64_t bytes);
-/// Reserves `bytes` of address space (a multiple of the granularity); null on failure.
-uint8_t* reserve(uint64_t bytes);
+/// Reserves `bytes` of address space (a multiple of the granularity), starting on a multiple of `align` (0: the driver's
+/// default); null on failure.
+uint8_t* reserve(uint64_t bytes, uint64_t align = 0);
 bool release_range(uint8_t* va, uint64_t bytes);
 /// Backs `[va, va + bytes)` with a new physical allocation on the current device, readable and writable by it.
 /// Returns the handle (0 on failure). `out_of_memory`, when given, is set when the failure was the device lacking the

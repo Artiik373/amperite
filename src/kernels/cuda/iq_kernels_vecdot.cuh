@@ -4,6 +4,7 @@
 
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/mxfp4_scale.hpp"
+#include "basalt/kernels/narrow_bf16.cuh"
 #include "basalt/kernels/packed_byte.hpp"
 #include "basalt/log.hpp"
 

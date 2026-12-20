@@ -39,6 +39,15 @@ struct E8M0HalfTable {
 };
 const E8M0HalfTable kE8M0Half;
 
+// Branchless [7/6] Pade approximant for x > 0 (max abs error < 1e-4 vs std::tanh).
+inline float fast_tanh_pos(float x) {
+    if (x >= 4.97f) return 1.0f;
+    const float x2 = x * x;
+    const float num = x * (135135.0f + x2 * (17325.0f + x2 * (378.0f + x2)));
+    const float den = 135135.0f + x2 * (62370.0f + x2 * (3150.0f + x2 * 28.0f));
+    return num / den;
+}
+
 // Pre-split x[0..cols-1] into even and odd elements so planar MXFP4 lo/hi nibbles multiply without deinterleaving weights.
 inline void split_even_odd(const float* x, float* xe, float* xo, int cols) {
     const int half = cols >> 1;
@@ -77,24 +86,21 @@ inline void row_dot_mxfp4_avx2(const uint8_t* qs_row, const uint8_t* sc_row, int
 
         __m256 acc[NT];
         const __m256 we0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(we_i8));
+        for (int t = 0; t < NT; ++t) acc[t] = _mm256_mul_ps(we0, _mm256_loadu_ps(xe[t] + off));
         const __m256 we1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(we_i8, 8)));
-        for (int t = 0; t < NT; ++t) {
-            const float* pe = xe[t] + off;
-            acc[t] = _mm256_fmadd_ps(we1, _mm256_loadu_ps(pe + 8), _mm256_mul_ps(we0, _mm256_loadu_ps(pe)));
-        }
+        for (int t = 0; t < NT; ++t) acc[t] = _mm256_fmadd_ps(we1, _mm256_loadu_ps(xe[t] + off + 8), acc[t]);
         const __m256 wo0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(wo_i8));
+        for (int t = 0; t < NT; ++t) acc[t] = _mm256_fmadd_ps(wo0, _mm256_loadu_ps(xo[t] + off), acc[t]);
         const __m256 wo1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(wo_i8, 8)));
         for (int t = 0; t < NT; ++t) {
-            const float* po = xo[t] + off;
-            acc[t] = _mm256_fmadd_ps(wo0, _mm256_loadu_ps(po), acc[t]);
-            acc[t] = _mm256_fmadd_ps(wo1, _mm256_loadu_ps(po + 8), acc[t]);
+            acc[t] = _mm256_fmadd_ps(wo1, _mm256_loadu_ps(xo[t] + off + 8), acc[t]);
             total[t] = _mm256_fmadd_ps(sv, acc[t], total[t]);
         }
     }
     for (int t = 0; t < NT; ++t) out[t] = hsum256(total[t]);
 }
 
-// Two-row unrolled dot product for NT == 1: shares xe/xo L1 loads, NTA streams weights, and doubles FMA ILP.
+// Two-row unrolled dot product for NT == 1: shares xe/xo L1 loads and doubles FMA ILP.
 inline void row2_dot_mxfp4_avx2_nt1(const uint8_t* qs0, const uint8_t* sc0, const uint8_t* qs1, const uint8_t* sc1,
                                     int cols, const float* xe, const float* xo, float& out0, float& out1) {
     const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
@@ -137,7 +143,7 @@ inline void row2_dot_mxfp4_avx2_nt1(const uint8_t* qs0, const uint8_t* sc0, cons
     out1 = hsum256(tot1);
 }
 
-// Two-row unrolled dot product for NT == 2: decodes each weight row once for both tokens with NTA weight prefetch.
+// Processes one row at a time for NT == 2 to keep all vectors in YMM registers without spills.
 inline void row2_dot_mxfp4_avx2_nt2(const uint8_t* qs0, const uint8_t* sc0, const uint8_t* qs1, const uint8_t* sc1,
                                     int cols, const float* xe0_p, const float* xo0_p, const float* xe1_p,
                                     const float* xo1_p, float out0[2], float out1[2]) {
@@ -145,53 +151,39 @@ inline void row2_dot_mxfp4_avx2_nt2(const uint8_t* qs0, const uint8_t* sc0, cons
     const __m128i mask0f = _mm_set1_epi8(0x0F);
     const int units = cols >> 5;
 
-    __m256 t00 = _mm256_setzero_ps(), t01 = _mm256_setzero_ps();
-    __m256 t10 = _mm256_setzero_ps(), t11 = _mm256_setzero_ps();
+    auto dot_one = [&](const uint8_t* qs, const uint8_t* sc, float out[2]) {
+        __m256 t0 = _mm256_setzero_ps(), t1 = _mm256_setzero_ps();
+        for (int u = 0; u < units; ++u) {
+            const int off = u * 16;
+            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + (size_t) u * 16));
+            const __m128i we = _mm_shuffle_epi8(lut, _mm_and_si128(raw, mask0f));
+            const __m128i wo = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), mask0f));
 
-    for (int u = 0; u < units; ++u) {
-        const int off = u * 16;
-        const __m128i raw0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs0 + (size_t) u * 16));
-        const __m128i raw1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs1 + (size_t) u * 16));
-        const __m128i we0 = _mm_shuffle_epi8(lut, _mm_and_si128(raw0, mask0f));
-        const __m128i wo0 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw0, 4), mask0f));
-        const __m128i we1 = _mm_shuffle_epi8(lut, _mm_and_si128(raw1, mask0f));
-        const __m128i wo1 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw1, 4), mask0f));
+            const __m256 we0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(we));
+            __m256 a0 = _mm256_mul_ps(we0, _mm256_loadu_ps(xe0_p + off));
+            __m256 a1 = _mm256_mul_ps(we0, _mm256_loadu_ps(xe1_p + off));
 
-        const __m256 x0_e0 = _mm256_loadu_ps(xe0_p + off);
-        const __m256 x1_e0 = _mm256_loadu_ps(xe1_p + off);
-        const __m256 w0_e0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(we0));
-        const __m256 w1_e0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(we1));
-        __m256 a00 = _mm256_mul_ps(w0_e0, x0_e0), a01 = _mm256_mul_ps(w0_e0, x1_e0);
-        __m256 a10 = _mm256_mul_ps(w1_e0, x0_e0), a11 = _mm256_mul_ps(w1_e0, x1_e0);
+            const __m256 we1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(we, 8)));
+            a0 = _mm256_fmadd_ps(we1, _mm256_loadu_ps(xe0_p + off + 8), a0);
+            a1 = _mm256_fmadd_ps(we1, _mm256_loadu_ps(xe1_p + off + 8), a1);
 
-        const __m256 x0_e1 = _mm256_loadu_ps(xe0_p + off + 8);
-        const __m256 x1_e1 = _mm256_loadu_ps(xe1_p + off + 8);
-        const __m256 w0_e1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(we0, 8)));
-        const __m256 w1_e1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(we1, 8)));
-        a00 = _mm256_fmadd_ps(w0_e1, x0_e1, a00); a01 = _mm256_fmadd_ps(w0_e1, x1_e1, a01);
-        a10 = _mm256_fmadd_ps(w1_e1, x0_e1, a10); a11 = _mm256_fmadd_ps(w1_e1, x1_e1, a11);
+            const __m256 wo0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(wo));
+            a0 = _mm256_fmadd_ps(wo0, _mm256_loadu_ps(xo0_p + off), a0);
+            a1 = _mm256_fmadd_ps(wo0, _mm256_loadu_ps(xo1_p + off), a1);
 
-        const __m256 x0_o0 = _mm256_loadu_ps(xo0_p + off);
-        const __m256 x1_o0 = _mm256_loadu_ps(xo1_p + off);
-        const __m256 w0_o0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(wo0));
-        const __m256 w1_o0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(wo1));
-        a00 = _mm256_fmadd_ps(w0_o0, x0_o0, a00); a01 = _mm256_fmadd_ps(w0_o0, x1_o0, a01);
-        a10 = _mm256_fmadd_ps(w1_o0, x0_o0, a10); a11 = _mm256_fmadd_ps(w1_o0, x1_o0, a11);
+            const __m256 wo1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(wo, 8)));
+            a0 = _mm256_fmadd_ps(wo1, _mm256_loadu_ps(xo0_p + off + 8), a0);
+            a1 = _mm256_fmadd_ps(wo1, _mm256_loadu_ps(xo1_p + off + 8), a1);
 
-        const __m256 x0_o1 = _mm256_loadu_ps(xo0_p + off + 8);
-        const __m256 x1_o1 = _mm256_loadu_ps(xo1_p + off + 8);
-        const __m256 w0_o1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(wo0, 8)));
-        const __m256 w1_o1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(wo1, 8)));
-        a00 = _mm256_fmadd_ps(w0_o1, x0_o1, a00); a01 = _mm256_fmadd_ps(w0_o1, x1_o1, a01);
-        a10 = _mm256_fmadd_ps(w1_o1, x0_o1, a10); a11 = _mm256_fmadd_ps(w1_o1, x1_o1, a11);
-
-        const __m256 sv0 = _mm256_set1_ps(kE8M0Half.v[sc0[u]]);
-        const __m256 sv1 = _mm256_set1_ps(kE8M0Half.v[sc1[u]]);
-        t00 = _mm256_fmadd_ps(sv0, a00, t00); t01 = _mm256_fmadd_ps(sv0, a01, t01);
-        t10 = _mm256_fmadd_ps(sv1, a10, t10); t11 = _mm256_fmadd_ps(sv1, a11, t11);
-    }
-    out0[0] = hsum256(t00); out0[1] = hsum256(t01);
-    out1[0] = hsum256(t10); out1[1] = hsum256(t11);
+            const __m256 sv = _mm256_set1_ps(kE8M0Half.v[sc[u]]);
+            t0 = _mm256_fmadd_ps(sv, a0, t0);
+            t1 = _mm256_fmadd_ps(sv, a1, t1);
+        }
+        out[0] = hsum256(t0);
+        out[1] = hsum256(t1);
+    };
+    dot_one(qs0, sc0, out0);
+    dot_one(qs1, sc1, out1);
 }
 
 inline void row_dot_dispatch(const uint8_t* qs_row, const uint8_t* sc_row, int cols, int nt,
@@ -350,13 +342,13 @@ struct CpuExpertPool::Impl {
                                         qs1 + (size_t) (r + 1) * half_lat, sc1 + (size_t) (r + 1) * sc_stride,
                                         latent, xe[0], xo[0], v0, v1);
                 if (v0 > 0.f) {
-                    const float c = bf16r(clamp * std::tanh(bf16r(v0) * inv_clamp));
+                    const float c = bf16r(clamp * fast_tanh_pos(bf16r(v0) * inv_clamp));
                     he[r >> 1] = bf16r(c * c);
                 } else {
                     he[r >> 1] = 0.f;
                 }
                 if (v1 > 0.f) {
-                    const float c = bf16r(clamp * std::tanh(bf16r(v1) * inv_clamp));
+                    const float c = bf16r(clamp * fast_tanh_pos(bf16r(v1) * inv_clamp));
                     ho[r >> 1] = bf16r(c * c);
                 } else {
                     ho[r >> 1] = 0.f;
@@ -375,10 +367,10 @@ struct CpuExpertPool::Impl {
                                         qs1 + (size_t) (r + 1) * half_lat, sc1 + (size_t) (r + 1) * sc_stride,
                                         latent, xe[0], xo[0], xe[1], xo[1], v0, v1);
                 const int idx = r >> 1;
-                if (v0[0] > 0.f) { const float c = bf16r(clamp * std::tanh(bf16r(v0[0]) * inv_clamp)); he0[idx] = bf16r(c * c); } else he0[idx] = 0.f;
-                if (v0[1] > 0.f) { const float c = bf16r(clamp * std::tanh(bf16r(v0[1]) * inv_clamp)); he1[idx] = bf16r(c * c); } else he1[idx] = 0.f;
-                if (v1[0] > 0.f) { const float c = bf16r(clamp * std::tanh(bf16r(v1[0]) * inv_clamp)); ho0[idx] = bf16r(c * c); } else ho0[idx] = 0.f;
-                if (v1[1] > 0.f) { const float c = bf16r(clamp * std::tanh(bf16r(v1[1]) * inv_clamp)); ho1[idx] = bf16r(c * c); } else ho1[idx] = 0.f;
+                if (v0[0] > 0.f) { const float c = bf16r(clamp * fast_tanh_pos(bf16r(v0[0]) * inv_clamp)); he0[idx] = bf16r(c * c); } else he0[idx] = 0.f;
+                if (v0[1] > 0.f) { const float c = bf16r(clamp * fast_tanh_pos(bf16r(v0[1]) * inv_clamp)); he1[idx] = bf16r(c * c); } else he1[idx] = 0.f;
+                if (v1[0] > 0.f) { const float c = bf16r(clamp * fast_tanh_pos(bf16r(v1[0]) * inv_clamp)); ho0[idx] = bf16r(c * c); } else ho0[idx] = 0.f;
+                if (v1[1] > 0.f) { const float c = bf16r(clamp * fast_tanh_pos(bf16r(v1[1]) * inv_clamp)); ho1[idx] = bf16r(c * c); } else ho1[idx] = 0.f;
             }
             return;
         }
@@ -391,7 +383,7 @@ struct CpuExpertPool::Impl {
             for (int rr = 0; rr < job.n; ++rr) {
                 float a = 0.f;
                 if (vals[rr] > 0.f) {
-                    const float c = bf16r(clamp * std::tanh(bf16r(vals[rr]) * inv_clamp));
+                    const float c = bf16r(clamp * fast_tanh_pos(bf16r(vals[rr]) * inv_clamp));
                     a = bf16r(c * c);
                 }
                 if (is_odd) h_odd[h_base + (size_t) rr * half_ffn + dst_i] = a;
@@ -537,7 +529,7 @@ struct CpuExpertPool::Impl {
                     cur = epoch.load(std::memory_order_acquire);
                     if (cur != seen) break;
                     if ((++spins & 255) == 0 &&
-                        std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(1000)) {
+                        std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(5000)) {
                         sleeping_workers.fetch_add(1, std::memory_order_acq_rel);
                         std::unique_lock<std::mutex> lk(mu);
                         cv_work.wait(lk, [&] {

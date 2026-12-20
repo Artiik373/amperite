@@ -84,14 +84,18 @@ __device__ __forceinline__ float mmvf_reduce_scatter(float (&v)[P], int lane) {
 template <int BLOCK_SIZE>
 __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                     float* __restrict__ y, int n_in) {
-    pdl_wait();
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
     const float2* inputs2 = reinterpret_cast<const float2*>(x);
+    const int npairs = n_in / 2;
+    const uint32_t first_weight = t < npairs ? weights2[t] : 0u;
+    for (int pair = t + BLOCK_SIZE; pair < npairs; pair += BLOCK_SIZE)
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(weights2 + pair));
+    pdl_wait();
     float acc = 0.0f;
-    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
-        const uint32_t weight = weights2[pair];
+    for (int pair = t; pair < npairs; pair += BLOCK_SIZE) {
+        const uint32_t weight = pair == t ? first_weight : weights2[pair];
         const float2 input = inputs2[pair];
         acc = __fmaf_rn(f32_from_bf16((uint16_t) weight), input.x, acc);
         acc = __fmaf_rn(f32_from_bf16((uint16_t) (weight >> 16)), input.y, acc);

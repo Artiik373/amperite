@@ -18,6 +18,9 @@ static_assert(basalt::cuda_target::supports(kCudaCCMajor, kCudaCCMinor));
 /// Whether a card of compute capability major.minor runs this build's kernels.
 inline constexpr bool cuda_cc_is_ours(int major, int minor) { return basalt::cuda_target::supports(major, minor); }
 
+/// Whether this build carries peer cubins for a card of compute capability major.minor.
+inline constexpr bool cuda_cc_peer_compiled(int major, int minor) { return cuda_cc_is_ours(major, minor); }
+
 /// "sm_86", for messages.
 inline std::string cuda_cc_name() { return "sm_" + std::to_string(kCudaCC); }
 /// "8.6", for messages.

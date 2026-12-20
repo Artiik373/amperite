@@ -87,21 +87,30 @@ __global__ void __launch_bounds__(512) plan_kernel(const int32_t* __restrict__ i
 }
 
 // Unified FP16 tensor-core MXFP4 grouped kernel: pipelined ring of 4-unit (128-element) K chunks via cp.async.cg.
-// kMaxN specializes shared activation staging (2 for decode windows <= 2, 8 for general/prefill) for higher SM occupancy.
-template <bool kDown, int kWarps, int kMaxN, int kRing, int kMinBlocks>
+// kMaxN specializes shared activation staging (2 for decode windows <= 2, 8 for general/prefill, 32 for wide groups);
+// a block runs ceil(kMaxN / 8) column tiles of 8 pairs on the same weight fragments, each tile with the same operations
+// in the same order as a lone 8-pair group.
+// h is kept as fp16 (the bf16 value the reference rounds to, then fp16 as the product reads it) and read with cp.async;
+// with kX16 so is the input, already fp16 (half_of_bf16r), else the fp32 input is rounded as it is staged.
+template <bool kDown, int kWarps, int kMaxN, int kRing, int kMinBlocks, typename Group = ExpertGroup, bool kX16 = false>
 __global__ void __launch_bounds__(kWarps * 32, kMinBlocks)
-grouped_mma_kernel(const uint8_t* const* __restrict__ blobs, const ExpertGroup* __restrict__ groups,
-                   const int32_t* __restrict__ n_groups, const float* __restrict__ x, const float* __restrict__ weights,
-                   uint16_t* __restrict__ h_ws, float* __restrict__ y_ws, int top_k, int latent, int ffn, float clamp, int g0) {
+grouped_mma_kernel(const uint8_t* const* __restrict__ blobs, const Group* __restrict__ groups,
+                   const int32_t* __restrict__ n_groups, const void* __restrict__ xv, const float* __restrict__ weights,
+                   uint16_t* __restrict__ h_ws, float* __restrict__ y_ws, int top_k, int latent, int ffn, float clamp, int g0,
+                   int h_base) {
     constexpr int kRows = kWarps * 16;
     constexpr int kThreads = kWarps * 32;
     constexpr int kUnitsStep = 4;            // 128 K elements per stage (64 bytes of nibbles, 4 bytes of scales per row)
     constexpr int kKStep = kUnitsStep * 32;  // 128
     constexpr int kXStride = kKStep + 8;     // 136 halfs
+    constexpr int kNT = (kMaxN + 7) / 8;     // column tiles
+    constexpr int kGroupRows = (int) (sizeof(Group::pair) / sizeof(int32_t));
 
     const int g_idx = g0 + blockIdx.y;
     if (n_groups != nullptr && g_idx >= *n_groups) return;
-    __shared__ ExpertGroup s_grp;
+    // h row of group entry rr: the pair's own, or (h_base >= 0) the entry's place among the launch's groups
+    auto h_row = [&](int rr, int p) { return h_base >= 0 ? (g_idx - h_base) * kGroupRows + rr : p; };
+    __shared__ Group s_grp;
     if (threadIdx.x == 0) s_grp = groups[g_idx];
     __syncthreads();
     const int gn = s_grp.n;
@@ -119,7 +128,7 @@ grouped_mma_kernel(const uint8_t* const* __restrict__ blobs, const ExpertGroup* 
             for (int rr = 0; rr < gn; ++rr) {
                 const int p = s_grp.pair[rr];
                 if (kDown) y_ws[(size_t) p * latent + row] = 0.f;
-                else h_ws[(size_t) p * ffn + row] = 0;
+                else h_ws[(size_t) h_row(rr, p) * ffn + row] = 0;
             }
         }
         return;
@@ -148,33 +157,38 @@ grouped_mma_kernel(const uint8_t* const* __restrict__ blobs, const ExpertGroup* 
             const int chunk = idx & 3;
             cp_async_cg_16(&s_qs[st][r][chunk * 16], qs + (size_t) (row0 + r) * (k_in / 2) + (size_t) (u0 + chunk) * 16);
         }
+        // gn x 128 fp16 activations: 16-byte copies where they are fp16 already
+        const int c0 = u0 * 32;
+        if constexpr (kDown || kX16) {
+            for (int idx = tid; idx < gn * (kKStep / 8); idx += kThreads) {
+                const int rr = idx >> 4, c8 = idx & 15;
+                const int p = s_grp.pair[rr];
+                const uint16_t* src = kDown ? h_ws + (size_t) h_row(rr, p) * ffn
+                                            : static_cast<const uint16_t*>(xv) + (size_t) (p / top_k) * latent;
+                cp_async_cg_16(&s_x[st][rr][c8 * 8], src + c0 + c8 * 8);
+            }
+        }
         cp_commit();
         // 4 bytes of scale per row in one coalesced 32-bit load.
         if (tid < kRows) {
             s_sc[st][tid] = __ldg(reinterpret_cast<const uint32_t*>(sc + (size_t) (row0 + tid) * units + u0));
         }
-        // Load gn x 128 activations as FP16.
-        const int c0 = u0 * 32;
-        const int total_pairs = gn * (kKStep / 2);
-        for (int idx = tid; idx < total_pairs; idx += kThreads) {
-            const int rr = idx >> 6;
-            const int c2 = idx & 63;
-            const int p = s_grp.pair[rr];
-            __half2 h2;
-            if constexpr (kDown) {
-                const uint32_t b2 = *reinterpret_cast<const uint32_t*>(h_ws + (size_t) p * ffn + c0 + c2 * 2);
-                h2 = __floats2half2_rn(bits_f32(b2 << 16), bits_f32(b2 & 0xFFFF0000u));
-            } else {
-                const float2 xv = *reinterpret_cast<const float2*>(x + (size_t) (p / top_k) * latent + c0 + c2 * 2);
-                const float2 br = __bfloat1622float2(__floats2bfloat162_rn(xv.x, xv.y));
-                h2 = __float22half2_rn(br);
+        if constexpr (!kDown && !kX16) {
+            const float* x = static_cast<const float*>(xv);
+            for (int idx = tid; idx < gn * (kKStep / 2); idx += kThreads) {
+                const int rr = idx >> 6;
+                const int c2 = idx & 63;
+                const int p = s_grp.pair[rr];
+                const float2 v = *reinterpret_cast<const float2*>(x + (size_t) (p / top_k) * latent + c0 + c2 * 2);
+                const float2 br = __bfloat1622float2(__floats2bfloat162_rn(v.x, v.y));
+                const __half2 h2 = __float22half2_rn(br);
+                *reinterpret_cast<uint32_t*>(&s_x[st][rr][c2 * 2]) = *reinterpret_cast<const uint32_t*>(&h2);
             }
-            *reinterpret_cast<uint32_t*>(&s_x[st][rr][c2 * 2]) = *reinterpret_cast<const uint32_t*>(&h2);
         }
     };
 
-    float acc0[4] = {0.f, 0.f, 0.f, 0.f};
-    float acc1[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc0[kNT][4] = {};
+    float acc1[kNT][4] = {};
     issue_stage(0, 0);
     if constexpr (kRing >= 3) {
         if (n_stages > 1) issue_stage(1, 1);
@@ -210,7 +224,7 @@ grouped_mma_kernel(const uint8_t* const* __restrict__ blobs, const ExpertGroup* 
         for (int uu = 0; uu < kUnitsStep; ++uu) {
             const uint8_t* q0 = &s_qs[st][wr0][uu * 16];
             const uint8_t* q1 = &s_qs[st][wr1][uu * 16];
-            float d[4] = {0.f, 0.f, 0.f, 0.f};
+            float d[kNT][4] = {};
 #pragma unroll
             for (int half_k = 0; half_k < 2; ++half_k) {
                 const int bo = half_k * 8;
@@ -219,54 +233,262 @@ grouped_mma_kernel(const uint8_t* const* __restrict__ blobs, const ExpertGroup* 
                 a[1] = e2m1_byte_to_half2(q1[bo + tq]);
                 a[2] = e2m1_byte_to_half2(q0[bo + 4 + tq]);
                 a[3] = e2m1_byte_to_half2(q1[bo + 4 + tq]);
-                uint32_t b0 = 0u, b1 = 0u;
-                if (g < gn) {
-                    const int xoff = uu * 32 + half_k * 16;
-                    b0 = *reinterpret_cast<const uint32_t*>(&s_x[st][g][xoff + 2 * tq]);
-                    b1 = *reinterpret_cast<const uint32_t*>(&s_x[st][g][xoff + 8 + 2 * tq]);
+#pragma unroll
+                for (int t = 0; t < kNT; ++t) {
+                    if (t * 8 >= gn) break;
+                    uint32_t b0 = 0u, b1 = 0u;
+                    const int col = t * 8 + g;
+                    if (col < gn) {
+                        const int xoff = uu * 32 + half_k * 16;
+                        b0 = *reinterpret_cast<const uint32_t*>(&s_x[st][col][xoff + 2 * tq]);
+                        b1 = *reinterpret_cast<const uint32_t*>(&s_x[st][col][xoff + 8 + 2 * tq]);
+                    }
+                    mma_f16_m16n8k16(d[t], a, b0, b1);
                 }
-                mma_f16_m16n8k16(d, a, b0, b1);
             }
             const float sv0 = e8m0_decode((uint8_t) ((sc_word0 >> (8 * uu)) & 0xFFu)) * 16384.f;
             const float sv1 = e8m0_decode((uint8_t) ((sc_word1 >> (8 * uu)) & 0xFFu)) * 16384.f;
-            if ((uu & 1) == 0) {
-                acc0[0] = fmaf(sv0, d[0], acc0[0]);
-                acc0[1] = fmaf(sv0, d[1], acc0[1]);
-                acc0[2] = fmaf(sv1, d[2], acc0[2]);
-                acc0[3] = fmaf(sv1, d[3], acc0[3]);
-            } else {
-                acc1[0] = fmaf(sv0, d[0], acc1[0]);
-                acc1[1] = fmaf(sv0, d[1], acc1[1]);
-                acc1[2] = fmaf(sv1, d[2], acc1[2]);
-                acc1[3] = fmaf(sv1, d[3], acc1[3]);
+#pragma unroll
+            for (int t = 0; t < kNT; ++t) {
+                float* acc = (uu & 1) == 0 ? acc0[t] : acc1[t];
+                acc[0] = fmaf(sv0, d[t][0], acc[0]);
+                acc[1] = fmaf(sv0, d[t][1], acc[1]);
+                acc[2] = fmaf(sv1, d[t][2], acc[2]);
+                acc[3] = fmaf(sv1, d[t][3], acc[3]);
             }
         }
         __syncthreads();
     }
-    const float acc[4] = {acc0[0] + acc1[0], acc0[1] + acc1[1], acc0[2] + acc1[2], acc0[3] + acc1[3]};
 
     // Epilogue: rows (row0 + wr0, row0 + wr1), group entries (2*tq, 2*tq + 1).
     const float inv_clamp = 1.0f / clamp;
+    auto relu2_bits = [&](float v) -> uint16_t {
+        const float rb = bf16r_hw(v);
+        if (rb <= 0.0f) return 0;
+        const float c = bf16r_hw(clamp * tanhf(rb * inv_clamp));
+        return __half_as_ushort(__float2half_rn(bf16r_hw(c * c)));
+    };
+    if constexpr (!kDown && kMaxN == kExpertGroupRowsW) {
+        // Reuse s_x memory to transpose the 32x64 output tile for coalesced 16-byte global stores along ffn.
+        if (h_base >= 0) {
+            constexpr int kEpiStride = kRows + 8;
+            uint16_t* s_epi = &s_x[0][0][0];
+            auto put_epi = [&](int rl, int rr, float v) {
+                if (rr < gn) s_epi[rr * kEpiStride + rl] = relu2_bits(v);
+            };
+#pragma unroll
+            for (int t = 0; t < kNT; ++t) {
+                put_epi(wr0, t * 8 + 2 * tq, acc0[t][0] + acc1[t][0]);
+                put_epi(wr0, t * 8 + 2 * tq + 1, acc0[t][1] + acc1[t][1]);
+                put_epi(wr1, t * 8 + 2 * tq, acc0[t][2] + acc1[t][2]);
+                put_epi(wr1, t * 8 + 2 * tq + 1, acc0[t][3] + acc1[t][3]);
+            }
+            __syncthreads();
+            const int h_row0 = (g_idx - h_base) * kGroupRows;
+            constexpr int kVecsPerRow = kRows / 8;  // 8 uint4 stores per 64 halfs
+            for (int idx = tid; idx < gn * kVecsPerRow; idx += kThreads) {
+                const int rr = idx / kVecsPerRow;
+                const int c8 = (idx % kVecsPerRow) * 8;
+                const uint4 vec = *reinterpret_cast<const uint4*>(&s_epi[rr * kEpiStride + c8]);
+                *reinterpret_cast<uint4*>(h_ws + (size_t) (h_row0 + rr) * ffn + row0 + c8) = vec;
+            }
+            return;
+        }
+    }
     auto store_val = [&](int row, int rr, float v) {
         if (rr >= gn) return;
         const int p = s_grp.pair[rr];
         if constexpr (kDown) {
             y_ws[(size_t) p * latent + row] = bf16r_hw(v * weights[p]);
         } else {
-            const float rb = bf16r_hw(v);
-            uint16_t bits = 0;
-            if (rb > 0.0f) {
-                const float c = bf16r_hw(clamp * tanhf(rb * inv_clamp));
-                const __nv_bfloat16 b = __float2bfloat16_rn(c * c);
-                bits = *reinterpret_cast<const uint16_t*>(&b);
-            }
-            h_ws[(size_t) p * ffn + row] = bits;
+            h_ws[(size_t) h_row(rr, p) * ffn + row] = relu2_bits(v);
         }
     };
-    store_val(row0 + wr0, 2 * tq, acc[0]);
-    store_val(row0 + wr0, 2 * tq + 1, acc[1]);
-    store_val(row0 + wr1, 2 * tq, acc[2]);
-    store_val(row0 + wr1, 2 * tq + 1, acc[3]);
+#pragma unroll
+    for (int t = 0; t < kNT; ++t) {
+        store_val(row0 + wr0, t * 8 + 2 * tq, acc0[t][0] + acc1[t][0]);
+        store_val(row0 + wr0, t * 8 + 2 * tq + 1, acc0[t][1] + acc1[t][1]);
+        store_val(row0 + wr1, t * 8 + 2 * tq, acc0[t][2] + acc1[t][2]);
+        store_val(row0 + wr1, t * 8 + 2 * tq + 1, acc0[t][3] + acc1[t][3]);
+    }
+}
+
+__device__ __forceinline__ uint4 ld_stream_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint8_t ld_stream_u8(const void* p) {
+    uint32_t v;
+    asm volatile("ld.global.nc.L1::no_allocate.u8 %0, [%1];" : "=r"(v) : "l"(p));
+    return (uint8_t) v;
+}
+
+// Shared-memory stride in half2s per 32-element MXFP4 unit (odd so all 32 lanes hit distinct banks).
+constexpr int kUnitH2Stride = 17;
+
+__device__ __forceinline__ float tanh_approx_f32(float x) {
+    float r;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+__device__ __forceinline__ uint16_t relu2_bits_dev(float v, float clamp, float inv_clamp) {
+    const float rb = bf16r_hw(v);
+    if (rb <= 0.0f) return 0;
+    const float c = bf16r_hw(clamp * tanh_approx_f32(rb * inv_clamp));
+    return __half_as_ushort(__float2half_rn(bf16r_hw(c * c)));
+}
+
+__device__ __forceinline__ void dot_e2m1_u4_smem(uint4 qw, const __half2* __restrict__ x0,
+                                                 const __half2* __restrict__ x1, bool two, float& s0, float& s1) {
+    const uint32_t words[4] = {qw.x, qw.y, qw.z, qw.w};
+    float a = 0.0f, b = 0.0f;
+#pragma unroll
+    for (int wi = 0; wi < 4; ++wi) {
+        const uint32_t w = words[wi];
+#pragma unroll
+        for (int bi = 0; bi < 4; ++bi) {
+            const uint32_t hbits = e2m1_byte_to_half2((w >> (bi * 8)) & 0xFFu);
+            const float2 wf = __half22float2(*reinterpret_cast<const __half2*>(&hbits));
+            const int idx = wi * 4 + bi;
+            const float2 xf0 = __half22float2(x0[idx]);
+            a = fmaf(wf.x, xf0.x, fmaf(wf.y, xf0.y, a));
+            if (two) {
+                const float2 xf1 = __half22float2(x1[idx]);
+                b = fmaf(wf.x, xf1.x, fmaf(wf.y, xf1.y, b));
+            }
+        }
+    }
+    s0 = a;
+    s1 = b;
+}
+
+// Low-register streaming MXFP4 GEMV for narrow decode windows (T <= 2): no weight smem, no inner barriers,
+// bank-conflict-free shared half2 activations, 2-deep global streaming prefetch.
+template <bool kDown, int kWarps, int kLanesPerRow, int kSteps, int kMinBlocks>
+__global__ void __launch_bounds__(kWarps * 32, kMinBlocks)
+mx4_gemv_narrow_kernel(const uint8_t* const* __restrict__ blobs, const ExpertGroup* __restrict__ groups,
+                       const int32_t* __restrict__ n_groups, const float* __restrict__ x,
+                       const float* __restrict__ weights, uint16_t* __restrict__ h_ws, float* __restrict__ y_ws,
+                       int top_k, int latent, int ffn, float clamp, int g0, int h_base) {
+    constexpr int kThreads = kWarps * 32;
+    constexpr int kRowsPerWarp = 32 / kLanesPerRow;
+    constexpr int kRows = kWarps * kRowsPerWarp;
+
+    extern __shared__ __align__(16) __half2 s_x[];  // [gn][units * kUnitH2Stride]
+
+    const int g_idx = g0 + blockIdx.y;
+    if (n_groups != nullptr && g_idx >= *n_groups) return;
+    __shared__ ExpertGroup s_grp;
+    if (threadIdx.x == 0) s_grp = groups[g_idx];
+    __syncthreads();
+
+    const int gn = s_grp.n;
+    const uint8_t* blob = blobs[s_grp.expert];
+    const int k_in = kDown ? ffn : latent;
+    const int r_out = kDown ? latent : ffn;
+    const int units = k_in >> 5;
+    const int x_tok_stride = units * kUnitH2Stride;
+    const int row0 = blockIdx.x * kRows;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int row_in_warp = lane / kLanesPerRow;
+    const int sub_lane = lane & (kLanesPerRow - 1);
+    const int row = row0 + warp * kRowsPerWarp + row_in_warp;
+
+    auto h_row = [&](int rr, int p) { return h_base >= 0 ? (g_idx - h_base) * kExpertGroupRows + rr : p; };
+
+    if (blob == nullptr) {
+        if (row < r_out && sub_lane == 0) {
+            for (int rr = 0; rr < gn; ++rr) {
+                const int p = s_grp.pair[rr];
+                if constexpr (kDown) y_ws[(size_t) p * latent + row] = 0.f;
+                else h_ws[(size_t) h_row(rr, p) * ffn + row] = 0;
+            }
+        }
+        return;
+    }
+
+    if constexpr (kDown) {
+        const int vecs = k_in >> 3;
+        for (int idx = tid; idx < gn * vecs; idx += kThreads) {
+            const int ri = idx / vecs, v = idx - ri * vecs;
+            const int u = v >> 2, c = v & 3;
+            const int p = s_grp.pair[ri];
+            const uint4 val = __ldg(reinterpret_cast<const uint4*>(h_ws + (size_t) h_row(ri, p) * ffn) + v);
+            __half2* dst = s_x + ri * x_tok_stride + u * kUnitH2Stride + c * 4;
+            dst[0] = *reinterpret_cast<const __half2*>(&val.x);
+            dst[1] = *reinterpret_cast<const __half2*>(&val.y);
+            dst[2] = *reinterpret_cast<const __half2*>(&val.z);
+            dst[3] = *reinterpret_cast<const __half2*>(&val.w);
+        }
+    } else {
+        const int pairs = k_in >> 1;
+        for (int idx = tid; idx < gn * pairs; idx += kThreads) {
+            const int ri = idx / pairs, c2 = idx - ri * pairs;
+            const int u = c2 >> 4, c = c2 & 15;
+            const int p = s_grp.pair[ri];
+            const float2 v = __ldg(reinterpret_cast<const float2*>(x + (size_t) (p / top_k) * latent) + c2);
+            const float2 br = __bfloat1622float2(__floats2bfloat162_rn(v.x, v.y));
+            s_x[ri * x_tok_stride + u * kUnitH2Stride + c] = __float22half2_rn(br);
+        }
+    }
+    __syncthreads();
+
+    if (row >= r_out) return;
+
+    const uint8_t* qs1 = blob;
+    const uint8_t* sc1 = qs1 + (size_t) ffn * (latent / 2);
+    const uint8_t* qs2 = sc1 + (size_t) ffn * (latent / 32);
+    const uint8_t* sc2 = qs2 + (size_t) latent * (ffn / 2);
+    const uint8_t* qs = (kDown ? qs2 : qs1) + (size_t) row * (k_in / 2);
+    const uint8_t* sc = (kDown ? sc2 : sc1) + (size_t) row * units;
+
+    const bool two = (gn > 1);
+    // 2-deep prefetch keeps registers low for high occupancy while overlapping DRAM latency.
+    uint4 qw_cur = ld_stream_u4(qs + sub_lane * 16);
+    uint8_t sb_cur = ld_stream_u8(sc + sub_lane);
+    float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kSteps; ++s) {
+        uint4 qw_nxt;
+        uint8_t sb_nxt;
+        if (s + 1 < kSteps) {
+            const int un = sub_lane + (s + 1) * kLanesPerRow;
+            qw_nxt = ld_stream_u4(qs + un * 16);
+            sb_nxt = ld_stream_u8(sc + un);
+        }
+        const int u = sub_lane + s * kLanesPerRow;
+        const float sv = e8m0_decode(sb_cur) * 16384.f;
+        const __half2* x0 = s_x + u * kUnitH2Stride;
+        float d0 = 0.0f, d1 = 0.0f;
+        dot_e2m1_u4_smem(qw_cur, x0, x0 + x_tok_stride, two, d0, d1);
+        acc0 = fmaf(sv, d0, acc0);
+        if (two) acc1 = fmaf(sv, d1, acc1);
+        qw_cur = qw_nxt;
+        sb_cur = sb_nxt;
+    }
+
+#pragma unroll
+    for (int off = kLanesPerRow >> 1; off > 0; off >>= 1) {
+        acc0 += __shfl_xor_sync(0xffffffffu, acc0, off);
+        if (two) acc1 += __shfl_xor_sync(0xffffffffu, acc1, off);
+    }
+
+    if (sub_lane == 0) {
+        const float inv_clamp = 1.0f / clamp;
+        const int p0 = s_grp.pair[0];
+        if constexpr (kDown) y_ws[(size_t) p0 * latent + row] = bf16r_hw(acc0 * weights[p0]);
+        else h_ws[(size_t) h_row(0, p0) * ffn + row] = relu2_bits_dev(acc0, clamp, inv_clamp);
+        if (two) {
+            const int p1 = s_grp.pair[1];
+            if constexpr (kDown) y_ws[(size_t) p1 * latent + row] = bf16r_hw(acc1 * weights[p1]);
+            else h_ws[(size_t) h_row(1, p1) * ffn + row] = relu2_bits_dev(acc1, clamp, inv_clamp);
+        }
+    }
 }
 
 __global__ void __launch_bounds__(256) combine_kernel(const float* __restrict__ y_ws, float* __restrict__ out, int top_k,
@@ -332,34 +554,74 @@ void experts_plan(const ExpertDims& d, const int32_t* ids, int n_tokens, ExpertG
 
 void experts_groups(const ExpertDims& d, const uint8_t* const* blobs, const ExpertGroup* groups, const int32_t* n_groups,
                     const float* x, const float* weights, int n_tokens, uint16_t* h_ws, float* y_ws, int first, int end,
-                    void* stream) {
+                    void* stream, bool h_by_group) {
     check_dims(d);
     if (n_tokens <= 0 || first >= end) return;
     constexpr int kMaxGridY = 65535;
     const bool narrow = (n_tokens <= 2);
+    const bool gemv_ok = narrow && d.latent == 768 && d.ffn == 4096;
+    const int h_base = h_by_group ? first : -1;
     for (int g0 = first; g0 < end; g0 += kMaxGridY) {
         const int ng = std::min(kMaxGridY, end - g0);
-        if (narrow) {
+        if (gemv_ok) {
+            const size_t smem_x = (size_t) 2 * (d.latent / 32) * kUnitH2Stride * sizeof(__half2);
+            mx4_gemv_narrow_kernel<false, 8, 8, 3, 4><<<dim3(d.ffn / 32, ng), 256, smem_x, as_stream(stream)>>>(
+                blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0, h_base);
+        } else if (narrow) {
             grouped_mma_kernel<false, 4, 2, 2, 6><<<dim3(d.ffn / 64, ng), 128, 0, as_stream(stream)>>>(
-                blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0);
+                blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0, h_base);
         } else {
             grouped_mma_kernel<false, 4, kExpertGroupRows, 3, 4><<<dim3(d.ffn / 64, ng), 128, 0, as_stream(stream)>>>(
-                blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0);
+                blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0, h_base);
         }
         check_launch("experts up");
     }
     for (int g0 = first; g0 < end; g0 += kMaxGridY) {
         const int ng = std::min(kMaxGridY, end - g0);
-        if (narrow) {
+        if (gemv_ok) {
+            const size_t smem_x = (size_t) 2 * (d.ffn / 32) * kUnitH2Stride * sizeof(__half2);
+            mx4_gemv_narrow_kernel<true, 8, 32, 4, 4><<<dim3(d.latent / 8, ng), 256, smem_x, as_stream(stream)>>>(
+                blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0, h_base);
+        } else if (narrow) {
             grouped_mma_kernel<true, 2, 2, 2, 6><<<dim3(d.latent / 32, ng), 64, 0, as_stream(stream)>>>(
-                blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0);
+                blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0, h_base);
         } else {
             grouped_mma_kernel<true, 2, kExpertGroupRows, 3, 4><<<dim3(d.latent / 32, ng), 64, 0, as_stream(stream)>>>(
-                blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0);
+                blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0, h_base);
         }
         check_launch("experts down");
     }
     finish("experts_groups", stream);
+}
+
+__global__ void half_of_bf16r_kernel(const float* __restrict__ x, uint16_t* __restrict__ out, int64_t n) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        out[i] = __half_as_ushort(__float2half_rn(bf16r_hw(x[i])));
+}
+
+void half_of_bf16r(const float* x, uint16_t* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    half_of_bf16r_kernel<<<(unsigned) std::min<int64_t>((n + 255) / 256, 4096), 256, 0, as_stream(stream)>>>(x, out, n);
+    finish("half_of_bf16r", stream);
+}
+
+void experts_groups_wide(const ExpertDims& d, const uint8_t* const* blobs, const ExpertGroupW* groups, const uint16_t* x16,
+                         const float* weights, uint16_t* h_ws, float* y_ws, int first, int end, void* stream) {
+    check_dims(d);
+    constexpr int kMaxGridY = 65535;
+    for (int g0 = first; g0 < end; g0 += kMaxGridY) {
+        const int ng = std::min(kMaxGridY, end - g0);
+        grouped_mma_kernel<false, 8, kExpertGroupRowsW, 2, 2, ExpertGroupW, true><<<dim3(d.ffn / 128, ng), 256, 0, as_stream(stream)>>>(
+            blobs, groups, nullptr, x16, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0, first);
+        check_launch("experts wide up");
+    }
+    for (int g0 = first; g0 < end; g0 += kMaxGridY) {
+        const int ng = std::min(kMaxGridY, end - g0);
+        grouped_mma_kernel<true, 4, kExpertGroupRowsW, 2, 3, ExpertGroupW, true><<<dim3(d.latent / 64, ng), 128, 0, as_stream(stream)>>>(
+            blobs, groups, nullptr, x16, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0, first);
+        check_launch("experts wide down");
+    }
+    finish("experts_groups_wide", stream);
 }
 
 void experts_combine(const ExpertDims& d, const float* y_ws, float* out, int n_tokens, void* stream) {

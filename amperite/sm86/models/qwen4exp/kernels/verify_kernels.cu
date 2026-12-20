@@ -813,17 +813,6 @@ __global__ void ident_hits_kernel(const int32_t* __restrict__ ids, int n, int32_
     if (i == 0) *count = n;
 }
 
-// E = the widest element the row size divides into (16, 4 or 1 bytes): a Q6_K head row of 2560 values is 2100 bytes
-template<typename E>
-__global__ void gather_rows_kernel(const E* __restrict__ src, long long row_e, const int32_t* __restrict__ ids,
-                                   long long n, E* __restrict__ dst) {
-    const long long total = n * row_e;
-    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (long long) gridDim.x * blockDim.x) {
-        const long long r = i / row_e, o = i - r * row_e;
-        dst[i] = src[(long long) ids[r] * row_e + o];
-    }
-}
-
 __global__ void map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, int n) {
     const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
     if (i < n) ids[i] = table[ids[i]];
@@ -887,17 +876,6 @@ void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t*
     check("ident_hits");
 }
 
-void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream) {
-    cudaStream_t s = (cudaStream_t) stream;
-    if (row_bytes % 16 == 0)
-        gather_rows_kernel<<<48 * 8, 256, 0, s>>>((const uint4*) src, row_bytes / 16, ids, n, (uint4*) dst);
-    else if (row_bytes % 4 == 0)
-        gather_rows_kernel<<<48 * 8, 256, 0, s>>>((const uint32_t*) src, row_bytes / 4, ids, n, (uint32_t*) dst);
-    else
-        gather_rows_kernel<<<48 * 8, 256, 0, s>>>(src, row_bytes, ids, n, dst);
-    check("gather_rows");
-}
-
 void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
     if (n <= 0) return;
     map_ids_kernel<<<(unsigned) ((n + 63) / 64), 64, 0, (cudaStream_t) stream>>>(ids, table, n);
@@ -934,8 +912,11 @@ void mtp_take_row(float* R, int64_t R_stride, float* inj, int64_t inj_stride, fl
 
 namespace {
 // Whether the chain goes on past draft j (probability p, the earlier ones in hist): the same arithmetic, in the same
-// order, as the host's (draft_keep with the threshold at th_bits[0], or the DraftRule that follows it when on).
+// order, as the host's (draft_keep with the threshold at th_bits[0], or the DraftRule that follows it when on), and
+// not past the draft cap after the rule (0: none).
 __device__ bool mtp_chain_keep(const float* hist, float p, int j, const int32_t* th_bits) {
+    const int cap = th_bits[1 + basalt::core::kDraftRuleWords];
+    if (cap > 0 && j + 1 >= cap) return false;
     const basalt::core::DraftRule* r = (const basalt::core::DraftRule*) (th_bits + 1);
     if (r->on > 0.5f) {
         if (j >= basalt::core::kDraftRuleMax) return false;

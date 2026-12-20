@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -32,6 +33,7 @@ struct FlagStore {
     int adapt_every = -1;
     float adapt_decay = -1.f;
     bool resident_experts = false;
+    int prefill_rows = 0;
 };
 FlagStore& flag_store() {
     static FlagStore s;
@@ -91,7 +93,9 @@ public:
 
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
         if (r.pos + r.n_tokens > eng_.max_ctx()) return {model::Status::Refused, "mistral5: prompt exceeds the context"};
-        const int step = eng_.chunk_rows();
+        // equal pieces of at most chunk_rows rows
+        const int parts = (r.n_tokens + eng_.chunk_rows() - 1) / eng_.chunk_rows();
+        const int step = parts > 0 ? (r.n_tokens + parts - 1) / parts : 1;
         for (int at = 0; at < r.n_tokens; at += step) {
             if (r.stop && r.stop()) return {model::Status::Error, "cancelled"};
             const int chunk = std::min(step, r.n_tokens - at);
@@ -265,6 +269,7 @@ public:
         opts.adapt_every = flag_store().adapt_every;
         opts.adapt_decay = flag_store().adapt_decay;
         opts.resident_experts = flag_store().resident_experts;
+        opts.prefill_rows = flag_store().prefill_rows;
         opts.kv_int8 = req.kv == "int8";
         std::string err;
         if (!eng_.load(opts, err)) return {model::Status::Error, err};
@@ -339,10 +344,16 @@ public:
             basalt::log::error("basalt mistral5", "--drafter %s: mistral5 drafts with mtp only", value.text);
             code = 2;
             return true;
-        case model::Flag::prefill: {   // prompts run in the engine's fixed chunks
+        case model::Flag::prefill: {   // rows of one prompt part: auto or a count (under 512: 256-row chunks)
             const std::string v = args.next(row.name);
             if (v == "auto") return true;
-            basalt::log::error("basalt mistral5", "--prefill %s: mistral5 takes auto only", v.c_str());
+            char* end = nullptr;
+            const long n = std::strtol(v.c_str(), &end, 10);
+            if (end != v.c_str() && *end == '\0' && n > 0) {
+                flag_store().prefill_rows = (int) n;
+                return true;
+            }
+            basalt::log::error("basalt mistral5", "--prefill %s: mistral5 takes auto or a row count", v.c_str());
             code = 2;
             return true;
         }

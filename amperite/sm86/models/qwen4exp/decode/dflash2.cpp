@@ -51,6 +51,9 @@ void Dflash2Drafter::destroy_batch_graphs() {
         if (g.exec != nullptr) cudaGraphExecDestroy(g.exec);
     batch_graphs_.clear();
     batch_warmed_ = false;
+    for (cudaGraphExec_t g : parts_)
+        if (g) cudaGraphExecDestroy(g);
+    parts_.clear();
 }
 
 Dflash2Drafter::~Dflash2Drafter() {
@@ -201,8 +204,8 @@ void Dflash2Drafter::kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s)
     gemm(w.data(), r.data(), y.data(), (int) m, n_embd_, ln.act, T, ln.ws, s);
 }
 
-uint64_t Dflash2Drafter::ring_set_bytes() const {
-    return (uint64_t) c_.layers * 2 * (uint64_t) cap_ * (uint64_t) c_.n_kv * (uint64_t) c_.head_dim * 2;
+uint64_t Dflash2Drafter::ring_set_bytes(const Dflash2Config& c) {
+    return (uint64_t) c.layers * 2 * (uint64_t) ring_cells(c) * (uint64_t) c.n_kv * (uint64_t) c.head_dim * 2;
 }
 
 void Dflash2Drafter::forget_before(int sess, int64_t pos) {
@@ -415,6 +418,131 @@ bool Dflash2Drafter::retire_scratch(std::string& err) {
     return !batch_failed_;
 }
 
+void Dflash2Drafter::pre_attn(int l, cudaStream_t s) {
+    const int B = c_.block;
+    const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim;
+    const int groups = (int) (N / c_.conv_group);
+    kernels::WindowSegs segs;
+    segs.n = 1;
+    segs.row0[1] = B;
+    const Layer& D = L_[(size_t) l];
+    wg::norm_pack(x_, D.attn_norm, c_.eps, N, B, act_, xn_, s);
+    {
+        const Mat* w[1] = {&D.conv_a};
+        const int64_t r[1] = {4LL * groups};
+        float* y[1] = {dyn_};
+        gemm(w, r, y, 1, N, act_, B, lane_[0].ws, s);
+    }
+    kernels::dyn_conv2_bf16(xn_, dyn_, 4LL * groups, D.base_a, act_, B, N, c_.conv_group, s, &segs);
+    const Mat* w[3] = {&D.q, &D.k, &D.v};
+    const int64_t r[3] = {AQ, KV, KV};
+    float* y[3] = {q_, kb_, vb_};
+    gemm(w, r, y, 3, N, act_, B, lane_[0].ws, s);
+}
+
+void Dflash2Drafter::post_attn(int l, cudaStream_t s) {
+    const int B = c_.block;
+    const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim;
+    const int groups = (int) (N / c_.conv_group);
+    kernels::WindowSegs segs;
+    segs.n = 1;
+    segs.row0[1] = B;
+    const Layer& D = L_[(size_t) l];
+    {
+        const Mat* w[1] = {&D.o};
+        const int64_t r[1] = {N};
+        float* y[1] = {tmp_};
+        gemm(w, r, y, 1, AQ, act_, B, lane_[0].ws, s, kernels::q8mma::Table::Projection);
+    }
+    kernels::dyn_conv2_add(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_a + 2 * N, x_, B, N, c_.conv_group, s, &segs);
+    wg::norm_pack(x_, D.post_norm, c_.eps, N, B, act_, xn_, s);
+    {
+        const Mat* w[1] = {&D.conv_f};
+        const int64_t r[1] = {4LL * groups};
+        float* y[1] = {dyn_};
+        gemm(w, r, y, 1, N, act_, B, lane_[0].ws, s);
+    }
+    kernels::dyn_conv2_bf16(xn_, dyn_, 4LL * groups, D.base_f, act_, B, N, c_.conv_group, s, &segs);
+    {
+        const Mat* w[2] = {&D.gate, &D.up};
+        const int64_t r[2] = {c_.ff, c_.ff};
+        float* y[2] = {g_, u_};
+        gemm(w, r, y, 2, N, act_, B, lane_[0].ws, s, kernels::q8mma::Table::SwiGLU);
+    }
+    kernels::swiglu_bf16(g_, u_, act_, B, c_.ff, c_.ff, s);
+    {
+        const Mat* w[1] = {&D.down};
+        const int64_t r[1] = {N};
+        float* y[1] = {tmp_};
+        gemm(w, r, y, 1, c_.ff, act_, B, lane_[0].ws, s, kernels::q8mma::Table::Projection);
+    }
+    kernels::dyn_conv2_add(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, x_, B, N, c_.conv_group, s, &segs);
+}
+
+void Dflash2Drafter::head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in) {
+    const int D1 = c_.block - 1;
+    const int64_t N = n_embd_;
+    wg::norm_pack(x_ + N, norm_, c_.eps, N, D1, act_, xn_, s);
+    if (topk_scr_ != nullptr) {
+        kernels::head_topk::run(static_cast<const uint16_t*>(act_), D1, D1, D1, i8_planes_, i8_scales_, vocab_map_.map(),
+                                vocab_map_.on() ? vocab_map_.rows() : n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s);
+    } else if (screen_ != nullptr) {
+        kernels::native_quantize_q8_1(xn_, hq_, (int) N, D1, s);
+        kernels::q80_screen_topk(screen_, head_->weights(), hq_, (int) N, n_vocab_, D1, c_.top_k, screen_scr_, lp_,
+                                 kernels::kLogprobStride, s, head_->planes());
+    } else {
+        head_logits(xn_, D1, s);
+        kernels::row_logprobs(logits_, D1, (int) n_vocab_, picks_, c_.top_k, lp_, lp_scr_, s);
+    }
+    {
+        const Mat* w[1] = {&sel_h_};
+        const int64_t r[1] = {c_.rank};
+        float* y[1] = {selh_};
+        gemm(w, r, y, 1, N, act_, D1, lane_[0].ws, s);
+    }
+    kernels::CandidateDraw draw;
+    if (draw_in != nullptr && draw_in->temperature > 0.0f) {
+        draw = *draw_in;
+        bind_draw_bank(draw, nullptr, 0, D1, c_.top_k, q_ids_, q_p_);
+    }
+    kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, solo_ids_, conf_, draw, s,
+                            nullptr, nullptr, pairs_, {col_of_, pred_all_, succ_all_});
+}
+
+void Dflash2Drafter::part(int k, cudaStream_t s, const kernels::CandidateDraw* draw_in) {
+    kernels::PdlScope pdl(true, true);
+    if (k == 0) native_embed()->gather_dev(tok_, 1, x_, s);
+    else post_attn(k - 1, s);
+    if (k < c_.layers) pre_attn(k, s);
+    else head_pick(s, draw_in);
+}
+
+void Dflash2Drafter::run_part(int k, cudaStream_t s) {
+    if (graphs_ && parts_.size() == (size_t) c_.layers + 1) {
+        cudaGraphExec_t& g = parts_[(size_t) k];
+        if (!g) {
+            cudaGraph_t graph = nullptr;
+            bool ok = cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) == cudaSuccess;
+            if (ok) {
+                part(k, s);
+                ok = cudaStreamEndCapture(s, &graph) == cudaSuccess && cudaGraphInstantiateWithFlags(&g, graph, 0) == cudaSuccess;
+            }
+            if (graph) cudaGraphDestroy(graph);
+            if (!ok) {
+                (void) cudaGetLastError();
+                if (g) cudaGraphExecDestroy(g);
+                g = nullptr;
+                graphs_ = false;
+                basalt::log::warn("basalt dflash2", "the drafter's graphs failed to capture; it launches its kernels one by one");
+            }
+        }
+        if (g && cudaGraphLaunch(g, s) == cudaSuccess) return;
+        (void) cudaGetLastError();
+        graphs_ = false;
+    }
+    part(k, s);
+}
+
 bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err,
                            const kernels::CandidateDraw* draw_in) {
     if (!retire_scratch(err)) return false;
@@ -446,33 +574,15 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
     if (vocab_map_.on() && !vocab_map_.send(&anchor, 1, s, "dflash2", err)) return false;
     if (!draft_ok(cudaMemcpyAsync(x_ + N, mask_x_, (size_t) D1 * N * 4, cudaMemcpyDeviceToDevice, s), err)) return false;
-    native_embed()->gather_dev(tok_, 1, x_, s);
-    kernels::WindowSegs segs;
-    segs.n = 1;
-    segs.row0[1] = B;
+    if (parts_.empty() && rounds > 0) parts_.assign((size_t) c_.layers + 1, nullptr);
     kernels::RopeSpec rope;
     rope.rot = c_.head_dim;
     rope.theta = c_.theta;
-    // the block's kernels start as programmatic dependents (each stages its weights while the one before it finishes)
-    std::optional<kernels::PdlScope> pdl(std::in_place, true, true);
     for (int l = 0; l < c_.layers; ++l) {
+        run_part(l, s);
+        const kernels::PdlScope pdl(true, true);
         const Layer& D = L_[(size_t) l];
         const Ring& rg = rings_[(size_t) sess][(size_t) l];
-        // attention, between the convolution's two halves
-        wg::norm_pack(x_, D.attn_norm, c_.eps, N, B, act_, xn_, s);
-        {
-            const Mat* w[1] = {&D.conv_a};
-            const int64_t r[1] = {4LL * groups};
-            float* y[1] = {dyn_};
-            gemm(w, r, y, 1, N, act_, B, lane_[0].ws, s);
-        }
-        kernels::dyn_conv2_bf16(xn_, dyn_, 4LL * groups, D.base_a, act_, B, N, c_.conv_group, s, &segs);
-        {
-            const Mat* w[3] = {&D.q, &D.k, &D.v};
-            const int64_t r[3] = {AQ, KV, KV};
-            float* y[3] = {q_, kb_, vb_};
-            gemm(w, r, y, 3, N, act_, B, lane_[0].ws, s);
-        }
         kernels::attn_qk_prepare(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3, B, c_.n_head, c_.n_kv, qo_, rg.k, rg.v,
                                  pos, s, c_.head_dim, false, cap_);
         kernels::GqaWindowSeg gs;
@@ -485,67 +595,11 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         gs.cap = cap_;
         gs.causal = c_.causal;
         { std::lock_guard<std::mutex> guard(from_mu_); gs.min_pos = std::min(from_[(size_t) sess], pos); }
-        // one segment: every split of the context the plain layout gives (a batch draft's many segments take the wide one)
         kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, att_cells_, nullptr, s, false,
                                       static_cast<uint16_t*>(act_));
-        {
-            const Mat* w[1] = {&D.o};
-            const int64_t r[1] = {N};
-            float* y[1] = {tmp_};
-            gemm(w, r, y, 1, AQ, act_, B, lane_[0].ws, s, kernels::q8mma::Table::Projection);
-        }
-        kernels::dyn_conv2_add(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_a + 2 * N, x_, B, N, c_.conv_group, s, &segs);
-        // the MLP, likewise
-        wg::norm_pack(x_, D.post_norm, c_.eps, N, B, act_, xn_, s);
-        {
-            const Mat* w[1] = {&D.conv_f};
-            const int64_t r[1] = {4LL * groups};
-            float* y[1] = {dyn_};
-            gemm(w, r, y, 1, N, act_, B, lane_[0].ws, s);
-        }
-        kernels::dyn_conv2_bf16(xn_, dyn_, 4LL * groups, D.base_f, act_, B, N, c_.conv_group, s, &segs);
-        {
-            const Mat* w[2] = {&D.gate, &D.up};
-            const int64_t r[2] = {c_.ff, c_.ff};
-            float* y[2] = {g_, u_};
-            gemm(w, r, y, 2, N, act_, B, lane_[0].ws, s, kernels::q8mma::Table::SwiGLU);
-        }
-        kernels::swiglu_bf16(g_, u_, act_, B, c_.ff, c_.ff, s);
-        {
-            const Mat* w[1] = {&D.down};
-            const int64_t r[1] = {N};
-            float* y[1] = {tmp_};
-            gemm(w, r, y, 1, c_.ff, act_, B, lane_[0].ws, s, kernels::q8mma::Table::Projection);
-        }
-        kernels::dyn_conv2_add(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, x_, B, N, c_.conv_group, s, &segs);
     }
-    // rows 1 .. B - 1: the head's candidates, the selector's projection, one path through them
-    wg::norm_pack(x_ + N, norm_, c_.eps, N, D1, act_, xn_, s);
-    if (topk_scr_ != nullptr) {
-        kernels::head_topk::run(static_cast<const uint16_t*>(act_), D1, D1, D1, i8_planes_, i8_scales_, vocab_map_.map(),
-                                vocab_map_.on() ? vocab_map_.rows() : n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s);
-    } else if (screen_ != nullptr) {
-        kernels::native_quantize_q8_1(xn_, hq_, (int) N, D1, s);
-        kernels::q80_screen_topk(screen_, head_->weights(), hq_, (int) N, n_vocab_, D1, c_.top_k, screen_scr_, lp_,
-                                 kernels::kLogprobStride, s, head_->planes());
-    } else {
-        head_logits(xn_, D1, s);
-        kernels::row_logprobs(logits_, D1, (int) n_vocab_, picks_, c_.top_k, lp_, lp_scr_, s);
-    }
-    {
-        const Mat* w[1] = {&sel_h_};
-        const int64_t r[1] = {c_.rank};
-        float* y[1] = {selh_};
-        gemm(w, r, y, 1, N, act_, D1, lane_[0].ws, s);
-    }
-    kernels::CandidateDraw draw;
-    if (draw_in != nullptr && draw_in->temperature > 0.0f) {
-        draw = *draw_in;
-        bind_draw_bank(draw, nullptr, 0, D1, c_.top_k, q_ids_, q_p_);
-    }
-    kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, solo_ids_, conf_, draw, s,
-                            nullptr, nullptr, pairs_, {col_of_, pred_all_, succ_all_});
-    pdl.reset();
+    if (draw_in != nullptr && draw_in->temperature > 0.0f) part(c_.layers, s, draw_in);
+    else run_part(c_.layers, s);
     if (!draft_ok(cudaMemcpyAsync(h_ids_, solo_ids_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s), err) ||
         !draft_ok(cudaMemcpyAsync(h_conf_, conf_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s), err)) return false;
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: draft failed on the device"; return false; }

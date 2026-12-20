@@ -123,6 +123,24 @@ Upstream commit `2e7b482a` (`basalt/main`). Nothing here is measured on Ampere y
 | Inkling 2 DSpark (`dspark.cpp`) | Batched drafting now keeps upstream's D2H copies of draft ids and confidences (fixes stale `take()` reads). | Drafts in batched mode now reflect the current step; target verifies every token. |
 | Split twins and patches | `layer.cpp` twin replaced by patches in `layer_internal.hpp`, `layer_ops.cpp`, `layer_run.cpp`; `dflash2_load.cpp` patched for 2-bit screen budget and `tap_mean`; `iq_kernels` parts and converter twins (`convert.py`, `convert_sources.py`, `model_sections.py`, `checkpoint_draft.py`, `checkpoint_tensors.py`) reconciled. | None intended. |
 
+## Upstream Basalt 0.10.0 merge
+
+Upstream tag `v0.10.0` (`cad2bacd`). Out-of-scope targets (`deepseek41`, `qwen35`, `qwen35moe`, `gemma4`, `mid_chain`, `PEER_ADA`, `PEER_AMPERE`, and `hc_fp8_mix_ref_parity`) stay out.
+
+| Path | Change | Numerics |
+|---|---|---|
+| `native_bf16.cu` | L2 weight prefetch before `pdl_wait()` in `bf16_f32_mmvf_kernel`; keeps `rb = 2` register-cached multi-token kernel. | None. |
+| `row_norm.cu` | Added `layernorm_rows` (`block_total` + `layernorm_rows_kernel`). | Within `1.66e-7` of FP64; row-independent. |
+| `shared_expert.cu` | `shared_tiles(n_tok)` routes 2–3 token windows to tiled INT8-row MMVQ kernels. | None intended. |
+| `verify_kernels.cu`, `mtp/{forward,load}.cpp` | Removed duplicate `gather_rows`, added draft `cap` word in `mtp_chain_keep`, exposed `dec_draft_hcf()`, ported `MtpDrafter::{host_bytes,working_floor_bytes}`. In-place VMM batch views stay out. | None intended. |
+| `head_split.cpp`, `record_qsa.cpp` | Added `peer_head_compiled` guard; fused QSA selection branch (`bf16_gemv_fp32_mmvf_pair` + `qsa_dec_idx_post`) for non-batch windows. | None intended. |
+| `dflash2.{hpp,cpp}` | Added `ring_set_bytes`, `ring_cells`, and CUDA graph capture for drafter layers; preserves BF16 head and 2-bit Q8_0 screen; runs `head_pick` directly when `temperature > 0`. | Drafts only; target verifies every token. |
+| `iq_kernels.{cu,cuh}`, `mxfp4_{cpasync,expert_staged}.cuh` | Added `cp.async` staged MXFP4/native gate-up/down kernels, `native_expert_gateless`, `Relu2` (with `pdl_launch_dependents()`), and `native_scales_supported` in `amperite/sm86/kernels/cuda/`. Upstream `src/kernels/cuda/iq_kernels{,_launch}` stay at `HEAD` because `dec_moe_prelude.cuh` includes them directly. | Bitwise equal to prior kernels on `iq_multi_parity`. |
+| Muse Glimmer 1.5 (`museglimmer`) | Added `sm_86` twins: `window_gemm_nvfp4.cu` (`TM=false`, pure `cp.async` + software `e2m1x8_bf16x2_scaled` + `m16n8k16`), `attn_prompt.cu` (double-buffered `cp.async` FlashAttention-2 for FP16/FP8/INT8/NVFP4 KV), and `prompt.cpp` (W4A16 BF16 Tensor Core dequant + `cublasGemmEx(CUBLAS_COMPUTE_32F)`). Guarded TMA asm in `window_gemm.cuh` at `__CUDA_ARCH__ >= 900`. | Prompt uses W4A16 instead of W4A4; end-to-end KLD not run (no local pack). |
+| Mistral 5 Nano (`mistral5`) | Kept Amperite's own `sm_86` stack and WIP optimizations (upstream `src/models/mistral5/` uses `sm_90+` clusters/mbarrier/`mxf8f6f4`; Amperite already uses tight key sizing, coalesced `uint4` `__ldg` loads, FP16 TC logits, and histogram radix top-k). | Unchanged. |
+
+Development checks on RTX 3090 (`sm_86`, 290.50 W, CUDA 13.5, Windows x64): `museglimmer_{adapter_test,attn_parity,glue_parity,kv_nvfp4_parity}`, `mistral5_{geometry_test,cpu_experts_test,kernels_parity}`, `iq_multi_parity`, `bf16_gemv_parity`, `row_norm_parity`, `window_gemm_parity`, and `shared_expert_parity` all passed. `museglimmer_kv_nvfp4_parity` prompt NVFP4 vs double reference: max abs `0.000234–0.000293`, rms `7.2e-5–8.3e-5`. `row_norm_parity` `layernorm_rows`: worst `1.66e-7` of FP64; `layernorm_affine_rows`: 0 ULP. End-to-end model KLD/tok/s for Muse Glimmer 1.5 and Qwen4exp are not yet measured on this merge.
+
 ## Qwen4exp packs kept as stored
 
 `python amperite/sm86/tools/convert/convert.py --exl3 DIR --as-stored --out PACK` packs a BF16-cored EXL3 checkpoint

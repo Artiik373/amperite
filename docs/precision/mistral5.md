@@ -25,8 +25,10 @@ packs (such as `mistral5` MC-MXFP4-Q8_0 GGUFs), dense matrices stay in native Q8
   FP16 Tensor Cores (`mma.m16n8k16`, fp32 accumulation).
 - Sparse MQA: `Q*K^T` uses BF16 Tensor Cores (`mma.m16n8k16`, fp32 accumulation) and `P*V` accumulates in full fp32.
 - KV cache: `bf16` (default) keeps K and V rounded to bf16. `int8` rounds each value to bf16, then stores
-  `clamp(rint(x / s), -127, 127)` with `s = fp16(amax / 127)` per 64 channels. The attention kernel widens K to
-  `bf16(code * s)` for the `Q*K^T` Tensor Core product and V to `code * s` in fp32 (exact) for `P*V`.
+  `clamp(rint(x / s), -127, 127)` with `s = fp16(amax / 127)` per 64 channels. The attention kernel widens the K codes
+  to bf16 (exact), runs `Q*K^T` per 64-channel group on the Tensor Cores and multiplies each group's fp32 sum by the
+  key's `s`; V becomes `code * s` in fp32 (exact) for `P*V`. Against its CPU reference the kernel is within fp32
+  rounding; the format's own error against the bf16 cache is checked by rms in `kernels_parity.cpp`.
 - Router: sigmoid score, bias in score space, weights sum-normalised times 3.16.
 - Logits are fp32.
 
@@ -34,8 +36,12 @@ packs (such as `mistral5` MC-MXFP4-Q8_0 GGUFs), dense matrices stay in native Q8
 
 - BF16 packs: decode windows (`n <= 8`) use `bf16_gemv_fp32_mmvf_multi`/`pair` (fp32 accumulation), prompts (`n > 8`) use
   `bf16_linear` (BF16 Tensor Core `mma.m16n8k16`, fp32 accumulation).
-- Q8_0 packs: decode windows (`n <= 8`) use `native_quantize_q8_1` + `native_q8_planes_mmvq` / `mmvq_segments`; prompts
-  (`n > 8`) use `prefill::q8::gemm` / `gemm_segmented` (INT8 Tensor Core DP4A/IMMA, fp32 accumulation).
+- Q8_0 packs: decode windows (`n <= 8`) use `q8_quantize_sm86` + `q8_gemv_sm86` / `q8_gemv_sm86_segments` (in chunks of
+  up to 4 tokens); prompts (`n > 8`) use `prefill::q8::gemm` / `gemm_segmented` (INT8 Tensor Core DP4A/IMMA, fp32
+  accumulation).
+- Trunk MoE blocks follow `shortcut_moe_pos1`: the shortcut read for the router and `routed_expert_down_proj` is taken
+  from the block's input wide-residual streams before the mixer updates them. (MTP has no wide streams and reads the
+  post-attention residual.)
 - Decode windows and prompt chunks therefore use different summation orders for the same projection. The drafter (MTP)
   only proposes tokens; the main model verifies every draft token.
 
@@ -45,11 +51,14 @@ Kernel sums differ from the double references in order; parity tolerances are se
 Window invariance (one pass of `T` tokens equals narrower passes) is checked bit for bit for GDP, attention, and experts.
 
 - GPU routed experts (`experts.cu`): decode E2M1 codes to FP16 (`x << 9`, scaled by `2^-14`) and accumulate 32-weight
-  units on FP16 Tensor Cores (`mma.m16n8k16`, fp32 accumulation) before multiplying by the E8M0 block scale. Against the
-  double reference, single experts match within 1 BF16 ULP; under 51x cancellation across 10 experts, relative error can
-  reach `3.59e-2` (`kernels_parity.cpp` tolerance `4.0e-2`, `max_abs <= 2.0`).
-- CPU routed experts (`cpu_experts.cpp`): AVX2+FMA sums each 32-weight unit in fp32 before scaling (`max_rel 4.94e-5` vs
-  `ref::expert_one`), with the exact same bf16 rounding points as GPU experts.
+  units in fp32 before multiplying by the E8M0 block scale (`mx4_gemv_narrow_kernel` streaming register GEMV for
+  `T <= 2`, `grouped_mma_kernel` FP16 Tensor Core `mma.m16n8k16` for `T >= 3`). Against the double reference, single
+  experts match within 1 BF16 ULP; under 51x cancellation across 10 experts, relative error can reach `3.59e-2`
+  (`kernels_parity.cpp` tolerance `4.0e-2`, `max_abs <= 2.0`). Narrow vs wide window difference is within
+  `max_rel 4.35e-3` (`tol 1.0e-2`).
+- CPU routed experts (`cpu_experts.cpp`): AVX2+FMA sums each 32-weight unit in fp32 before scaling (`max_rel 2.86e-5` vs
+  `ref::expert_one` at `T=4`), with a `[7/6]` Pade `fast_tanh_pos` approximant (max abs error `< 1e-4` vs `std::tanh`,
+  clamped at `4.97f`) and the same bf16 rounding points as GPU experts.
 
 ## Packs from a GGUF
 
@@ -64,5 +73,5 @@ Window invariance (one pass of `T` tokens equals narrower passes) is checked bit
 ## Quality gate
 
 Not yet scored with `basalt-bench --kld` against a BF16/release reference. `--kv int8` against `--kv bf16` is not yet
-scored either; its kernel error against the bf16 cache is checked in `kernels_parity.cpp` (`sparse_mqa_int8 vs bf16`). Greedy decode parity between `--spec 0`,
+scored either; its error against the bf16 cache is checked in `kernels_parity.cpp` (`sparse_mqa_int8 vs bf16 cache`). Greedy decode parity between `--spec 0`,
 `--spec 2`, and `--spec 4` and batched prefill coherence have been verified on the packed MC-MXFP4-Q8_0 model on RTX 3090.

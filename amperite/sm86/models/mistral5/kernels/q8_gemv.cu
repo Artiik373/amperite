@@ -373,18 +373,35 @@ void q8_gemv_sm86(const void* w_planes, const void* x_act, float* y, int n_in, i
     const int8_t* x_qs = static_cast<const int8_t*>(x_act);
     const float* x_d = reinterpret_cast<const float*>(x_qs + qs_off);
     const cudaStream_t s = as_stream(stream);
-#define DISP_EPI(NC) \
-    if (epi == Q8Epilogue::Bf16) dispatch_single<NC, Q8Epilogue::Bf16>(codes, scales, x_qs, x_d, y, n_in, n_out, clamp, s); \
-    else if (epi == Q8Epilogue::ClampedRelu2) dispatch_single<NC, Q8Epilogue::ClampedRelu2>(codes, scales, x_qs, x_d, y, n_in, n_out, clamp, s); \
-    else dispatch_single<NC, Q8Epilogue::Plain>(codes, scales, x_qs, x_d, y, n_in, n_out, clamp, s)
-    switch (n_tokens) {
-        case 1: DISP_EPI(1); break;
-        case 2: DISP_EPI(2); break;
-        case 3: DISP_EPI(3); break;
-        case 4: DISP_EPI(4); break;
-        default: break;
+    const int nb = n_in >> 5;
+    for (int off = 0; off < n_tokens; off += 4) {
+        const int nt = n_tokens - off < 4 ? n_tokens - off : 4;
+        const int8_t* xq = x_qs + (size_t) off * n_in;
+        const float* xd = x_d + (size_t) off * nb;
+        float* yp = y + (size_t) off * n_out;
+        switch (nt) {
+            case 1:
+                if (epi == Q8Epilogue::Bf16) dispatch_single<1, Q8Epilogue::Bf16>(codes, scales, xq, xd, yp, n_in, n_out, clamp, s);
+                else if (epi == Q8Epilogue::ClampedRelu2) dispatch_single<1, Q8Epilogue::ClampedRelu2>(codes, scales, xq, xd, yp, n_in, n_out, clamp, s);
+                else dispatch_single<1, Q8Epilogue::Plain>(codes, scales, xq, xd, yp, n_in, n_out, clamp, s);
+                break;
+            case 2:
+                if (epi == Q8Epilogue::Bf16) dispatch_single<2, Q8Epilogue::Bf16>(codes, scales, xq, xd, yp, n_in, n_out, clamp, s);
+                else if (epi == Q8Epilogue::ClampedRelu2) dispatch_single<2, Q8Epilogue::ClampedRelu2>(codes, scales, xq, xd, yp, n_in, n_out, clamp, s);
+                else dispatch_single<2, Q8Epilogue::Plain>(codes, scales, xq, xd, yp, n_in, n_out, clamp, s);
+                break;
+            case 3:
+                if (epi == Q8Epilogue::Bf16) dispatch_single<3, Q8Epilogue::Bf16>(codes, scales, xq, xd, yp, n_in, n_out, clamp, s);
+                else if (epi == Q8Epilogue::ClampedRelu2) dispatch_single<3, Q8Epilogue::ClampedRelu2>(codes, scales, xq, xd, yp, n_in, n_out, clamp, s);
+                else dispatch_single<3, Q8Epilogue::Plain>(codes, scales, xq, xd, yp, n_in, n_out, clamp, s);
+                break;
+            default:
+                if (epi == Q8Epilogue::Bf16) dispatch_single<4, Q8Epilogue::Bf16>(codes, scales, xq, xd, yp, n_in, n_out, clamp, s);
+                else if (epi == Q8Epilogue::ClampedRelu2) dispatch_single<4, Q8Epilogue::ClampedRelu2>(codes, scales, xq, xd, yp, n_in, n_out, clamp, s);
+                else dispatch_single<4, Q8Epilogue::Plain>(codes, scales, xq, xd, yp, n_in, n_out, clamp, s);
+                break;
+        }
     }
-#undef DISP_EPI
     check_launch("q8_gemv_sm86");
 }
 
@@ -408,17 +425,34 @@ void q8_gemv_sm86_segments(const void* w_planes, int total_rows, const Q8Seg5& s
         sd.n_out[i] = seg.n_out[k];
         sd.y[i] = seg.y[k];
     }
-#define DISP_SEG(NC) \
-    if (epi == Q8Epilogue::Bf16) dispatch_seg<NC, Q8Epilogue::Bf16>(codes, scales, x_qs, x_d, sd, end, n_in, clamp, s); \
-    else dispatch_seg<NC, Q8Epilogue::Plain>(codes, scales, x_qs, x_d, sd, end, n_in, clamp, s)
-    switch (n_tokens) {
-        case 1: DISP_SEG(1); break;
-        case 2: DISP_SEG(2); break;
-        case 3: DISP_SEG(3); break;
-        case 4: DISP_SEG(4); break;
-        default: break;
+    const int nb = n_in >> 5;
+    for (int off = 0; off < n_tokens; off += 4) {
+        const int nt = n_tokens - off < 4 ? n_tokens - off : 4;
+        SegDesc sdc = sd;
+        if (off > 0) {
+            for (int i = 0; i < 5; ++i) sdc.y[i] += (size_t) off * sdc.n_out[i];
+        }
+        const int8_t* xq = x_qs + (size_t) off * n_in;
+        const float* xd = x_d + (size_t) off * nb;
+        switch (nt) {
+            case 1:
+                if (epi == Q8Epilogue::Bf16) dispatch_seg<1, Q8Epilogue::Bf16>(codes, scales, xq, xd, sdc, end, n_in, clamp, s);
+                else dispatch_seg<1, Q8Epilogue::Plain>(codes, scales, xq, xd, sdc, end, n_in, clamp, s);
+                break;
+            case 2:
+                if (epi == Q8Epilogue::Bf16) dispatch_seg<2, Q8Epilogue::Bf16>(codes, scales, xq, xd, sdc, end, n_in, clamp, s);
+                else dispatch_seg<2, Q8Epilogue::Plain>(codes, scales, xq, xd, sdc, end, n_in, clamp, s);
+                break;
+            case 3:
+                if (epi == Q8Epilogue::Bf16) dispatch_seg<3, Q8Epilogue::Bf16>(codes, scales, xq, xd, sdc, end, n_in, clamp, s);
+                else dispatch_seg<3, Q8Epilogue::Plain>(codes, scales, xq, xd, sdc, end, n_in, clamp, s);
+                break;
+            default:
+                if (epi == Q8Epilogue::Bf16) dispatch_seg<4, Q8Epilogue::Bf16>(codes, scales, xq, xd, sdc, end, n_in, clamp, s);
+                else dispatch_seg<4, Q8Epilogue::Plain>(codes, scales, xq, xd, sdc, end, n_in, clamp, s);
+                break;
+        }
     }
-#undef DISP_SEG
     check_launch("q8_gemv_sm86_segments");
 }
 

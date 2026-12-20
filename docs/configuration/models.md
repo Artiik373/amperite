@@ -7,18 +7,22 @@ Several models share one server. A request's `model` field picks one, and one is
 ```json
 {
   "version": 2,
-  "engine": { "conversation-cache-disk-mib": 32768, "idle-sleep": 300, "vram-reserve-mib": 500 },
+  "engine": { "conversation-cache-disk-mib": 32768, "conversation-cache-disk-queue-mib": 16384,
+              "idle-sleep": 300, "vram-reserve-mib": 500 },
   "models": [
-    { "alias": "Flash-Next", "model": "flash-next.basalt", "gpu": "all", "gpu-mode": "peer", "kv": "int8", "max-context": 262144, "parallel": 4,
-      "slot-full-context": true, "vision": "dynamic" },
-    { "alias": "Flash-Next-Q8", "model": "flash-next-q8.basalt", "gpu": "0,1", "gpu-mode": "peer", "kv": "fp16", "max-context": 65536 }
+    { "alias": "Flash-Next", "model": "flash-next.basalt", "gpu": "all", "gpu-mode": "peer", "kv": "int8", "max-context": 262144, "max-running": 4,
+      "vision": "dynamic" },
+    { "alias": "DeepSeek", "model": "deepseek.basalt", "gpu": "all", "gpu-mode": "peer", "max-context": 1048576, "vision": "dynamic",
+      "conversation-cache-disk-queue-mib": 4096 }
   ],
   "server": { "host": "127.0.0.1", "port": 8080 }
 }
 ```
 
 - `models`: each entry has a `model` (relative to the file) and an optional `alias`, the name the API reports.
-- `engine`: applies to every model that takes it. An entry's own value wins.
+- `engine`: applies to every model that takes it. An entry's own value wins. Here both models have a 32 GiB disk
+  budget. Flash Next inherits the 16 GiB [write queue](../running.md#conversations-on-disk---conversation-cache-disk-mib)
+  limit and DeepSeek overrides it with 4 GiB.
 - `server`: shared by the whole server: `host`, `port`, `web-host`, `web-port`, `allowed-host`, `cors-origin`,
   `image-url-host`, `image-dir`, `image-remote-only`, `max-payload-mib`, `model-cache-mib`, `max-loaded-models`, `max-queue`,
   `queue-timeout`, `lazy`, `open`, `debug`, `request-lines`.
@@ -38,7 +42,7 @@ Each entry is checked before anything loads, by the engine's own rules:
 | Value the model refuses (`max-context` past its maximum) | stops the start | stops the start |
 | Unknown name | stops the start | stops the start |
 
-`kv` takes each model's own values (`q4_0` and `k8v4` among them for Flash-Next); another value stops the start with the model's accepted values named. Two aliases that are the same, or two entries sharing a cache
+`kv` takes each model's own values (`fp8` or `fp16` for DeepSeek); another value stops the start with the model's accepted values named. Two aliases that are the same, or two entries sharing a cache
 directory, stop the start too.
 
 What the settings alone can say (a malformed file, a missing model file, a taken port) is checked first and exits at once. The server then
@@ -56,7 +60,9 @@ models are configured. With one model configured, a request may leave `model` ou
 (beside `meta.n_ctx`) and the reasoning effort tiers its template takes as `reasoning.supported_efforts`, the two fields following
 OpenRouter's /models shape: the tiers run highest first and `none` (thinking off) last, so a client already parsing OpenRouter's
 listing reads the row as is. The tiers are read from the model's own template: client tiers it renders the same are one level,
-named by the highest of them (a Qwen4 row lists `max`, `high`, `low`, `none`; its `medium` runs as `high`), and `minimal` is listed only
+named by the dialect's own tier name where it is a client tier (a Qwen4 row lists `xhigh`, `high`, `low`, `none`, a Muse
+Glimmer 1.5 row lists `xhigh`, `high`, `medium`, `low`, `none`, and an ERNIE 5.5 row lists `high`, `medium`, `low`,
+`none`; aliased tiers like `max` or Qwen4's `medium` are still accepted on requests), and `minimal` is listed only
 where the template has that level. `reasoning.default_effort` is the level a request naming no effort gets, one of the listed tiers
 (`--reasoning-effort` when set, else the template's own default), `none` when thinking is off by default and `null` for a model with
 no effort levels, whose only tier is `none`. The KV cache formats the model takes for `kv` are the row's `kv` object: `supported` lists them
@@ -139,7 +145,7 @@ Requests that wait for their model's turn (a swap, or a model that must finish f
 | Metrics | per model (`GET /metrics?model=NAME`) |
 
 `POST /v1/load` with `{"model": NAME}` swaps ahead of a request. `/health` and `/metrics` show the swap's progress. The console prints
-`[server] swap: Flash-Next -> Flash-Next-Q8, 2 waiting`.
+`[server] swap: Flash-Next -> DeepSeek, 2 waiting`.
 
 ## Parking models in RAM
 

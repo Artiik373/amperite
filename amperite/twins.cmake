@@ -47,4 +47,7 @@ set(AMPERITE_TWINS
   src/kernels/cuda/ms_experts.cu  kernels/cuda/ms_experts.cu
   src/kernels/cuda/exl3_kernels.cu  kernels/cuda/exl3_kernels.cu
   src/kernels/cuda/row_norm.cu  kernels/cuda/row_norm.cu
+  src/kernels/cuda/window_gemm_nvfp4.cu  kernels/cuda/window_gemm_nvfp4.cu
+  src/models/museglimmer/kernels/attn_prompt.cu  models/museglimmer/kernels/attn_prompt.cu
+  src/models/museglimmer/prompt.cpp  models/museglimmer/prompt.cpp
 )

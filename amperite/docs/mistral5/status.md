@@ -9,26 +9,36 @@ All tests pass: `mistral5_geometry_test`, `mistral5_kernels_parity`, `mistral5_c
 
 | Kernel | Baseline | Optimized (sm_86) | Speedup |
 |---|---:|---:|---:|
-| `wide_write_read T=16` | 17.35 us | 8.21 us (191.5 GB/s) | 2.11x |
-| `wide_write_read T=512` | 84.91 us | 68.26 us (737.4 GB/s) | 1.24x |
-| `gdp_recur T=1` | 12.53 us | 9.95 us (158.0 GB/s) | 1.26x |
-| `gdp_recur T=256` | 1128.14 us | 746.19 us (29.6 GB/s) | 1.51x |
-| `index_topk ctx=32768 T=1` | 240.79 us | 92.87 us (48.0 GB/s) | 2.59x |
-| `sparse_mqa T=1 topk=2048` | 57.02 us | 42.05 us (49.9 GB/s) | 1.36x |
-| `experts_forward T=1` | 143.16 us | 91.14 us (366.7 GB/s) | 1.57x |
-| `experts_forward T=16` | 1867.88 us | 345.50 us (232.2 GB/s) | 5.41x |
-| `bf16_linear T=512 3072->9216` | 1679.67 us | 747.32 us (109.4 GB/s) | 2.25x |
-| `cpu_experts 24x T=1` (14T AVX2) | — | 1580.27 us (50.8 GB/s) | — |
+| `wide_write_read T=16` | 17.35 us | 9.38 us (167.8 GB/s) | 1.85x |
+| `wide_write_read T=512` | 84.91 us | 67.89 us (741.4 GB/s) | 1.25x |
+| `gdp_recur T=1` | 12.53 us | 9.46 us (166.3 GB/s) | 1.32x |
+| `gdp_recur T=256` | 1128.14 us | 469.91 us (47.1 GB/s) | 2.40x |
+| `index_topk ctx=32768 T=1` | 240.79 us | 66.34 us (67.2 GB/s) | 3.63x |
+| `sparse_mqa T=1 topk=2048` | 57.02 us | 37.36 us (56.1 GB/s) | 1.53x |
+| `experts_forward T=1` | 143.16 us | 61.11 us (547.0 GB/s) | 2.34x |
+| `experts_forward T=2` | — | 100.15 us (667.5 GB/s) | — |
+| `experts_forward T=16` | 1867.88 us | 227.64 us (352.4 GB/s) | 8.21x |
+| `bf16_linear T=512 3072->9216` | 1679.67 us | 790.73 us (103.4 GB/s) | 2.12x |
+| `cpu_experts 24x T=1` (14T AVX2, DDR5-4000) | — | 1464.42 us (54.8 GB/s) | — |
+| `cpu_experts 24x T=2` (14T AVX2, DDR5-4000) | — | 1556.30 us (51.5 GB/s) | — |
 
-### End-to-end development A/Bs (RTX 3090 @ 290.5 W, i5-13600KF 14T)
+### End-to-end development A/Bs (RTX 3090 @ 290.5 W, i5-13600KF 14T, 64 GiB DDR5-4000)
 
-| Pack & mode | Resident experts | Decode | Notes |
+Runs below were measured with background desktop GPU load (`~121–136 W`, `2–29%` util).
+
+| Pack & mode | Resident experts | Decode | Prefill |
 |---|---:|---:|---|
-| Q3_K_M BF16 `--spec 0` (baseline) | 4,282 / 14,336 (13.33 GiB) | 20.48 tok/s (64 tok) | prefill 255 tok: 298.6 tok/s |
-| Q3_K_M BF16 `--spec 0` (optimized) | 4,312 / 14,336 (13.42 GiB) | 42.85 tok/s (128 tok) | 2.09x; prefill 255 tok: 396.0 tok/s |
-| MC-MXFP4-Q8_0 `--spec 0` | 5,376 / 14,336 (16.73 GiB) | 50.43 tok/s (128 tok) | 2.46x vs baseline; `mtp0` skipped |
-| MC-MXFP4-Q8_0 `--spec 2` (default) | 5,327 / 14,848 (16.58 GiB) | 53.78 tok/s (128 tok), 67.10 tok/s (512 tok) | 3.28x vs baseline; 74.7% draft acceptance |
-| MC-MXFP4-Q8_0 `--spec 4` | 5,327 / 14,848 (16.58 GiB) | 38.29 tok/s (128 tok) | 1.91 tok/win; RAM-bound by 3.9x distinct CPU experts |
+| MC-MXFP4-Q8_0 `--spec 2` (`p2200`, 1024 out) | 5,150 / 14,848 (16.03 GiB) | 79.2–81.1 tok/s (`run=15.18–15.57 ms`, `draft=2.22–2.24 ms`, 89.1% hit rate) | 2,431 tok: 1,753 ms layers (1,387 tok/s), 3,061–3,101 ms incl. cold first-sync |
+| MC-MXFP4-Q8_0 `--spec 2` (`p8582`, 3 parts `4096`) | 5,122 / 14,848 (15.94 GiB) | — | 8,581 tok: 6,942 ms (1,236 tok/s), 18,427 DMA blobs |
+| MC-MXFP4-Q8_0 `--spec 2` (`p8582`, 1 part `8704`) | 4,971 / 14,848 (15.47 GiB) | — | 8,581 tok: 5,084–5,335 ms (1,608–1,688 tok/s), 3,658–3,814 ms layers (2,250–2,346 tok/s), 7,296–7,304 DMA blobs |
+
+### Implemented (recent)
+
+- Streaming register MXFP4 GEMV (`mx4_gemv_narrow_kernel`) for `T <= 2` (`experts_forward T=2`: `136.7 -> 99.0–100.2 us`).
+- 4-token tiled `recur_bv8_r2_kernel` in `gdp.cu` (`gdp_recur T=256`: `680 -> 470 us`).
+- Selective prefill expert streamer (skips zero-hit experts, `-35.7%` DMA) and `kPartAuto = 8704` (fits 8K prompts in 1 part).
+- Prompt-seeded VRAM cache, non-blocking pinned `adapt_vram_slots` (`warmup=48`, `steady=16`, `refill=2048`), and intra-block MTP cold-to-hot swaps (`draft`: `2.44 -> 2.22 ms`).
+- AVX2 `[7/6]` Pade `fast_tanh_pos` and 5 ms worker spin-window in `cpu_experts.cpp`.
 
 ## Implemented
 

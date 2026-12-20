@@ -99,17 +99,25 @@ struct Prefill::Run::Chunk::Experts {
     const int mmq_dt = lay.native ? mmq_type_of(lay.fmt[(size_t) l].d_type) : 42;
     const int mmq_ut = lay.native ? mmq_type_of(lay.fmt[(size_t) l].up_type) : 42;   // the up rows' type
     const bool ms_l = lay.native && lay.fmt[(size_t) l].ms_k != 0;   // converted when gathered, never read as it is
-    const bool fused_nat = use_mmq && stream_all && lay.native && !ms_l && fused::native_supported(mmq_gt, mmq_dt, mmq_ut);
+    mmq::SwigluForm scale_form() const {
+        mmq::SwigluForm form;
+        form.scale_gu = mmq_gt == GGML_TYPE_NVFP4;
+        form.scale_down = mmq_dt == GGML_TYPE_NVFP4;
+        return form;
+    }
+    // NVFP4 prompt experts stay on integer MMQ on sm_86 (no native FP4 tensor cores).
+    const bool fp4_l = false;
+    const bool fused_nat = use_mmq && stream_all && lay.native && !ms_l &&
+                           fused::native_supported(mmq_gt, mmq_dt, mmq_ut, lay.fmt[(size_t) l].n_embd,
+                                                   lay.fmt[(size_t) l].n_ff);
     const bool fused_l = (use_mmq && stream_all && !lay.native && fused::enabled()) || fused_nat;
     // MXFP8 experts: the f16 tensor cores at every chunk size, read in place from the blobs (expert_mx8.cpp); the
     // streamed walk's layers grouped on the GPU with no host sync
     const bool mx8_l = mmq_plan().mx8_any && mmq_plan().mx8[(size_t) l];
     const bool mx8_flat_l = mx8_l && stream_all && !ppc && fused::built();
     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
-    // CPU share: this layer's CPU experts (rows [T * K - rows_cpu, T * K) of Dm) run on a thread that
-    // reads on_cpu, so the future (which waits for the thread) is declared after it
+    // CPU results form the last rows_cpu rows of Dm.
     std::vector<char> on_cpu;
-    double cpu_ms = 0;
     std::future<bool> cpu_fut;
     int64_t rows_cpu = 0, n_cpu = 0, n_stream = 0;
 };
@@ -118,10 +126,9 @@ struct Prefill::Run::Chunk::Experts::Group {
     Group(Experts& experts) : experts(experts) {}
     bool execute();
     bool group();
-    bool cpu_download();
     void cpu_select();
     bool cpu_start();
-    void prepare_products();
+    bool prepare_products();
     bool peer_experts();
     bool start_staging();
     const uint8_t* other_card(int32_t e);
@@ -204,7 +211,6 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::fused_l)& fused_l = experts.fused_l;
     decltype(Experts::peer_now)& peer_now = experts.peer_now;
     decltype(Experts::on_cpu)& on_cpu = experts.on_cpu;
-    decltype(Experts::cpu_ms)& cpu_ms = experts.cpu_ms;
     decltype(Experts::cpu_fut)& cpu_fut = experts.cpu_fut;
     decltype(Experts::rows_cpu)& rows_cpu = experts.rows_cpu;
     decltype(Experts::n_cpu)& n_cpu = experts.n_cpu;
