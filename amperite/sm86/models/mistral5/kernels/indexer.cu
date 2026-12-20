@@ -69,30 +69,33 @@ k_write_kernel(const float* __restrict__ k, const uint16_t* __restrict__ ln_w, c
     if (i == 0) scales[pos0 + t] = scale;
 }
 
-// Coalesced FP16 tensor-core logits: 64 keys per block (4 warps x 16 keys), exact E4M3 -> FP16 conversion.
+// Coalesced FP16 tensor-core logits: kBT tokens (2 tokens = 8 heads per N8 MMA tile) against 64 keys per block,
+// decoding each E4M3 key row once across kBT tokens with exact E4M3 -> FP16 conversion.
+template <int kBT>
 __global__ void __launch_bounds__(128)
 logits_mma_kernel(const uint8_t* __restrict__ q8, const float* __restrict__ wq, const uint8_t* __restrict__ codes,
-                  const float* __restrict__ scales, int pos0, float* __restrict__ logits, int ctx_max) {
+                  const float* __restrict__ scales, int pos0, int n_tokens, float* __restrict__ logits, int ctx_max) {
     constexpr int kBlockKeys = 64;
     constexpr int kKeyStride = 144;  // 128 + 16 pad (16-byte aligned, bank-conflict free)
-    __shared__ __align__(16) uint32_t qs[kHeads][kDim / 2];  // 4 heads x 64 half2 = 1 KB
+    constexpr int kNT = (kBT + 1) / 2;
+    __shared__ __align__(16) uint32_t qs[kNT * 8][kDim / 2];
     __shared__ __align__(16) uint8_t ks[kBlockKeys][kKeyStride];
-    __shared__ float wqs[kHeads];
+    __shared__ float wqs[kBT * kHeads];
 
-    const int t = blockIdx.y;
-    const int n = pos0 + t + 1;
+    const int t0 = blockIdx.y * kBT;
+    const int tn = min(kBT, n_tokens - t0);
+    const int n_max = pos0 + t0 + tn;
     const int s0 = blockIdx.x * kBlockKeys;
-    if (s0 >= n) return;
+    if (s0 >= n_max) return;
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, tq = lane & 3;
 
-    // Decode q8[t][0..3][0..127] into half2 pairs (256 pairs total, 2 per thread).
-    const uint16_t* q16 = reinterpret_cast<const uint16_t*>(q8 + (size_t) t * kHeads * kDim);
-    for (int i = tid; i < kHeads * (kDim / 2); i += 128) {
+    const uint16_t* q16 = reinterpret_cast<const uint16_t*>(q8 + (size_t) t0 * kHeads * kDim);
+    for (int i = tid; i < tn * kHeads * (kDim / 2); i += 128) {
         qs[i >> 6][i & 63] = e4m3x2_to_half2_u32(q16[i]);
     }
-    if (tid < kHeads) wqs[tid] = wq[(size_t) t * kHeads + tid];
+    if (tid < tn * kHeads) wqs[tid] = wq[(size_t) t0 * kHeads + tid];
 
     // Coalesced 16-byte loads of 64 keys x 128 bytes = 512 uint4s (4 per thread).
 #pragma unroll
@@ -102,12 +105,12 @@ logits_mma_kernel(const uint8_t* __restrict__ q8, const float* __restrict__ wq, 
         const int c16 = idx & 7;        // 0..7 (each 16 bytes)
         const int s = s0 + r;
         uint4 v = make_uint4(0, 0, 0, 0);
-        if (s < n) v = __ldg(reinterpret_cast<const uint4*>(codes + (size_t) s * kDim) + c16);
+        if (s < n_max) v = __ldg(reinterpret_cast<const uint4*>(codes + (size_t) s * kDim) + c16);
         reinterpret_cast<uint4*>(&ks[r][0])[c16] = v;
     }
     __syncthreads();
 
-    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc[kNT][4] = {};
     const int r0 = warp * 16 + g;
     const int r1 = r0 + 8;
 #pragma unroll
@@ -119,28 +122,36 @@ logits_mma_kernel(const uint8_t* __restrict__ q8, const float* __restrict__ wq, 
         a[1] = e4m3x2_to_half2_u32(p1[tq]);
         a[2] = e4m3x2_to_half2_u32(p0[4 + tq]);
         a[3] = e4m3x2_to_half2_u32(p1[4 + tq]);
-        uint32_t b0 = 0u, b1 = 0u;
-        if (g < kHeads) {
-            b0 = qs[g][(kk >> 1) + tq];
-            b1 = qs[g][(kk >> 1) + 4 + tq];
+#pragma unroll
+        for (int nt = 0; nt < kNT; ++nt) {
+            const uint32_t b0 = (kBT == 1 && g >= kHeads) ? 0u : qs[nt * 8 + g][(kk >> 1) + tq];
+            const uint32_t b1 = (kBT == 1 && g >= kHeads) ? 0u : qs[nt * 8 + g][(kk >> 1) + 4 + tq];
+            mma_f16_m16n8k16(acc[nt], a, b0, b1);
         }
-        mma_f16_m16n8k16(acc, a, b0, b1);
     }
 
-    // tq=0 holds heads (0, 1); tq=1 holds heads (2, 3); tq=2,3 are padded zeros.
-    float v0 = 0.f, v1 = 0.f;
-    if (tq < 2) {
-        const float w0 = wqs[2 * tq], w1 = wqs[2 * tq + 1];
-        v0 = fmaf(w0, fmaxf(acc[0], 0.f), w1 * fmaxf(acc[1], 0.f));
-        v1 = fmaf(w0, fmaxf(acc[2], 0.f), w1 * fmaxf(acc[3], 0.f));
-    }
-    v0 += __shfl_xor_sync(0xffffffffu, v0, 1);
-    v1 += __shfl_xor_sync(0xffffffffu, v1, 1);
-    if (tq == 0) {
-        const int s_a = s0 + r0;
-        const int s_b = s0 + r1;
-        if (s_a < n) logits[(size_t) t * ctx_max + s_a] = v0 * scales[s_a];
-        if (s_b < n) logits[(size_t) t * ctx_max + s_b] = v1 * scales[s_b];
+    const int s_a = s0 + r0;
+    const int s_b = s0 + r1;
+    const float sc_a = s_a < n_max ? scales[s_a] : 0.f;
+    const float sc_b = s_b < n_max ? scales[s_b] : 0.f;
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int tl = nt * 2 + (tq >> 1);
+        const int base_w = nt * 8 + (tq << 1);
+        float v0 = 0.f, v1 = 0.f;
+        if (tl < tn) {
+            const float w0 = wqs[base_w], w1 = wqs[base_w + 1];
+            v0 = fmaf(w0, fmaxf(acc[nt][0], 0.f), w1 * fmaxf(acc[nt][1], 0.f));
+            v1 = fmaf(w0, fmaxf(acc[nt][2], 0.f), w1 * fmaxf(acc[nt][3], 0.f));
+        }
+        v0 += __shfl_xor_sync(0xffffffffu, v0, 1);
+        v1 += __shfl_xor_sync(0xffffffffu, v1, 1);
+        if ((tq & 1) == 0 && tl < tn) {
+            const int tok = t0 + tl;
+            const int n_tok = pos0 + tok + 1;
+            if (s_a < n_tok) logits[(size_t) tok * ctx_max + s_a] = v0 * sc_a;
+            if (s_b < n_tok) logits[(size_t) tok * ctx_max + s_b] = v1 * sc_b;
+        }
     }
 }
 
@@ -299,8 +310,20 @@ void index_topk(const IndexDims& d, const uint8_t* q8, const float* wq, const ui
     const int ctx = pos0 + n_tokens;
     if (ctx_max < ctx) throw std::runtime_error("mistral5 index_topk: ctx_max is below pos0 + n_tokens");
     if (ctx > d.topk) {
-        const dim3 grid((ctx + 63) / 64, n_tokens);
-        logits_mma_kernel<<<grid, 128, 0, as_stream(stream)>>>(q8, wq, k_codes, k_scale, pos0, logits, ctx_max);
+        const int gx = (ctx + 63) / 64;
+        if (n_tokens >= 8) {
+            logits_mma_kernel<8><<<dim3(gx, (n_tokens + 7) / 8), 128, 0, as_stream(stream)>>>(
+                q8, wq, k_codes, k_scale, pos0, n_tokens, logits, ctx_max);
+        } else if (n_tokens >= 4) {
+            logits_mma_kernel<4><<<dim3(gx, (n_tokens + 3) / 4), 128, 0, as_stream(stream)>>>(
+                q8, wq, k_codes, k_scale, pos0, n_tokens, logits, ctx_max);
+        } else if (n_tokens >= 2) {
+            logits_mma_kernel<2><<<dim3(gx, (n_tokens + 1) / 2), 128, 0, as_stream(stream)>>>(
+                q8, wq, k_codes, k_scale, pos0, n_tokens, logits, ctx_max);
+        } else {
+            logits_mma_kernel<1><<<dim3(gx, n_tokens), 128, 0, as_stream(stream)>>>(
+                q8, wq, k_codes, k_scale, pos0, n_tokens, logits, ctx_max);
+        }
         check_launch("index_topk logits");
     }
     select_kernel<<<n_tokens, 1024, 0, as_stream(stream)>>>(logits, ctx_max, pos0, d.topk, idx);
