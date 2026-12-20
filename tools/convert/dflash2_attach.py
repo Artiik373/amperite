@@ -93,13 +93,22 @@ def nvfp4_fits(shape: list[int]) -> bool:
     return len(shape) == 2 and min(shape) > 0 and shape[0] % 128 == 0 and shape[1] % 64 == 0
 
 
-def section_types(tensors: dict) -> dict[str, str]:
-    """Each tensor's stored type: the NVFP4 planes where a projection fits, else stored_type's Q8_0 or BF16.  A group
-    ({q, k, v} and {gate, up}) takes the planes only when every member fits and falls back as a whole otherwise; fc, o
-    and down are decided on their own."""
+def q4u_fits(shape: list[int]) -> bool:
+    """A 2-D shape the Q4_U matrices run: rows a multiple of 16, K a multiple of 256 (q4u_sm86.hpp's fits)."""
+    return len(shape) == 2 and min(shape) > 0 and shape[0] % 16 == 0 and shape[1] % 256 == 0
+
+
+def section_types(tensors: dict, q4u: bool = False) -> dict[str, str]:
+    """Each tensor's stored type: the NVFP4 planes (or Q4_U with q4u) where a projection fits, else stored_type's Q8_0
+    or BF16.  A group ({q, k, v} and {gate, up}) takes the compressed type only when every member fits and falls back as
+    a whole otherwise; fc, o and down are decided on their own."""
     def one(name: str, shape: list[int]) -> str:
         kind = stored_type(name, shape)
-        return "NVFP4_PLANES" if kind == "Q8_0" and nvfp4_fits(shape) else kind
+        if kind != "Q8_0":
+            return kind
+        if q4u:
+            return "Q4_U" if q4u_fits(shape) else kind
+        return "NVFP4_PLANES" if nvfp4_fits(shape) else kind
 
     types = {name: one(name, t["shape"]) for name, t in tensors.items()}
     groups = {}
@@ -112,19 +121,26 @@ def section_types(tensors: dict) -> dict[str, str]:
                 groups.setdefault((name[:m.start(1)], gi), []).append(name)
     for members in groups.values():
         kinds = {types[n] for n in members}
-        kind = "BF16" if "BF16" in kinds else "Q8_0" if "Q8_0" in kinds else "NVFP4_PLANES"
+        if q4u:
+            kind = "BF16" if "BF16" in kinds else "Q8_0" if "Q8_0" in kinds else "Q4_U"
+        else:
+            kind = "BF16" if "BF16" in kinds else "Q8_0" if "Q8_0" in kinds else "NVFP4_PLANES"
         for n in members:
             types[n] = kind
     return types
 
 
-def round_tensor(name: str, raw: np.ndarray, shape: list[int], kind: str | None = None) -> tuple[bytes, str, float | None]:
+def round_tensor(name: str, raw: np.ndarray, shape: list[int], kind: str | None = None,
+                 q4u: bool = False) -> tuple[bytes, str, float | None]:
     """A BF16 tensor's bytes as stored in the section and its type; `kind` None asks stored_type.  The NVFP4 planes carry
     the matrix's FP32 scale as the record's scale."""
     import model_sections as S
     kind = stored_type(name, shape) if kind is None else kind
     if kind == "BF16":
         return raw.tobytes(), kind, None
+    if kind == "Q4_U":
+        import qwen4_q4u
+        return qwen4_q4u.q4u_matrix(S._bf16_to_f32(raw).reshape(shape)), kind, None
     if kind == "NVFP4_PLANES":
         import checkpoint_experts
         import checkpoint_qwen35 as Q35
@@ -133,15 +149,15 @@ def round_tensor(name: str, raw: np.ndarray, shape: list[int], kind: str | None 
     return S.q8_0(S._bf16_to_f32(raw).reshape(shape)), kind, None
 
 
-def write_section(path: Path, tensors: dict, out) -> None:
+def write_section(path: Path, tensors: dict, out, q4u: bool = False) -> None:
     """The section's bytes into `out` (a binary file), each tensor rounded (round_tensor, at the type section_types
     decided) at a 256-byte boundary; fills in each record's type, offset, bytes and scale."""
     data = np.memmap(path, dtype=np.uint8, mode="r")
-    types = section_types(tensors)
+    types = section_types(tensors, q4u)
     at = 0
     for name, t in tensors.items():
         raw = np.asarray(data[t["offset"]:t["offset"] + t["bytes"]]).view(np.uint16)
-        blob, kind, scale = round_tensor(name, raw, t["shape"], types[name])
+        blob, kind, scale = round_tensor(name, raw, t["shape"], types[name], q4u)
         pad = -at % 256
         out.write(b"\0" * pad)
         at += pad
@@ -152,7 +168,7 @@ def write_section(path: Path, tensors: dict, out) -> None:
         at += len(blob)
 
 
-def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int) -> dict:
+def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int, q4u: bool = False) -> dict:
     """meta.dflash2 for the drafter's file and config, checked against the target's widths."""
     if cfg.get("architectures") != ["DFlash2DraftModel"]:
         die(f"{path.parent}: config.json is not a DFlash2DraftModel's")
@@ -233,7 +249,7 @@ def add_dflash2(a, source_record=None) -> None:
     if source_record is not None:
         meta.setdefault("sources", []).append(source_record(src))
     with staged_file(pack.parent, ".dflash2-") as tmp:
-        write_section(src, rec["tensors"], tmp)
+        write_section(src, rec["tensors"], tmp, bool(getattr(a, "drafter_q4u", False)))
         rec["bytes"] = tmp.tell()
         tmp.close()
         meta["dflash2"] = rec

@@ -213,6 +213,7 @@ from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, m
                          mtp_lost_note, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
                             splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
+sys.path.insert(0, str(HERE))   # base modules insert tools/convert at 0; keep the twins ahead for this import
 from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
 
@@ -755,6 +756,12 @@ def main():
                     help="the layers (e.g. 0,5,10-12) whose routed experts are MXFP8, rounded once from BF16: with a gemma4 "
                          "--checkpoint (the others NVFP4), or with --splice PACK, a qwen4exp BF16 --checkpoint DIR and --out "
                          "(the others keep PACK's experts)")
+    ap.add_argument("--experts-q4u", metavar="LAYERS",
+                    help="the layers (e.g. 0-39) whose routed experts are Q4_U (type 50, 133 B / 256 weights), rounded once "
+                         "from a Qwen4 BF16 checkpoint; names every layer")
+    ap.add_argument("--drafter-q4u", action="store_true",
+                    help="with --drafter on a qwen4exp --checkpoint or --into pack: the DFlash 2 drafter's projections as "
+                         "Q4_U (type 50) instead of NVFP4/Q8_0 where their shapes fit")
     ap.add_argument("--nvfp4", action="store_true",
                     help="hy4flash: from the BF16 GGUF, the routed experts as NVFP4, projections Q8_0, the Engram table E4M3 (needs --hf-dir)")
     ap.add_argument("--dense-q6k", action="store_true", help="with --nvfp4: the attention, shared-expert and dense FFN projections as Q6_K")
@@ -889,7 +896,7 @@ def main():
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
-                   or a.experts_mxfp8 or a.mlp_nvfp4 or a.dense_q6k):
+                   or a.experts_mxfp8 or a.experts_q4u or a.mlp_nvfp4 or a.dense_q6k):
         ap.error("--exl3 takes --sections-from, --out, --dense-q8-0, --chat-template, --ngram-from-base, --name, "
                          "--workers and --force, and no other operation")
     if a.chat_template and not a.exl3:
@@ -898,6 +905,12 @@ def main():
         ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a --checkpoint (gemma4 or Qwen4 MoE) and no --sections-from, or with --splice and a qwen4exp --checkpoint")
+    if a.experts_q4u and (not a.checkpoint or a.sections_from or a.splice):
+        ap.error("--experts-q4u goes with a Qwen4 MoE --checkpoint, --drafter, --out and no --sections-from")
+    if a.experts_q4u and a.experts_mxfp8:
+        ap.error("--experts-q4u and --experts-mxfp8 are alternatives")
+    if a.drafter_q4u and not a.drafter:
+        ap.error("--drafter-q4u goes with --drafter")
     a.trunk_bf16 = (a.trunk == "bf16")
     if a.dry_run and (
         a.mtp or a.splice or a.into or a.roll_back or a.undo_dir or a.verify
@@ -1004,7 +1017,8 @@ def main():
     if a.as_stored:
         if not a.exl3 or a.sections_from or a.checkpoint or a.gguf or a.mmproj or a.mtp_source or a.mtp_dense \
                 or a.draft_vocab or a.compat_bf16 or a.no_vision or a.drafter or a.head or a.dry_run or a.dflash2 \
-                or a.nvfp4 or a.hf_dir or a.dense_q8_0 or a.chat_template or a.ngram_from_base or a.ple_q or a.dense_i8:
+                or a.nvfp4 or a.hf_dir or a.dense_q8_0 or a.chat_template or a.ngram_from_base or a.ple_q or a.dense_i8 \
+                or a.experts_mxfp8 or a.experts_q4u or a.drafter_q4u:
             ap.error("--as-stored takes --exl3, --out, --name, --workers and --force")
         if not Path(a.exl3).is_dir():
             ap.error(f"missing input: {a.exl3}")
@@ -1024,7 +1038,7 @@ def main():
         return
     if a.checkpoint and Path(a.checkpoint).is_dir() and checkpoint_model_type(Path(a.checkpoint)) == "deepseek_v41":
         if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.dry_run or a.drafter \
-                or a.dflash2 or a.head or a.trunk or a.experts_mxfp8 or a.mlp_nvfp4 or a.head_i8 or a.dense_i8 \
+                or a.dflash2 or a.head or a.trunk or a.experts_mxfp8 or a.experts_q4u or a.mlp_nvfp4 or a.head_i8 or a.dense_i8 \
                 or a.ple_q or a.expert_stats or a.compat_bf16 or a.no_vision or a.sections_from:
             ap.error("a DeepSeek-V4.1 --checkpoint takes only --out, --name, --stream-shards, --workers and --force")
         import checkpoint_deepseek41 as D
@@ -1070,6 +1084,8 @@ def main():
             ap.error(f"missing input: {a.checkpoint}")
         if a.experts_mxfp8 and not qwen4 and checkpoint_model_type(Path(a.checkpoint)) != "gemma4":
             ap.error("--experts-mxfp8 goes with a gemma4 or Qwen4 MoE checkpoint")
+        if a.experts_q4u and not qwen4:
+            ap.error("--experts-q4u goes with a Qwen4 MoE checkpoint")
         if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified"):
             ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
         if checkpoint_model_type(Path(a.checkpoint)) in ("gemma4", "gemma4_unified"):

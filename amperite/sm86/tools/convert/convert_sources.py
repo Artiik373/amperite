@@ -98,6 +98,13 @@ def from_checkpoint(a) -> None:
                 die("--experts-mxfp8 goes with a Qwen4 MoE checkpoint")
             import checkpoint_gemma4 as G4
             mx8 = C.ExpertsMxfp8(ck, G4.parse_layers(a.experts_mxfp8))
+        q4u_exp = None   # --experts-q4u: every layer's experts rounded once from BF16 to Q4_U (type 50)
+        if getattr(a, "experts_q4u", None):
+            if experts is None:
+                die("--experts-q4u goes with a Qwen4 MoE checkpoint")
+            import checkpoint_gemma4 as G4
+            import qwen4_q4u as Q4U
+            q4u_exp = Q4U.ExpertsQ4U(ck, G4.parse_layers(a.experts_q4u))
         head_i8 = C.HeadInt8(ck) if a.head_i8 else None
         dflash2 = None
         if a.drafter:
@@ -164,6 +171,13 @@ def from_checkpoint(a) -> None:
                     die(f"the experts section is {w.entries[-1][2]} bytes, its layout {mx8.total}")
                 job._report("experts", w.entries[-1][2], time.time() - t0)
                 job.bytes("experts.layout", mx8.layout_text())
+            elif q4u_exp is not None:
+                t0 = time.time()
+                w.add_parts("experts", list(q4u_exp.parts(pool)), 16)
+                if w.entries[-1][2] != q4u_exp.total:
+                    die(f"the experts section is {w.entries[-1][2]} bytes, its layout {q4u_exp.total}")
+                job._report("experts", w.entries[-1][2], time.time() - t0)
+                job.bytes("experts.layout", q4u_exp.layout_text())
             elif experts is not None:
                 job.chunks("experts", experts.chunks(pool))
                 job.bytes("experts.layout", experts.layout_text())
@@ -224,10 +238,12 @@ def from_checkpoint(a) -> None:
                 job.chunks(head_i8.SECTION, head_i8.chunks(pool), head_i8.total)
             if a.drafter:
                 kvd = kv
+                dq4u = bool(getattr(a, "drafter_q4u", False))
                 dflash2 = DF.dflash2_record(dsrc, json.loads(dcfg.read_text()), int(kvd["qwen4exp.embedding_length"]),
-                                            len(kvd["tokenizer.ggml.tokens"]), int(kvd["qwen4exp.block_count"]))
+                                            len(kvd["tokenizer.ggml.tokens"]), int(kvd["qwen4exp.block_count"]),
+                                            q4u=dq4u)
                 dtmp = stack.enter_context(DF.staged_file(out.parent, ".dflash2-"))
-                DF.write_section(dsrc, dflash2["tensors"], dtmp)
+                DF.write_section(dsrc, dflash2["tensors"], dtmp, q4u=dq4u)
                 dflash2["bytes"] = dtmp.tell()
                 dtmp.close()   # the job reads it by name
                 job.file("dflash2", Path(dtmp.name), 0, dflash2["bytes"])
@@ -246,7 +262,7 @@ def from_checkpoint(a) -> None:
                 tens[S.PLE_SCALE_NAME] = {"type": "F32", "type_id": 0, "shape": [1], "bytes": 4, "offset": offs[-1]}
             ck_files = (set(ck.shards) | {ck.t[t.src][0] for t in dense_src.tensors.values()}
                         | {p for ple in ples for p in ple.paths})
-            if experts is not None or mx8 is not None:
+            if experts is not None or mx8 is not None or q4u_exp is not None:
                 ck_files |= {v[0] for k, v in ck.t.items() if k.startswith("model.language_model.") and ".mlp.experts." in k}
             if ck_mtp is not None:
                 ck_files |= {v[0] for k, v in ck.t.items() if k.startswith("mtp.")}
@@ -286,7 +302,8 @@ def from_checkpoint(a) -> None:
             meta["checkpoint"] = None if as_stored else {
                 "dir": Path(a.checkpoint).name, "config_sha256": hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest(),
                 "experts": None if experts is None else {"format": "mxfp8", "source": "weight (BF16)", "repack": mx8.repack_text()}
-                if mx8 is not None else {
+                if mx8 is not None else {"format": "q4u", "source": "weight (BF16)", "repack": q4u_exp.repack_text()}
+                if q4u_exp is not None else {
                             "format": "nvfp4",
                             "source": {None: "weight (E2M1 pairs), weight_scale (UE4M3 per 16"
                                        + (", stored as CSF stream pairs and decoded bit for bit" if experts.csf else "")

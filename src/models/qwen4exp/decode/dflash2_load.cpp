@@ -10,6 +10,7 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q4u_sm86.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/head_topk.hpp"
@@ -211,6 +212,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         type = ty != nullptr && ty->is_string() ? ty->s : "BF16";
         const uint64_t want = type == "BF16"           ? (uint64_t) elems * 2
                               : type == "Q8_0"         ? (uint64_t) elems / 32 * 34
+                              : type == "Q4_U"         ? (elems % 256 == 0 ? (uint64_t) elems / 256 * 133 : 0)
                               : type == "NVFP4_PLANES" ? (uint64_t) elems / 64 * 36
                                                        : 0;
         if (want == 0 || !dflash2_span(t, want, section.bytes, off)) {
@@ -300,11 +302,20 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         std::string type;
         if (!err.empty() || !find_as(name, rows * K, off, type)) return m;
         const uint64_t bytes = type == "BF16" ? (uint64_t) (rows * K) * 2
-                               : type == "Q8_0" ? (uint64_t) (rows * K) / 32 * 34 : (uint64_t) (rows * K) / 64 * 36;
+                               : type == "Q8_0" ? (uint64_t) (rows * K) / 32 * 34
+                               : type == "Q4_U" ? (uint64_t) (rows * K) / 256 * 133 : (uint64_t) (rows * K) / 64 * 36;
         uint8_t* w = at(name, off, bytes);
         if (w == nullptr) return m;
         m.w = w;
         if (type == "BF16") return m;
+        if (type == "Q4_U") {
+            if (!kernels::q4u::fits(rows, K)) {
+                err = "dflash2: Q4_U tensor " + name + " has a shape the engine does not run";
+                return m;
+            }
+            m.fmt = wg::Format::Q4U;
+            return m;
+        }
         if (type == "NVFP4_PLANES") {
             const Json* sc = tens->get(name)->get("scale");
             if (sc == nullptr || !sc->is_number() || !kernels::nvfp4p::fits(rows, K)) {
@@ -471,7 +482,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     // the window gemm's workspace: every call shape, for the most rows a call takes
     size_t need_p = 0, need_t = 0;
     auto need = [&](int64_t K, std::initializer_list<int64_t> rows, int T) {
-        for (wg::Format f : {wg::Format::Bf16, wg::Format::Q8, wg::Format::Nvfp4}) {
+        for (wg::Format f : {wg::Format::Bf16, wg::Format::Q8, wg::Format::Nvfp4, wg::Format::Q4U}) {
             wg::Call cl;
             cl.fmt = f;
             cl.K = K;
