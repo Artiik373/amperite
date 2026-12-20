@@ -43,7 +43,7 @@ __device__ __forceinline__ unsigned e4m3_bf16_soft(unsigned b) {
 }
 
 /// four bytes of E2M1 pairs -> 4x f16x2 (exact, zero lo byte, single prmt per 4 values)
-__device__ __forceinline__ void e2m1x8_f16x2(unsigned w, unsigned (&h)[4]) {
+__device__ __forceinline__ void e2m1x8_f16x2_narrow(unsigned w, unsigned (&h)[4]) {
     const unsigned idx = w & 0x77777777u;
     const unsigned hi0 = __byte_perm(0x3E3C3800u, 0x46444240u, idx);
     const unsigned hi1 = __byte_perm(0x3E3C3800u, 0x46444240u, idx >> 16);

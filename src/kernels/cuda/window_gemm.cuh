@@ -463,10 +463,10 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         };
                         const __half2 sc0 = e4m3_f16x2_d256(s0), sc1 = e4m3_f16x2_d256(s1);
                         unsigned h0[8], h1[8];
-                        e2m1x8_f16x2(w0.x, *reinterpret_cast<unsigned(*)[4]>(h0));
-                        e2m1x8_f16x2(w0.y, *reinterpret_cast<unsigned(*)[4]>(h0 + 4));
-                        e2m1x8_f16x2(w1.x, *reinterpret_cast<unsigned(*)[4]>(h1));
-                        e2m1x8_f16x2(w1.y, *reinterpret_cast<unsigned(*)[4]>(h1 + 4));
+                        e2m1x8_f16x2_narrow(w0.x, *reinterpret_cast<unsigned(*)[4]>(h0));
+                        e2m1x8_f16x2_narrow(w0.y, *reinterpret_cast<unsigned(*)[4]>(h0 + 4));
+                        e2m1x8_f16x2_narrow(w1.x, *reinterpret_cast<unsigned(*)[4]>(h1));
+                        e2m1x8_f16x2_narrow(w1.y, *reinterpret_cast<unsigned(*)[4]>(h1 + 4));
 #pragma unroll
                         for (int j = 0; j < 8; ++j) {
                             const __half2 a = __hmul2(*reinterpret_cast<const __half2*>(&h0[j]), sc0);
