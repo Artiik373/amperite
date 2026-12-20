@@ -173,6 +173,9 @@ def main() -> int:
                 tok_blobs["tokenizer/chat_template.jinja"] = str(val).encode("utf-8")
             elif k != "tokenizer.ggml.scores":
                 kv[k] = val
+    # The GGUF names llama.cpp's Inkling pre-type; the pack's adapter and server pre-tokenizer is museglimmer.
+    kv["tokenizer.ggml.pre"] = "museglimmer"
+    tok_blobs["tokenizer/tokenizer.json"] = json.dumps({"pre": "museglimmer"}).encode("utf-8")
 
     draft = GgufSrc(Path(a.drafter)) if a.drafter else None
     if draft is not None:
