@@ -20,11 +20,19 @@ Build: `cmake --preset amperite && cmake --build --preset amperite` (needs CUDA 
 Sync with Basalt:
 
 ```
-amperite/setup.sh                 # once
-git merge upstream/main           # resolve what conflicts
-python3 amperite/drift.py --diff  # files Amperite changes that Basalt also changed: port what matters
-python3 amperite/drift.py --bump  # after porting, record the new upstream commit
+amperite/setup.sh                                   # once
+git merge basalt/main                               # or upstream/main; resolve what conflicts
+python3 amperite/drift.py --check                   # validate overrides.toml, twins.cmake, include bypasses
+python3 amperite/drift.py --kind twin --diff        # port every drifted twin (including tools/convert/*.py)
+python3 tools/flags/gen.py --check                  # confirm Amperite flag rows stayed in docs/configuration/
+python3 amperite/drift.py --bump                    # only after every drifted file is reconciled or noted
 ```
+
+Post-merge traps to check:
+- `src/models/qwen4exp/kernels/dec_moe_prelude.cuh` directly `#include`s `src/kernels/cuda/iq_kernels.cu` (bypassing `twins.cmake`), so `src/kernels/cuda/iq_kernels{,_launch}` must remain Ampere-clean.
+- When a twin changes a shared buffer layout or format (for example, BF16 vs NVFP4 `a4_rows()` in `museglimmer`), check peer/split callers and `include/` headers in the same pass.
+- Do not leave converter twins (`amperite/sm86/tools/convert/`) behind `tools/convert/` — new model `--checkpoint`/`--drafter`/`--verify` flags route through the twin.
+- For any new or changed `sm_86` kernel twin, check `nvcc -Xptxas=-v` register/smem usage and run a quick `basalt --spec 0/8/16` sanity bench alongside parity tests (on GeForce Ampere, BF16→FP32 Tensor Cores are half-rate and `100 KiB` smem/SM limits occupancy).
 
 Rule for new changes: do not edit or delete Basalt files unless the change is a small gate or fallback (`kind = "patch"`
 in `overrides.toml`); a rewritten source goes in `amperite/sm86/` with a `twins.cmake` entry (a header in `sm86/include/`, a converter module in `sm86/tools/convert/`); models and kernels that

@@ -162,11 +162,6 @@ kind = "twin-candidate"
 ported_from = "cad2bacd"
 
 [[file]]
-path = "src/prefill/q8_gemm.cu"
-kind = "twin-candidate"
-ported_from = "cad2bacd"
-
-[[file]]
 path = "src/program/gpu_select.cpp"
 kind = "patch"
 ported_from = "cad2bacd"
