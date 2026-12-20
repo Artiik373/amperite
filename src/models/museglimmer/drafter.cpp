@@ -16,7 +16,7 @@ void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, voi
               const wg::Workspace& ws, cudaStream_t s) {
     wg::pack(x, E, E, rows, act, s);
     wg::Call c;
-    c.fmt = wg::Format::Nvfp4;
+    c.fmt = w.fc[j].q4u ? wg::Format::Q4U : wg::Format::Nvfp4;
     c.K = E;
     c.m[0] = {w.fc[j].w, w.fc[j].rows, w.fc[j].scale, j == 0 ? dacc : tmp, E};
     wg::gemm(c, act, rows, ws, s);
@@ -96,7 +96,32 @@ void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s
     if (!ds_) return;
     DraftScratch& d = x_->draft;
     upload_positions(ds_->cpos_h, d.cpos, n, pos, s);
-    commit_rows(m_.drafter(), g_, *ds_, dacc, n, pos, d.dact, d.dk, d.dv, d.cpos, x_->ws, s);
+    auto emit = [&](const int32_t* pos_dev) {
+        DraftOps ops{m_.drafter(), g_, d.dact, nullptr, x_->ws, s};
+        wg::norm_pack(dacc, m_.drafter().hidden_norm, m_.drafter().g.eps, g_.n_embd, n, d.dact, nullptr, s);
+        spec::dflash2::context_layers(ops, m_.drafter().g.layers, draft_shape(g_), d.dact, d.dk, d.dv, d.cpos, n,
+                                      ds_->dk.data(), ds_->dv.data(), pos_dev ? 0 : pos, ds_->cells, s, pos_dev);
+    };
+    if (dacc == d.dacc && s == stream_) {
+        auto it = ds_->commit_graphs.find(n);
+        std::string gerr;
+        if (it != ds_->commit_graphs.end()) {
+            if (!it->second.launch(s, gerr)) emit(d.cpos);
+        } else if (ds_->commit_warm.insert(n).second) {
+            emit(d.cpos);
+        } else {
+            core::CapturedGraph gr;
+            if (gr.begin(s, gerr)) {
+                emit(d.cpos);
+                if (gr.end(s, gerr) && gr.launch(s, gerr)) ds_->commit_graphs.emplace(n, std::move(gr));
+            } else {
+                emit(d.cpos);
+            }
+        }
+    } else {
+        emit(nullptr);
+    }
+    note_commit(*ds_, pos, n);
 }
 
 void Session::draft_reset(int64_t pos) {

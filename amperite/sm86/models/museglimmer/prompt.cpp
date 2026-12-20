@@ -7,6 +7,7 @@
 #include "basalt/model/beside.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/q4u_sm86.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
@@ -199,7 +200,8 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
     const Mat& em = m.embedding();
-    embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    if (em.q4u) bk::q4u::embed_rows(em.w, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, true, st);
+    else embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
     const int32_t* pos = io_ + kChunk;
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
 }
@@ -252,6 +254,11 @@ static void cublas_i8_gemm(void* blas, void* blas_ws, size_t ws_bytes, int64_t n
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt i8: cuBLAS status " + std::to_string((int) e));
 }
 
+static void unpack_i8_slice(const Mat& w, int64_t row0, int64_t n_rows, int8_t* dst_codes, float* dst_scales, cudaStream_t st) {
+    if (w.q4u) bk::q4u::to_i8_slice(w.w, w.rows, w.K, row0, n_rows, dst_codes, dst_scales, st);
+    else nvfp4_to_i8_slice(w.w, w.scale, w.rows, w.K, row0, n_rows, dst_codes, dst_scales, st);
+}
+
 static bool mg_prefill_i8_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("BASALT_MG_PREFILL_F16");
@@ -261,7 +268,7 @@ static bool mg_prefill_i8_enabled() {
 }
 
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
-    if (!main_bits_ && mg_prefill_i8_enabled() && w.rows % 128 == 0 && w.K % 128 == 0 && ld == w.rows &&
+    if (!m_->cut().split() && mg_prefill_i8_enabled() && w.rows % 128 == 0 && w.K % 128 == 0 && ld == w.rows &&
         i8::plane_bytes(w.rows, w.K) <= (size_t) (134u << 20)) {
         uint8_t* const wb_bytes = reinterpret_cast<uint8_t*>(wb_);
         int8_t* const wcodes = reinterpret_cast<int8_t*>(wb_bytes);
@@ -273,7 +280,8 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
             float* const asc = i8::plane_scales(acodes, rows, w.K);
             int32_t* const ci = reinterpret_cast<int32_t*>(wb_bytes + (size_t) (134u << 20) + ((act_b + 255) & ~(size_t) 255));
             i8::quantize_into(act, i8::In::BF16, rows, w.K, w.K, acodes, asc, st);
-            nvfp4_to_i8_slice(w.w, w.scale, w.rows, w.K, 0, w.rows, wcodes, wsc, st);
+            if (w.q4u) bk::q4u::to_i8_slice(w.w, w.rows, w.K, 0, w.rows, wcodes, wsc, st);
+            else nvfp4_to_i8_slice(w.w, w.scale, w.rows, w.K, 0, w.rows, wcodes, wsc, st);
             cublas_i8_gemm(blas_, blas_ws_, kBlasWorkspace, w.rows, rows, w.K, wcodes, acodes, ci, st);
             i32_to_f32_scaled(ci, wsc, asc, rows, w.rows, y, st);
             return;
@@ -288,8 +296,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const Geometry& g = m.geo();
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
-    const bool use_i8 = !main_bits_ && mg_prefill_i8_enabled();
-    const bool use_f16 = !main_bits_ && !use_i8;
+    // split cards hand a4_ on as BF16, so only one card takes the INT8 or FP16 paths
+    const bool use_i8 = !m.cut().split() && mg_prefill_i8_enabled();
+    const bool use_f16 = !m.cut().split() && !use_i8;
     int8_t* const a4_codes = static_cast<int8_t*>(a4_);
     float* const a4_sc_e = i8::plane_scales(a4_, rows, E);
     float* const a4_sc_q = i8::plane_scales(a4_, rows, qd);
@@ -323,6 +332,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         cudaEventCreateWithFlags(&ev_qg_done, cudaEventDisableTiming);
     }
     bool qg_prefetched = false;
+    // a layer's attention input is made at the end of the layer before; the first layer's is made here
+    if (l0 == 0) attn_input(0);
     for (int l = l0; l < l1; ++l) {
         if (paced && l % kSlice == 0) {
             const int i = l / kSlice;
@@ -337,7 +348,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 cudaStreamWaitEvent(st, ev_qg_done, 0);
                 qg_prefetched = false;
             } else {
-                nvfp4_to_i8_slice(w.qgkv.w, w.qgkv.scale, w.qgkv.rows, w.qgkv.K, 0, w.qgkv.rows, wb_g, wsc, st);
+                unpack_i8_slice(w.qgkv, 0, w.qgkv.rows, wb_g, wsc, st);
             }
             cublas_i8_gemm(blas_, blas_ws_, kBlasWorkspace, w.qgkv.rows, rows, w.qgkv.K, wb_g, a4_codes, ci_hi, st);
             i32_to_f32_scaled(ci_hi, wsc, a4_sc_e, rows, QG, qg_, st);
@@ -354,7 +365,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             cudaEventRecord(ev_o_go, st);
             cudaStreamWaitEvent(beside_, ev_o_go, 0);
             float* wsc_o = i8::plane_scales(wb_g, w.o.rows, w.o.K);
-            nvfp4_to_i8_slice(w.o.w, w.o.scale, w.o.rows, w.o.K, 0, w.o.rows, wb_g, wsc_o, beside_);
+            unpack_i8_slice(w.o, 0, w.o.rows, wb_g, wsc_o, beside_);
             cudaEventRecord(ev_o_done, beside_);
         }
         Prep p;
@@ -373,7 +384,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             if (overlap_o) {
                 cudaStreamWaitEvent(st, ev_o_done, 0);
             } else {
-                nvfp4_to_i8_slice(w.o.w, w.o.scale, w.o.rows, w.o.K, 0, w.o.rows, wb_g, wsc, st);
+                unpack_i8_slice(w.o, 0, w.o.rows, wb_g, wsc, st);
             }
             int32_t* ci_o = reinterpret_cast<int32_t*>(qg_);
             cublas_i8_gemm(blas_, blas_ws_, kBlasWorkspace, w.o.rows, rows, w.o.K, wb_g, a4_codes, ci_o, st);
@@ -409,15 +420,15 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                     // Ensure previous slice's GEMMs finished reading wb_g / wb_u before overwriting.
                     cudaEventRecord(ev_g, st);
                     cudaStreamWaitEvent(beside_, ev_g, 0);
-                    nvfp4_to_i8_slice(w.gate.w, w.gate.scale, w.gate.rows, w.gate.K, f0, fc, wb_g, wsc_g, st);
-                    nvfp4_to_i8_slice(w.up.w, w.up.scale, w.up.rows, w.up.K, f0, fc, wb_u, wsc_u, beside_);
+                    unpack_i8_slice(w.gate, f0, fc, wb_g, wsc_g, st);
+                    unpack_i8_slice(w.up, f0, fc, wb_u, wsc_u, beside_);
                     cudaEventRecord(ev_u, beside_);
                     cublas_i8_gemm(blas_, blas_ws_, kBlasWorkspace, fc, rows, w.gate.K, wb_g, a4_codes, gbuf, st);
                     cudaStreamWaitEvent(st, ev_u, 0);
                     cublas_i8_gemm(blas_, blas_ws_, kBlasWorkspace, fc, rows, w.up.K, wb_u, a4_codes, ubuf, st);
                 } else {
-                    nvfp4_to_i8_slice(w.gate.w, w.gate.scale, w.gate.rows, w.gate.K, f0, fc, wb_g, wsc_g, st);
-                    nvfp4_to_i8_slice(w.up.w, w.up.scale, w.up.rows, w.up.K, f0, fc, wb_u, wsc_u, st);
+                    unpack_i8_slice(w.gate, f0, fc, wb_g, wsc_g, st);
+                    unpack_i8_slice(w.up, f0, fc, wb_u, wsc_u, st);
                     cublas_i8_gemm(blas_, blas_ws_, kBlasWorkspace, fc, rows, w.gate.K, wb_g, a4_codes, gbuf, st);
                     cublas_i8_gemm(blas_, blas_ws_, kBlasWorkspace, fc, rows, w.up.K, wb_u, a4_codes, ubuf, st);
                 }
@@ -428,7 +439,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                     cudaEventRecord(ev_d_go, st);
                     cudaStreamWaitEvent(beside_, ev_d_go, 0);
                     float* wsc_d_bg = i8::plane_scales(wb_g, w.down.rows, w.down.K);
-                    nvfp4_to_i8_slice(w.down.w, w.down.scale, w.down.rows, w.down.K, 0, w.down.rows, wb_g, wsc_d_bg, beside_);
+                    unpack_i8_slice(w.down, 0, w.down.rows, wb_g, wsc_d_bg, beside_);
                     cudaEventRecord(ev_d_done, beside_);
                 }
             }
@@ -439,7 +450,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             if (overlap_all) {
                 cudaStreamWaitEvent(st, ev_d_done, 0);
             } else {
-                nvfp4_to_i8_slice(w.down.w, w.down.scale, w.down.rows, w.down.K, 0, w.down.rows, wb_g, wsc_d, st);
+                unpack_i8_slice(w.down, 0, w.down.rows, wb_g, wsc_d, st);
             }
             int32_t* const ci_d = reinterpret_cast<int32_t*>(qg_);
             cublas_i8_gemm(blas_, blas_ws_, kBlasWorkspace, w.down.rows, rows, w.down.K, wb_g, a4d_codes, ci_d, st);
@@ -455,7 +466,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 cudaEventRecord(ev_qg_go, st);
                 cudaStreamWaitEvent(beside_, ev_qg_go, 0);
                 float* wsc_qg = i8::plane_scales(wb_g, wn.qgkv.rows, wn.qgkv.K);
-                nvfp4_to_i8_slice(wn.qgkv.w, wn.qgkv.scale, wn.qgkv.rows, wn.qgkv.K, 0, wn.qgkv.rows, wb_g, wsc_qg, beside_);
+                unpack_i8_slice(wn.qgkv, 0, wn.qgkv.rows, wb_g, wsc_qg, beside_);
                 cudaEventRecord(ev_qg_done, beside_);
                 qg_prefetched = true;
             }

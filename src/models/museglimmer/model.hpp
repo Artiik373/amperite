@@ -33,6 +33,7 @@ struct Mat {
     const uint8_t* w = nullptr;
     const float* scale = nullptr;
     int64_t rows = 0, K = 0;
+    bool q4u = false;
 };
 
 struct LayerWeights {

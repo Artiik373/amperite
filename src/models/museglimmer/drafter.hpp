@@ -16,12 +16,15 @@
 
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
+#include "basalt/core/graph.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "models/museglimmer/model.hpp"
 
 #include <cuda_runtime.h>
+#include <map>
+#include <set>
 
 #include <algorithm>
 #include <cstdint>
@@ -103,6 +106,10 @@ struct DraftState {
     int tree_offered = 0;            ///< the nodes after the root that draft_end offered
     cudaStream_t tree_stream = nullptr;   ///< the tree's walk beside the path's
     cudaEvent_t tree_go = nullptr, tree_done = nullptr;
+    core::CapturedGraph draft_graph;      ///< captured solo draft pass (count == 1, from == 0)
+    int draft_graph_state = 0;            ///< 0: warm direct, 1: capture next, 2: replay
+    std::map<int, core::CapturedGraph> commit_graphs;   ///< captured draft_commit per row count n
+    std::set<int> commit_warm;
     ~DraftState() {
         if (tree_go) cudaEventDestroy(tree_go);
         if (tree_done) cudaEventDestroy(tree_done);
@@ -162,7 +169,7 @@ struct DraftOps {
             c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
         } else {
             const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
-            c.fmt = kernels::wgemm::Format::Nvfp4;
+            c.fmt = m.q4u ? kernels::wgemm::Format::Q4U : kernels::wgemm::Format::Nvfp4;
             c.K = m.K;
             c.m[0] = mat(m, y, m.rows);
         }
@@ -171,7 +178,7 @@ struct DraftOps {
     void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
         kernels::wgemm::Call c;
-        c.fmt = kernels::wgemm::Format::Nvfp4;
+        c.fmt = L.q.q4u ? kernels::wgemm::Format::Q4U : kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
         c.m[0] = mat(L.q, q, L.q.rows);
         c.m[1] = mat(L.k, k, L.k.rows);
@@ -182,7 +189,7 @@ struct DraftOps {
     void swiglu(int l, const float*, const void* a, float* h, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
         kernels::wgemm::Call c;
-        c.fmt = kernels::wgemm::Format::Nvfp4;
+        c.fmt = L.gate.q4u ? kernels::wgemm::Format::Q4U : kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
         c.m[0] = mat(L.gate, h, L.gate.rows);
         c.m[1] = mat(L.up, nullptr, L.up.rows);
@@ -193,7 +200,7 @@ struct DraftOps {
     void kv(int l, const void* a, float* k, float* v, int n) {
         const DraftLayer& L = w.layers[(size_t) l];
         kernels::wgemm::Call c;
-        c.fmt = kernels::wgemm::Format::Nvfp4;
+        c.fmt = L.k.q4u ? kernels::wgemm::Format::Q4U : kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
         c.m[0] = mat(L.k, k, L.k.rows);
         c.m[1] = mat(L.v, v, L.v.rows);

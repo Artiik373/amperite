@@ -905,3 +905,58 @@ ported_from = "cad2bacd"
 path = "src/models/museglimmer/split_forward.cpp"
 kind = "patch"
 ported_from = "cad2bacd"
+
+[[file]]
+path = "src/models/mistral5/vision.cpp"
+kind = "patch"
+ported_from = "cad2bacd"
+
+[[file]]
+path = "serve/engine/modelfile.py"
+kind = "patch"
+ported_from = "cad2bacd"
+
+[[file]]
+path = "src/kernels/cuda/window_gemm.cu"
+kind = "patch"
+ported_from = "cad2bacd"
+
+[[file]]
+path = "src/models/museglimmer/model.cpp"
+kind = "patch"
+ported_from = "cad2bacd"
+
+[[file]]
+path = "src/models/museglimmer/batch_draft.cpp"
+kind = "patch"
+ported_from = "cad2bacd"
+
+[[file]]
+path = "src/models/museglimmer/drafter.hpp"
+kind = "patch"
+ported_from = "cad2bacd"
+
+[[file]]
+path = "src/models/museglimmer/drafter.cpp"
+kind = "patch"
+ported_from = "cad2bacd"
+
+[[file]]
+path = "include/basalt/kernels/window_gemm.hpp"
+kind = "patch"
+ported_from = "cad2bacd"
+
+[[file]]
+path = "src/models/museglimmer/model.hpp"
+kind = "patch"
+ported_from = "cad2bacd"
+
+[[file]]
+path = "src/models/museglimmer/drafter_load.cpp"
+kind = "patch"
+ported_from = "cad2bacd"
+
+[[file]]
+path = "src/models/museglimmer/session_forward.cpp"
+kind = "patch"
+ported_from = "cad2bacd"

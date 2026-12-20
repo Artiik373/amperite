@@ -16,6 +16,10 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 900
+#include "basalt/kernels/q4u_sm86.hpp"
+#include "basalt/kernels/w4a8_nvfp4_sm86.hpp"
+#endif
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -175,21 +179,31 @@ void* MuseGlimmerModel::device_buf(uint64_t bytes) {
 float* MuseGlimmerModel::norm(const std::string& name, bool centered, std::string& err) {
     const int64_t E = pack_.geo.n_embd;
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) E * 2) {
-        err = name + (t ? " is not BF16 [n_embd]" : " is missing");
-        return nullptr;
-    }
-    std::vector<uint16_t> raw((size_t) E);
-    if (!platform::pread_all(fd_, raw.data(), t->bytes, t->offset)) {
-        err = "cannot read " + name;
+    if (!t) {
+        err = name + " is missing";
         return nullptr;
     }
     std::vector<float> f((size_t) E);
-    for (int64_t i = 0; i < E; ++i) {
-        uint32_t u = (uint32_t) raw[(size_t) i] << 16;
-        float w;
-        std::memcpy(&w, &u, 4);
-        f[(size_t) i] = centered ? 1.0f + w : w;
+    if (t->type == kTypeF32 && t->bytes == (uint64_t) E * 4) {
+        if (!platform::pread_all(fd_, f.data(), t->bytes, t->offset)) {
+            err = "cannot read " + name;
+            return nullptr;
+        }
+    } else if (t->type == kTypeBF16 && t->bytes == (uint64_t) E * 2) {
+        std::vector<uint16_t> raw((size_t) E);
+        if (!platform::pread_all(fd_, raw.data(), t->bytes, t->offset)) {
+            err = "cannot read " + name;
+            return nullptr;
+        }
+        for (int64_t i = 0; i < E; ++i) {
+            uint32_t u = (uint32_t) raw[(size_t) i] << 16;
+            float w;
+            std::memcpy(&w, &u, 4);
+            f[(size_t) i] = centered ? 1.0f + w : w;
+        }
+    } else {
+        err = name + " is not BF16 or F32 [n_embd]";
+        return nullptr;
     }
     float* p = (float*) device_buf((uint64_t) E * 4);
     if (!p || core::device_copy(p, f.data(), f.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -223,6 +237,35 @@ float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& read
 bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack_.find(name + ".weight");
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 900
+    namespace q4u = basalt::kernels::q4u;
+    if (t && t->type == q4u::kTypeQ4U) {
+        if (t->bytes != (uint64_t) q4u::bytes(rows, K) || t->shape.size() != 2 ||
+            (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows || !q4u::fits(rows, K)) {
+            err = name + ".weight is not Q4_U [" + std::to_string(rows) + "][" + std::to_string(K) + "]";
+            return false;
+        }
+        void* p = device_buf(t->bytes);
+        if (!p) {
+            err = "out of device memory loading " + name;
+            return false;
+        }
+        core::LoadItem it;
+        it.file = file;
+        it.off = t->offset;
+        it.bytes = t->bytes;
+        it.dev = p;
+        it.device = load_dev_;
+        reads.add(it);
+        m.w = static_cast<uint8_t*>(p);
+        m.scale = nullptr;
+        m.rows = rows;
+        m.K = K;
+        m.q4u = true;
+        weight_bytes_ += t->bytes;
+        return true;
+    }
+#endif
     if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
         (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows || !nvfp4p::fits(rows, K)) {
         err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
@@ -243,6 +286,7 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     m.w = static_cast<uint8_t*>(p);
     m.rows = rows;
     m.K = K;
+    m.q4u = false;
     weight_bytes_ += t->bytes;
     m.scale = small_f32(name + ".scale", reads, file, err);
     return m.scale != nullptr;
@@ -287,6 +331,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "museglimmer: " + e}; };
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 900
+    basalt::kernels::wgemm::detail::set_w4a8_default_min_t(2);
+#endif
 
     if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
@@ -332,8 +379,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
             !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
             return fail(err);
-        if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err)) ||
-            !(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err)))
+        if (!w.gate.q4u && (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err)) ||
+                            !(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err))))
             return fail(err);
     }
     load_dev_ = device_;
@@ -390,9 +437,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         return {model::Status::Error, e};
     floor_extras_ = {laid[0].extra};
     ctx_ = want;
-    basalt::log::info("basalt museglimmer", "weights: %.2f GiB of NVFP4 on the card as the release stores them (projections, embedding "
+    basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card as the release stores them (projections, embedding "
                       "and head); context %lld x %llu sessions, %s KV",
-                      (double) weight_bytes_ / (double) kGiB, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
+                      (double) weight_bytes_ / (double) kGiB, embd_.q4u ? "Q4_U" : "NVFP4", (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
     return {};
 }
 

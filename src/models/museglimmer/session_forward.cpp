@@ -4,6 +4,9 @@
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 900
+#include "basalt/kernels/q4u_sm86.hpp"
+#endif
 
 namespace basalt::models::museglimmer {
 
@@ -105,7 +108,7 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
 
 void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
     wg::Call c;
-    c.fmt = wg::Format::Nvfp4;
+    c.fmt = m.q4u ? wg::Format::Q4U : wg::Format::Nvfp4;
     c.K = m.K;
     c.m[0] = {m.w, m.rows, m.scale, y, ld_y};
     c.n = 1;
@@ -121,6 +124,10 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
     const int32_t* tok = x.io;
     bk::PdlScope pdl(true, true);
     const Mat& em = m_.embedding();
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 900
+    if (em.q4u) bk::q4u::embed_rows(em.w, em.rows, tok, rows, E, g_.rms_eps, x.x, true, stream_);
+    else
+#endif
     embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
@@ -168,7 +175,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         // the MLP: gate and up in one call, their SwiGLU out as the down product's bf16 rows
         {
             wg::Call c;
-            c.fmt = wg::Format::Nvfp4;
+            c.fmt = w.gate.q4u ? wg::Format::Q4U : wg::Format::Nvfp4;
             c.K = E;
             c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, g_.n_ff};
             c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, g_.n_ff};

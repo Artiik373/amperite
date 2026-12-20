@@ -5,6 +5,9 @@
 // draft_begin, which also walks the block's best-first tree for a solo window (tree_window).
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/session_internal.hpp"
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 900
+#include "basalt/kernels/q4u_sm86.hpp"
+#endif
 
 namespace basalt::models::museglimmer {
 
@@ -77,69 +80,115 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         }
         // the head and the selector over the drafts' rows only: a lone block's rows 1 .. B - 1 in place, a pass's gathered
         const int Rh = h0[S];
-        {
+        auto emit_solo = [&](DraftState& ds, const spec::dflash2::Seg& solo_seg) {
             bk::PdlScope pdl(true, true);
             const Mat& em = m_.embedding();
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 900
+            if (em.q4u) bk::q4u::embed_rows(em.w, em.rows, d.tok, R, E, g_.rms_eps, d.x, false, s);
+            else
+#endif
             embed_rows(em.w, em.scale, em.rows, d.tok, R, E, g_.rms_eps, d.x, s, false);
             spec::dflash2::Scratch<float> sc;
             sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bh = d.bh, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
             sc.battn = d.battn, sc.bao = d.bao, sc.tmp = d.tmp, sc.h = d.h, sc.bpos = d.bpos;
             DraftOps ops{w, g_, d.act, d.xn, sh.ws, s};
-            spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
-            // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
+            spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, &solo_seg, 1, r0, R, d.att_cells, s);
             const float* rows = d.x + E;
-            if (S > 1) {
-                for (int k = 0; k < S; ++k)
-                    cudaMemcpyAsync(d.tmp + (size_t) h0[k] * E, d.x + (size_t) (r0[k] + 1) * E, (size_t) kd[k] * E * 4, cudaMemcpyDeviceToDevice, s);
-                rows = d.tmp;
-            }
             wg::norm_pack(rows, w.norm, dg.eps, E, Rh, d.act, nullptr, s);
             const Mat& hm = m_.head();
             wg::Call c;
-            c.fmt = wg::Format::Nvfp4;
+            c.fmt = hm.q4u ? wg::Format::Q4U : wg::Format::Nvfp4;
             c.K = E;
             c.m[0] = {hm.w, hm.rows, hm.scale, d.hraw, hm.rows};
             wg::gemm(c, d.act, Rh, sh.ws, s);
-            // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
-            // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
-            // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the
-            // logprobs read them in place, their first n_vocab of each row
             wg::Call cs;
             cs.fmt = wg::Format::Bf16;
             cs.K = E;
             cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
             wg::gemm(cs, d.act, Rh, sh.ws, s);
-        }
-        for (int k = 0; k < S; ++k) {   // each block's path through its candidates, then its drafts to its session
-            Session& x = *ss[act[a0 + (size_t) k]];
-            DraftState& ds = *x.ds_;
-            const int64_t row = h0[k];   // the block's first draft row among the head's rows
-            if (count == 1) {
-                // spec::dflash2::draft_path's two steps (the path's walk over the selector's dots of every candidate pair,
-                // all computed first), the candidates' best-first tree for a solo window (tree_window) walked beside the
-                // path on the tree's stream (a batch window takes the path)
-                bk::row_logprobs(d.hraw, B - 1, V, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
-                cudaEventRecord(ds.tree_go, s);
-                cudaStreamWaitEvent(ds.tree_stream, ds.tree_go, 0);
-                bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, B - 1,
-                                   std::min(B, kTreeNodes), ds.tree, ds.tree_stream, ds.tree_scale, ds.tree_scale + kTreeNodes,
-                                   d.tree_pairs);
-                cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, ds.tree_stream);
-                cudaEventRecord(ds.tree_done, ds.tree_stream);
-                bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, B - 1, ds.ids,
-                                   ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
-                cudaStreamWaitEvent(s, ds.tree_done, 0);
+            bk::row_logprobs(d.hraw, B - 1, V, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
+            bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, B - 1,
+                               std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes,
+                               d.tree_pairs);
+            cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
+        };
+        if (count == 1 && S == 1) {
+            DraftState& ds = *ss[act[0]]->ds_;
+            if (ds.from == 0) {
+                spec::dflash2::Seg gseg = seg[0];
+                gseg.pos = 0;
+                gseg.min_pos = 0;
+                gseg.pos_dev = d.bpos;
+                std::string gerr;
+                if (ds.draft_graph_state == 2) {
+                    if (!ds.draft_graph.launch(s, gerr)) return {model::Status::Error, "museglimmer: the drafter: " + gerr};
+                } else if (ds.draft_graph_state == 0) {
+                    emit_solo(ds, gseg);
+                    ds.draft_graph_state = 1;
+                } else {
+                    if (ds.draft_graph.begin(s, gerr)) {
+                        emit_solo(ds, gseg);
+                        if (ds.draft_graph.end(s, gerr) && ds.draft_graph.launch(s, gerr)) {
+                            ds.draft_graph_state = 2;
+                        } else {
+                            ds.draft_graph = {};
+                            return {model::Status::Error, "museglimmer: the drafter: " + gerr};
+                        }
+                    } else {
+                        emit_solo(ds, gseg);
+                    }
+                }
             } else {
-                // spec::dflash2::draft_path's two steps, the logprobs over the head's rows in place
+                emit_solo(ds, seg[0]);
+            }
+            ds.pending = kd[0];
+            ds.tree_ready = true;
+        } else {
+            {
+                bk::PdlScope pdl(true, true);
+                const Mat& em = m_.embedding();
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 900
+                if (em.q4u) bk::q4u::embed_rows(em.w, em.rows, d.tok, R, E, g_.rms_eps, d.x, false, s);
+                else
+#endif
+                embed_rows(em.w, em.scale, em.rows, d.tok, R, E, g_.rms_eps, d.x, s, false);
+                spec::dflash2::Scratch<float> sc;
+                sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bh = d.bh, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
+                sc.battn = d.battn, sc.bao = d.bao, sc.tmp = d.tmp, sc.h = d.h, sc.bpos = d.bpos;
+                DraftOps ops{w, g_, d.act, d.xn, sh.ws, s};
+                spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
+                // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
+                const float* rows = d.x + E;
+                if (S > 1) {
+                    for (int k = 0; k < S; ++k)
+                        cudaMemcpyAsync(d.tmp + (size_t) h0[k] * E, d.x + (size_t) (r0[k] + 1) * E, (size_t) kd[k] * E * 4, cudaMemcpyDeviceToDevice, s);
+                    rows = d.tmp;
+                }
+                wg::norm_pack(rows, w.norm, dg.eps, E, Rh, d.act, nullptr, s);
+                const Mat& hm = m_.head();
+                wg::Call c;
+                c.fmt = hm.q4u ? wg::Format::Q4U : wg::Format::Nvfp4;
+                c.K = E;
+                c.m[0] = {hm.w, hm.rows, hm.scale, d.hraw, hm.rows};
+                wg::gemm(c, d.act, Rh, sh.ws, s);
+                wg::Call cs;
+                cs.fmt = wg::Format::Bf16;
+                cs.K = E;
+                cs.m[0] = {(const uint8_t*) w.sel_h, dg.rank, nullptr, d.sel, dg.rank};
+                wg::gemm(cs, d.act, Rh, sh.ws, s);
+            }
+            for (int k = 0; k < S; ++k) {   // each block's path through its candidates, then its drafts to its session
+                Session& x = *ss[act[a0 + (size_t) k]];
+                DraftState& ds = *x.ds_;
+                const int64_t row = h0[k];   // the block's first draft row among the head's rows
                 bk::row_logprobs(d.hraw + (size_t) row * m_.head().rows, kd[k], (int) V, d.tok + r0[k] + 1, dg.top_k, d.lp,
                                  d.lp_scratch, s, m_.head().rows);
                 bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
                                    ds.anchor, kd[k], ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
+                cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
+                cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
+                ds.pending = kd[k];
             }
-            cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
-            cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
-            ds.pending = kd[k];
-            if (count == 1) ds.tree_ready = true;
         }
     }
     cudaEventRecord(sh.draft_done, s);

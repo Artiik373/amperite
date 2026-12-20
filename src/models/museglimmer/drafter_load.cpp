@@ -12,24 +12,34 @@
 
 namespace basalt::models::museglimmer {
 namespace {
-constexpr int kTypeBF16 = 30;
+constexpr int kTypeF32 = 0, kTypeBF16 = 30;
 }  // namespace
 
 float* MuseGlimmerModel::f32_of_bf16(const std::string& name, int64_t n, std::string& err) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) n * 2) {
-        err = name + (t ? " is not BF16 of " + std::to_string(n) + " values" : " is missing");
-        return nullptr;
-    }
-    std::vector<uint16_t> raw((size_t) n);
-    if (!platform::pread_all(fd_, raw.data(), t->bytes, t->offset)) {
-        err = "cannot read " + name;
+    if (!t) {
+        err = name + " is missing";
         return nullptr;
     }
     std::vector<float> f((size_t) n);
-    for (int64_t i = 0; i < n; ++i) {
-        const uint32_t u = (uint32_t) raw[(size_t) i] << 16;
-        std::memcpy(&f[(size_t) i], &u, 4);
+    if (t->type == kTypeF32 && t->bytes == (uint64_t) n * 4) {
+        if (!platform::pread_all(fd_, f.data(), t->bytes, t->offset)) {
+            err = "cannot read " + name;
+            return nullptr;
+        }
+    } else if (t->type == kTypeBF16 && t->bytes == (uint64_t) n * 2) {
+        std::vector<uint16_t> raw((size_t) n);
+        if (!platform::pread_all(fd_, raw.data(), t->bytes, t->offset)) {
+            err = "cannot read " + name;
+            return nullptr;
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            const uint32_t u = (uint32_t) raw[(size_t) i] << 16;
+            std::memcpy(&f[(size_t) i], &u, 4);
+        }
+    } else {
+        err = name + " is not BF16 or F32 of " + std::to_string(n) + " values";
+        return nullptr;
     }
     float* p = (float*) device_buf((uint64_t) n * 4);
     if (!p || core::device_copy(p, f.data(), f.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
