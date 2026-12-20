@@ -393,6 +393,9 @@ q4u_embed_kernel(const uint8_t* __restrict__ table, int64_t n_rows, const int32_
 
 // ---- Q4_U -> per-row symmetric INT8 unpack (for cuBLAS INT8 prompt path) ----
 
+// One block a row: 8 warps take the 256-value units in turn, each warp's 32 lanes one 32-bit word (8 nibbles) a
+// unit.  The row's packed words and metadata are staged once in shared memory, so the amax and quantize passes read
+// the weights from global memory only once.
 __global__ void __launch_bounds__(256)
 q4u_to_i8_kernel(const uint8_t* __restrict__ w, int64_t total_rows, int64_t K, int64_t row0, int64_t n_rows,
                  int8_t* __restrict__ dst_codes, float* __restrict__ dst_scales) {
@@ -408,50 +411,82 @@ q4u_to_i8_kernel(const uint8_t* __restrict__ w, int64_t total_rows, int64_t K, i
     const uint32_t* xd = reinterpret_cast<const uint32_t*>(w + size * 128);
     const uint8_t* xm = w + size * 132;
 
-    const int idx = threadIdx.x;
-    const int j = idx >> 6;
-    const int off = idx & 63;
-    const int hi_nib = off >> 5;
-    const int rem = off & 31;
-    const int word = rem >> 4;
-    const int t = (rem & 15) >> 2;
-    const int b = rem & 3;
-    const int shift = b * 8 + hi_nib * 4;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int j = lane >> 3, t = (lane >> 1) & 3, wd = lane & 1;
+    const int word_off = j * 128 + r_lo * 16 + t * 4 + wd * 2 + r_hi;
+    const int k_base = j * 64 + wd * 16 + t * 4;
+    extern __shared__ uint32_t sm[];
+    uint32_t* const sw = sm;
+    uint32_t* const sdm = sw + (size_t) nu * 32;
+    uint8_t* const sxm = reinterpret_cast<uint8_t*>(sdm + nu);
 
-    // Pass 1: find row amax across all units
+    for (int64_t u = warp; u < nu; u += 8) {
+        sw[(size_t) u * 32 + lane] = xq[(ig * nu + u) * 512 + word_off];
+        if (lane == 0) {
+            sdm[u] = xd[(ig * nu + u) * 16 + r];
+            sxm[u] = xm[(ig * nu + u) * 16 + r];
+        }
+    }
+    __syncthreads();
+
     float amax = 0.0f;
-    for (int64_t u = 0; u < nu; ++u) {
-        const half2 dm = *reinterpret_cast<const half2*>(xd + (ig * nu + u) * 16 + r);
-        const float d = __low2float(dm);
-        const float min_v = __high2float(dm) * (float) xm[(ig * nu + u) * 16 + r];
-        const uint32_t word32 = xq[((ig * nu + u) * 128 + j * 32 + r_lo * 4 + t) * 4 + word * 2 + r_hi] ^ 0x88888888u;
-        const int q = (int) ((word32 >> shift) & 0xFu);
-        amax = fmaxf(amax, fabsf(d * (float) q - min_v));
+    for (int64_t u = warp; u < nu; u += 8) {
+        float d = 0.0f, min_v = 0.0f;
+        if (lane == 0) {
+            const uint32_t dm_bits = sdm[u];
+            const half2 dm = *reinterpret_cast<const half2*>(&dm_bits);
+            d = __low2float(dm);
+            min_v = __high2float(dm) * (float) sxm[u];
+        }
+        d = __shfl_sync(0xffffffffu, d, 0);
+        min_v = __shfl_sync(0xffffffffu, min_v, 0);
+        const uint32_t word32 = sw[(size_t) u * 32 + lane] ^ 0x88888888u;
+#pragma unroll
+        for (int hi = 0; hi < 2; ++hi)
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int q = (int) ((word32 >> (b * 8 + hi * 4)) & 0xFu);
+                amax = fmaxf(amax, fabsf(d * (float) q - min_v));
+            }
     }
     __shared__ float rmax_sh[8];
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    if ((idx & 31) == 0) rmax_sh[idx >> 5] = amax;
+    if (lane == 0) rmax_sh[warp] = amax;
     __syncthreads();
-    if (idx < 32) {
-        float v = idx < 8 ? rmax_sh[idx] : 0.0f;
+    if (threadIdx.x < 32) {
+        float v = threadIdx.x < 8 ? rmax_sh[threadIdx.x] : 0.0f;
         for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-        if (idx == 0) rmax_sh[0] = v;
+        if (threadIdx.x == 0) rmax_sh[0] = v;
     }
     __syncthreads();
     const float rmax = rmax_sh[0];
     const float inv = rmax > 0.0f ? (127.0f / rmax) : 0.0f;
-    if (idx == 0) dst_scales[lr] = rmax * (1.0f / 127.0f);
+    if (threadIdx.x == 0) dst_scales[lr] = rmax * (1.0f / 127.0f);
 
-    // Pass 2: quantize to int8
     int8_t* dst = dst_codes + lr * K;
-    for (int64_t u = 0; u < nu; ++u) {
-        const half2 dm = *reinterpret_cast<const half2*>(xd + (ig * nu + u) * 16 + r);
-        const float d = __low2float(dm);
-        const float min_v = __high2float(dm) * (float) xm[(ig * nu + u) * 16 + r];
-        const uint32_t word32 = xq[((ig * nu + u) * 128 + j * 32 + r_lo * 4 + t) * 4 + word * 2 + r_hi] ^ 0x88888888u;
-        const int q = (int) ((word32 >> shift) & 0xFu);
-        const int qi = max(-127, min(127, __float2int_rn((d * (float) q - min_v) * inv)));
-        dst[u * 256 + idx] = (int8_t) qi;
+    for (int64_t u = warp; u < nu; u += 8) {
+        float d = 0.0f, min_v = 0.0f;
+        if (lane == 0) {
+            const uint32_t dm_bits = sdm[u];
+            const half2 dm = *reinterpret_cast<const half2*>(&dm_bits);
+            d = __low2float(dm);
+            min_v = __high2float(dm) * (float) sxm[u];
+        }
+        d = __shfl_sync(0xffffffffu, d, 0);
+        min_v = __shfl_sync(0xffffffffu, min_v, 0);
+        const uint32_t word32 = sw[(size_t) u * 32 + lane] ^ 0x88888888u;
+        int8_t* row = dst + u * 256 + k_base;
+#pragma unroll
+        for (int hi = 0; hi < 2; ++hi) {
+            uint32_t packed = 0;
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int q = (int) ((word32 >> (b * 8 + hi * 4)) & 0xFu);
+                const int qi = max(-127, min(127, __float2int_rn((d * (float) q - min_v) * inv)));
+                packed |= (uint32_t) (uint8_t) (int8_t) qi << (b * 8);
+            }
+            *reinterpret_cast<uint32_t*>(row + hi * 32) = packed;
+        }
     }
 }
 
@@ -501,7 +536,22 @@ void embed_rows(const uint8_t* table, int64_t n_rows, const int32_t* tokens, int
 void to_i8_slice(const uint8_t* w, int64_t total_rows, int64_t K, int64_t row0, int64_t n_rows, int8_t* dst_codes,
                  float* dst_scales, void* stream) {
     if (n_rows <= 0) return;
-    q4u_to_i8_kernel<<<(unsigned) n_rows, 256, 0, (cudaStream_t) stream>>>(
+    const size_t smem = (size_t) (K / 256) * (32 * sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint8_t));
+    if (smem > 48 * 1024) {
+        static const int max_smem = [] {
+            int dev = 0, v = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+            if (v > 48 * 1024 && cudaFuncSetAttribute(q4u_to_i8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, v) != cudaSuccess)
+                v = 0;
+            return v;
+        }();
+        if (smem > (size_t) max_smem) {
+            basalt::log::error("basalt", "q4u to_i8_slice: K %lld exceeds the shared memory row cache", (long long) K);
+            std::exit(1);
+        }
+    }
+    q4u_to_i8_kernel<<<(unsigned) n_rows, 256, smem, (cudaStream_t) stream>>>(
         w, total_rows, K, row0, n_rows, dst_codes, dst_scales);
 }
 

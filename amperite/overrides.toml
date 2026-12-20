@@ -873,6 +873,11 @@ kind = "patch"
 ported_from = "cad2bacd"
 
 [[file]]
+path = "src/models/museglimmer/kernels/attn_mma.cu"
+kind = "patch"
+ported_from = "cad2bacd"
+
+[[file]]
 path = "src/models/museglimmer/kernels/attn_prompt.cu"
 kind = "twin"
 twin = "amperite/sm86/models/museglimmer/kernels/attn_prompt.cu"

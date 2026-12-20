@@ -423,6 +423,37 @@ int main() {
     bench_shape("qkv_merged", 8704, 6656, wgemm::Epilogue::Store, 1);
     bench_shape("gate_up_swi", 19968, 6656, wgemm::Epilogue::SwiGLU, 2);
     bench_shape("down", 6656, 19968, wgemm::Epilogue::Store, 1);
+    {
+        const int64_t rows = 6656, K = 19968;
+        const size_t wb = (size_t) q4u::bytes(rows, K);
+        uint8_t* w = nullptr;
+        int8_t* codes = nullptr;
+        float* scales = nullptr;
+        CK(cudaMalloc(&w, wb));
+        CK(cudaMemset(w, 0, wb));
+        CK(cudaMalloc(&codes, (size_t) rows * (size_t) K));
+        CK(cudaMalloc(&scales, (size_t) rows * 4));
+        cudaEvent_t e0, e1;
+        CK(cudaEventCreate(&e0));
+        CK(cudaEventCreate(&e1));
+        for (int i = 0; i < 3; ++i) q4u::to_i8_slice(w, rows, K, 0, rows, codes, scales, nullptr);
+        CK(cudaDeviceSynchronize());
+        const int iters = 20;
+        CK(cudaEventRecord(e0));
+        for (int i = 0; i < iters; ++i) q4u::to_i8_slice(w, rows, K, 0, rows, codes, scales, nullptr);
+        CK(cudaEventRecord(e1));
+        CK(cudaEventSynchronize(e1));
+        float ms = 0.f;
+        CK(cudaEventElapsedTime(&ms, e0, e1));
+        const double us = ms * 1000.0 / iters;
+        std::printf("  bench to_i8_slice  [6656x19968] : %7.1f us (%.0f GB/s Q4_U read, %.0f GB/s out)\n", us,
+                    (double) wb / (us * 1e-6) / 1e9, (double) rows * (double) K / (us * 1e-6) / 1e9);
+        CK(cudaEventDestroy(e0));
+        CK(cudaEventDestroy(e1));
+        CK(cudaFree(w));
+        CK(cudaFree(codes));
+        CK(cudaFree(scales));
+    }
 
     std::printf("q4u_parity: %s\n", ok ? "ALL OK" : "FAILED");
     return ok ? 0 : 1;
