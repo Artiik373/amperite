@@ -3,6 +3,7 @@
 // from page-locked RAM.
 #include "models/mistral5/vision.hpp"
 
+#include "basalt/artifact/dequant.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/platform/file.hpp"
@@ -19,7 +20,7 @@ namespace basalt::models::mistral5 {
 
 namespace {
 
-constexpr int kTypeF32 = 0, kTypeBF16 = 30;
+constexpr int kTypeF32 = 0, kTypeQ8_0 = 8, kTypeBF16 = 30;
 constexpr int kCell = 28;                 // pixels a merged cell spans (14-pixel patches, 2x2)
 constexpr int kQueryBlock = 256;          // the attention's query rows a pass
 constexpr uint64_t kCublasWorkspace = 32ull << 20;
@@ -28,6 +29,22 @@ constexpr float kMean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
 constexpr float kStd[3] = {0.26862954f, 0.26130258f, 0.27577711f};
 
 uint64_t align(uint64_t v) { return (v + 255) & ~255ull; }
+
+// n values of Q8_0 blocks (an fp16 scale and 32 int8) as BF16
+void q8_0_to_bf16(const uint8_t* src, uint64_t n, uint16_t* dst) {
+    for (uint64_t b = 0; b < n / 32; ++b, src += 34, dst += 32) {
+        uint16_t h;
+        std::memcpy(&h, src, 2);
+        const float scale = fp16_to_fp32(h);
+        const int8_t* q = reinterpret_cast<const int8_t*>(src + 2);
+        for (int i = 0; i < 32; ++i) {
+            const float v = (float) q[i] * scale;
+            uint32_t u;
+            std::memcpy(&u, &v, 4);
+            dst[i] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);   // to nearest, ties to even
+        }
+    }
+}
 
 // cv2's cubic weights (a = -0.75), in float as cv2 computes them for float pictures
 void cubic_weights(float x, float w[4]) {
@@ -244,9 +261,21 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
         return false;
     auto read = [&](const std::string& name, int type, uint64_t bytes, uint8_t* dst) {
         const TensorRef* t = pack.find(name);
-        if (!t || t->type != type || t->bytes != bytes) {
+        // a BF16 matrix the pack keeps as Q8_0 is expanded as it is read
+        const bool q8 = t && type == kTypeBF16 && t->type == kTypeQ8_0;
+        if (!t || (!q8 && t->type != type) || (q8 && (bytes / 2) % 32 != 0) ||
+            t->bytes != (q8 ? bytes / 2 / 32 * 34 : bytes)) {
             err = name + ": missing or not of the encoder's shape";
             return false;
+        }
+        if (q8) {
+            std::vector<uint8_t> raw(t->bytes);
+            if (!platform::pread_all(fd, raw.data(), t->bytes, t->offset)) {
+                err = "reading " + name + " failed";
+                return false;
+            }
+            q8_0_to_bf16(raw.data(), bytes / 2, reinterpret_cast<uint16_t*>(dst));
+            return true;
         }
         if (!platform::pread_all(fd, dst, bytes, t->offset)) {
             err = "reading " + name + " failed";

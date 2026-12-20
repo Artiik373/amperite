@@ -67,6 +67,7 @@ public:
         if (lp_) cudaFree(lp_);
         if (d_bias_) cudaFree(d_bias_);
         if (d_mask_) cudaFree(d_mask_);
+        if (d_allow_) cudaFree(d_allow_);
         if (d_hist_) cudaFree(d_hist_);
     }
 
@@ -102,6 +103,29 @@ public:
             std::string err;
             if (!eng_.prefill(r.tokens + at, chunk, r.pos + at, err)) return {model::Status::Error, err};
             if (r.progress) r.progress(at + chunk);
+        }
+        return {};
+    }
+
+    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                               model::ImageGrid& grid) override {
+        if (!eng_.vision_active()) return {model::Status::NotImplemented, "mistral5: started without --vision"};
+        std::string err;
+        if (!eng_.encode_image(data, bytes, rows, n_rows, err)) {
+            if (err.rfind("mistral5: ", 0) != 0) err = "mistral5: " + err;
+            return {model::Status::Error, std::move(err)};
+        }
+        grid = {};
+        return {};
+    }
+
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
+                                     const model::PrefillCallbacks&) override {
+        if (pos + n_rows > eng_.max_ctx()) return {model::Status::Refused, "mistral5: prompt exceeds the context"};
+        std::string err;
+        if (!eng_.prefill_embeddings(rows, n_rows, pos, err)) {
+            if (err.rfind("mistral5: ", 0) != 0) err = "mistral5: " + err;
+            return {model::Status::Error, std::move(err)};
         }
         return {};
     }
@@ -160,13 +184,20 @@ public:
     }
 
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
-        if (allow_mask) return {model::Status::Error, "mistral5: no token-allow masks"};
         if (row < 0 || row >= last_rows_) return {model::Status::Error, "mistral5: resample_row is outside the last window"};
         std::string err;
         if (bias && !upload(d_mask_, bias, err)) return {model::Status::Error, err};
         const int vocab = eng_.geometry().vocab;
+        if (allow_mask) {   // packed bits, a clear bit bans the token (a grammar's redraw)
+            const size_t bytes = (size_t) (vocab + 31) / 32 * sizeof(uint32_t);
+            if (!d_allow_ && cudaMalloc((void**) &d_allow_, bytes) != cudaSuccess)
+                return {model::Status::Error, "mistral5: out of VRAM for the token mask"};
+            if (cudaMemcpyAsync(d_allow_, allow_mask, bytes, cudaMemcpyHostToDevice, st_) != cudaSuccess)
+                return {model::Status::Error, "mistral5: token mask upload failed"};
+        }
         bk::SamplerParams sp = sampling_;
         sp.logit_bias = bias ? d_mask_ : sp.logit_bias;
+        sp.allow_mask = allow_mask ? d_allow_ : nullptr;
         sp.counter += (uint64_t) row;
         bk::sample_tokens(eng_.logits() + (size_t) row * vocab, 1, vocab,
                           history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr, history_len_, sp, pick_ + 24, st_);
@@ -231,6 +262,7 @@ private:
     cudaStream_t st_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *d_hist_ = nullptr;
     float *lp_ = nullptr, *d_bias_ = nullptr, *d_mask_ = nullptr;
+    uint32_t* d_allow_ = nullptr;
     size_t d_hist_len_ = 0;
     int history_len_ = 0, last_rows_ = 0;
     bool bias_on_ = false;
@@ -271,6 +303,7 @@ public:
         opts.resident_experts = flag_store().resident_experts;
         opts.prefill_rows = flag_store().prefill_rows;
         opts.kv_int8 = req.kv == "int8";
+        opts.vision = req.vision;
         std::string err;
         if (!eng_.load(opts, err)) return {model::Status::Error, err};
         sessions.clear();
@@ -329,6 +362,7 @@ public:
     model::TokenNames token_names() const override {
         model::TokenNames n;
         n.eos = {"</s>"};
+        n.image_pad = "[IMG]";   // a run of them holds a picture's rows
         return n;
     }
 

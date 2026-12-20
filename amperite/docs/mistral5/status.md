@@ -55,7 +55,6 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
 
 ## Not done
 
-- Vision encoder (`--vision` not wired).
 - Tool-call grammar and parser.
 - Running-state checkpoints and conversation cells (`running_state`, `save_cells`).
 - Multi-slot batching and `basalt-bench --kld` quality gate against a release reference.

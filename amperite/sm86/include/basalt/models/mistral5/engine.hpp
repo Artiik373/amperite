@@ -33,6 +33,7 @@ struct EngineOptions {
     bool resident_experts = false;         ///< RAM copy of the blocks that fit, the rest read through a file view
     bool kv_int8 = false;                  ///< K/V as int8 codes with an fp16 scale per 64 channels (default bf16)
     int prefill_rows = 0;                  ///< rows of one prompt part (0: auto; under 512: 256-row chunks only)
+    bool vision = false;                   ///< stage the image encoder (the pack's `vision` section)
 };
 
 class Engine {
@@ -43,6 +44,10 @@ public:
 
     /// Reads tokens[0 .. n) at positions pos .. pos + n - 1 (any n); no logits.
     bool prefill(const int32_t* tokens, int n, int64_t pos, std::string& err);
+    /// A picture file's prompt block rows [n_rows][hidden]: the [IMG] rows the encoder's, the breaks and end the tokens'.
+    bool encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, std::string& err);
+    /// prefill, with these rows in place of token embeddings.
+    bool prefill_embeddings(const float* rows, int n, int64_t pos, std::string& err);
     /// A decode window of 1 .. kMaxWindow rows: logits of every row, GDP state saved so decode_kept can roll it back.
     bool decode(const int32_t* tokens, int n, int64_t pos, std::string& err);
     /// Of the last window's rows only the first `keep` stay: the GDP state is brought to that row.
@@ -59,6 +64,7 @@ public:
     int max_ctx() const;
     int chunk_rows() const;
     bool mtp_active() const;
+    bool vision_active() const;
     int cached_experts() const;
     int total_experts() const;
     int64_t kv_bytes() const;

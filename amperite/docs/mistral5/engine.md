@@ -46,6 +46,18 @@ expert dispatch execute outside the graphs.
 
 Prompts (`n > 8`) execute eagerly in chunks of up to 256 rows (`PQ8::gemm` for Q8_0, `bf16_linear` for BF16).
 
+## Images (`--vision`)
+
+The encoder and preprocessing are Basalt's (`src/models/mistral5/vision.cpp`, built as `mistral5_image`,
+`amperite/mistral5_vision.cmake`). The pack's `vision` section comes from the release's mmproj:
+
+```
+python amperite/sm86/tools/convert/mistral5_attach.py --mmproj mmproj.gguf --params params.json --into PACK.basalt --undo-dir DIR
+```
+
+The mmproj's Q8_0 matrices stay Q8_0 in the pack and are rounded to BF16 as they are staged in page-locked RAM. The card
+keeps one picture's work buffers free (`vram_reserve` grows by them), so fewer expert slots are resident.
+
 ## State, rollback & drafter (`mtp_layers.0`)
 
 Per attention layer: K and V `[ctx][256]` bf16 (1,024 bytes per position), indexer codes `[ctx][128]` and scales. With

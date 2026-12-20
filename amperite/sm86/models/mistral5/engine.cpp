@@ -6,6 +6,7 @@
 // overlapped with the shared expert and resident GPU experts; high-multiplicity prompt experts stream via double-buffered
 // pinned DMA. An adaptive cache promotes hot experts into VRAM slots between decode steps.
 #include "basalt/models/mistral5/engine.hpp"
+#include "basalt/models/mistral5/image.hpp"
 
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/model_file.hpp"
@@ -200,6 +201,12 @@ struct Engine::Impl {
     // Host embedding table (BF16 or Q8_0 in regular host RAM — zero pinned RAM lock).
     std::vector<uint8_t> embd_host;
     bool embd_is_q8 = false;
+    // [vision] the image encoder; during a picture's prefill, its rows stand in for the placeholder ids' embeddings
+    m5image::Encoder vis;
+    bool vis_on = false;
+    int32_t img_token = 0, img_break = 0, img_end = 0;
+    const float* ext_rows = nullptr;
+    std::vector<int32_t> ext_tok;
     float* embd_out_h = nullptr;    // mapped pinned [kChunk][hidden]
     float* embd_out_d = nullptr;    // device pointer to embd_out_h
 
@@ -616,6 +623,8 @@ struct Engine::Impl {
 
     // --------------------------------------------------------------------------------------------------- forward
     void gather_embed(const int32_t* tokens, int n, bool to_dev = true);
+    void embed_row(int32_t token, float* dst) const;   ///< one token's embedding row on the host
+    bool load_vision(std::string& err);
     void linear_mat(const float* in, const MatW& w, float* out, int n, bool round_out);
     void gdp_mixer(BlockW& b, const float* in, int n, bool record);
     void attn_mixer_pre(BlockW& b, const float* in, int n);
@@ -1170,6 +1179,63 @@ bool Engine::Impl::load_mtp(std::string& err) {
     return alloc_kv(mtp, err) && alloc(mtp.kcodes, cap * g.index_dim, err) && alloc(mtp.kscale, cap, err);
 }
 
+bool Engine::Impl::load_vision(std::string& err) {
+    const core::Json* tens = mf.meta().get("tensors");
+    const core::Json* vt = tens ? tens->get("vision") : nullptr;
+    const core::Json* cfg = mf.meta().get("config");
+    const core::Json* vc = cfg ? cfg->get("vision_encoder") : nullptr;
+    const core::ModelFile::Section* sec = mf.find("vision");
+    if (!vt || !vt->is_object() || !vc || !sec) {
+        err = "--vision: the pack has no image encoder";
+        return false;
+    }
+    auto num = [&](const char* k) {
+        const core::Json* j = vc->get(k);
+        return j && j->is_number() ? j->num() : 0.0;
+    };
+    m5image::Shape s;
+    s.layers = (int) num("num_hidden_layers");
+    s.width = (int) num("hidden_size");
+    s.ff = (int) num("intermediate_size");
+    s.heads = (int) num("num_attention_heads");
+    s.patch = (int) num("patch_size");
+    s.image = (int) num("image_size");
+    s.merge = (int) num("spatial_merge_size");
+    s.theta = (float) num("rope_theta");
+    s.text_width = g.hidden;
+    s.text_eps = wd.eps;
+    img_token = (int32_t) num("image_token_id");
+    img_break = (int32_t) num("image_break_token_id");
+    img_end = (int32_t) num("image_end_token_id");
+    if (s.layers <= 0 || s.width <= 0 || s.width % 256 != 0 || s.ff <= 0 || s.heads <= 0 || s.width % s.heads != 0 ||
+        s.width / s.heads != 128 || s.patch <= 0 || s.image <= 0 || s.merge != 2) {
+        err = "vision: unsupported or malformed vision_encoder shape";
+        return false;
+    }
+    if (img_token < 0 || img_token >= g.vocab || img_break < 0 || img_break >= g.vocab || img_end < 0 || img_end >= g.vocab) {
+        err = "vision: image token id is out of vocab range";
+        return false;
+    }
+    std::vector<m5image::Tensor> list;
+    for (const auto& [name, t] : vt->members) {
+        const core::Json *dt = t.get("dtype"), *off = t.get("offset"), *by = t.get("bytes");
+        if (!dt || !off || !by) {
+            err = "tensor " + name + " has no dtype, offset or bytes";
+            return false;
+        }
+        list.push_back({name, dt->s, sec->offset + (uint64_t) off->i64(), (uint64_t) by->i64()});
+    }
+    if (!vis.stage(opt.pack, s, list, err)) {
+        err = "vision: " + err;
+        return false;
+    }
+    opt.vram_reserve += vis.region_bytes();
+    vis_on = true;
+    log::info("mistral5", "image encoder: %.2f GiB staged, a picture takes %.2f GiB of the card", vis.weights_bytes() / 1073741824.0,
+              vis.region_bytes() / 1073741824.0);
+    return true;
+}
+
 bool Engine::Impl::load_experts(std::string& err) {
     const core::Json* ex = mf.meta().get("experts");
     const core::Json* blocks = ex ? ex->get("blocks") : nullptr;
@@ -1507,6 +1573,7 @@ bool Engine::load(const EngineOptions& o, std::string& err) {
         D.allocs.push_back(D.pq8_act);
     }
     if (!D.alloc_part(err)) return false;
+    if (o.vision && !D.load_vision(err)) return false;   // before the slots: an encode's buffers come out of the reserve
     if (!D.load_experts(err)) return false;
     D.mtp_on = D.has_mtp && D.mtp.expert_block >= 0;
     CK(cudaHostAlloc((void**) &D.embd_out_h, (size_t) R * H * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable));
@@ -1523,31 +1590,42 @@ bool Engine::load(const EngineOptions& o, std::string& err) {
 
 // ------------------------------------------------------------------------------------------------------ forward
 
-void Engine::Impl::gather_embed(const int32_t* tokens, int n, bool to_dev) {
+void Engine::Impl::embed_row(int32_t token, float* dst) const {
     const int H = g.hidden;
     if (embd_is_q8) {
         const size_t nblk = (size_t) (H / 32);
-        const size_t row_bytes = nblk * 34;
-        for (int t = 0; t < n; ++t) {
-            const uint8_t* src = embd_host.data() + (size_t) tokens[t] * row_bytes;
-            float* dst = embd_out_h + (size_t) t * H;
-            for (size_t b = 0; b < nblk; ++b) {
-                const uint8_t* blk = src + b * 34;
-                uint16_t d16;
-                std::memcpy(&d16, blk, 2);
-                const float d = fp16_to_f32(d16);
-                const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
-                float* o = dst + b * 32;
-                for (int i = 0; i < 32; ++i) o[i] = bf16r((float) qs[i] * d);
-            }
+        const uint8_t* src = embd_host.data() + (size_t) token * nblk * 34;
+        for (size_t b = 0; b < nblk; ++b) {
+            const uint8_t* blk = src + b * 34;
+            uint16_t d16;
+            std::memcpy(&d16, blk, 2);
+            const float d = fp16_to_f32(d16);
+            const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+            float* o = dst + b * 32;
+            for (int i = 0; i < 32; ++i) o[i] = bf16r((float) qs[i] * d);
         }
     } else {
-        const uint16_t* tbl = reinterpret_cast<const uint16_t*>(embd_host.data());
-        for (int t = 0; t < n; ++t) {
-            const uint16_t* src = tbl + (size_t) tokens[t] * H;
-            float* dst = embd_out_h + (size_t) t * H;
-            for (int i = 0; i < H; ++i) dst[i] = bf16_to_f32(src[i]);
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(embd_host.data()) + (size_t) token * H;
+        for (int i = 0; i < H; ++i) dst[i] = bf16_to_f32(src[i]);
+    }
+}
+
+// `tokens` inside the image block's placeholder ids take the block's rows instead of embeddings
+void Engine::Impl::gather_embed(const int32_t* tokens, int n, bool to_dev) {
+    const int H = g.hidden;
+    const uintptr_t p = reinterpret_cast<uintptr_t>(tokens);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(ext_tok.data());
+    const uintptr_t end = base + ext_tok.size() * sizeof(int32_t);
+    if (ext_rows && !ext_tok.empty() && p >= base && p < end) {
+        const size_t ext_idx = (size_t) (tokens - ext_tok.data());
+        if (ext_idx + (size_t) n <= ext_tok.size()) {
+            const float* src = ext_rows + ext_idx * H;
+            for (size_t i = 0; i < (size_t) n * H; ++i) embd_out_h[i] = bf16r(src[i]);
+        } else {
+            for (int t = 0; t < n; ++t) embed_row(tokens[t], embd_out_h + (size_t) t * H);
         }
+    } else {
+        for (int t = 0; t < n; ++t) embed_row(tokens[t], embd_out_h + (size_t) t * H);
     }
     if (to_dev) {
         CKT(cudaMemcpyAsync(x, embd_out_h, (size_t) n * H * sizeof(float), cudaMemcpyHostToDevice, st));
@@ -3117,6 +3195,43 @@ bool Engine::prefill(const int32_t* tokens, int n, int64_t pos, std::string& err
         D.pp_dma = D.pp_cpu = D.pp_vram = D.pp_chunks = D.pp_tokens = 0;
     }
     return true;
+}
+
+bool Engine::prefill_embeddings(const float* rows, int n, int64_t pos, std::string& err) {
+    Impl& D = *d_;
+    if (!rows || n < 1) {
+        err = "mistral5: a picture of no rows";
+        return false;
+    }
+    D.ext_tok.assign((size_t) n, D.img_token);
+    D.ext_rows = rows;
+    struct ClearExt {
+        const float*& p;
+        ~ClearExt() { p = nullptr; }
+    } clear{D.ext_rows};
+    return prefill(D.ext_tok.data(), n, pos, err);
+}
+
+bool Engine::vision_active() const { return d_->vis_on; }
+
+bool Engine::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, std::string& err) {
+    Impl& D = *d_;
+    if (!D.vis_on) {
+        err = "mistral5: started without --vision";
+        return false;
+    }
+    try {
+        D.restore_lent();
+        D.commit_adapt_if_ready(/*wait=*/true);
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    CK(cudaStreamSynchronize(D.st));
+    std::vector<float> brk((size_t) D.g.hidden), end((size_t) D.g.hidden);
+    D.embed_row(D.img_break, brk.data());
+    D.embed_row(D.img_end, end.data());
+    return D.vis.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err);
 }
 
 bool Engine::decode(const int32_t* tokens, int n, int64_t pos, std::string& err) {
