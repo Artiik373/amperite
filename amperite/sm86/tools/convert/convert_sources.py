@@ -244,7 +244,15 @@ def from_checkpoint(a) -> None:
                             "bytes": ple.nbytes, "offset": tensor_offsets[pn]}
             if f8_scale:
                 tens[S.PLE_SCALE_NAME] = {"type": "F32", "type_id": 0, "shape": [1], "bytes": 4, "offset": offs[-1]}
-            ck_files = sorted(set(ck.shards) | {p for ple in ples for p in ple.paths})
+            ck_files = (set(ck.shards) | {ck.t[t.src][0] for t in dense_src.tensors.values()}
+                        | {p for ple in ples for p in ple.paths})
+            if experts is not None or mx8 is not None:
+                ck_files |= {v[0] for k, v in ck.t.items() if k.startswith("model.language_model.") and ".mlp.experts." in k}
+            if ck_mtp is not None:
+                ck_files |= {v[0] for k, v in ck.t.items() if k.startswith("mtp.")}
+            if vision:
+                ck_files |= {v[0] for k, v in ck.t.items() if k.startswith("model.visual.")}
+            ck_files = sorted(ck_files)
             meta = {
                 "format": "basalt", "version": 2, "name": a.name or base_meta.get("name") or ck.dir.name,
                 "converter": {"tool": "tools/convert/convert.py"},

@@ -19,12 +19,28 @@ gather_kernel(const uint16_t* __restrict__ table, const int32_t* __restrict__ to
     const int h4 = hidden >> 2;
     const uint2* src4 = reinterpret_cast<const uint2*>(row);
     float4* dst4 = reinterpret_cast<float4*>(dst);
-    for (int i = threadIdx.x; i < h4; i += blockDim.x) {
+    // Batch up to 4 uint2 loads per thread before storing to hide host-memory latency.
+    int i = threadIdx.x;
+    for (; i + 3 * kThreads < h4; i += 4 * kThreads) {
+        const uint2 u0 = src4[i];
+        const uint2 u1 = src4[i + kThreads];
+        const uint2 u2 = src4[i + 2 * kThreads];
+        const uint2 u3 = src4[i + 3 * kThreads];
+        dst4[i] = make_float4(bits_f32(u0.x << 16), bits_f32(u0.x & 0xFFFF0000u),
+                              bits_f32(u0.y << 16), bits_f32(u0.y & 0xFFFF0000u));
+        dst4[i + kThreads] = make_float4(bits_f32(u1.x << 16), bits_f32(u1.x & 0xFFFF0000u),
+                                         bits_f32(u1.y << 16), bits_f32(u1.y & 0xFFFF0000u));
+        dst4[i + 2 * kThreads] = make_float4(bits_f32(u2.x << 16), bits_f32(u2.x & 0xFFFF0000u),
+                                             bits_f32(u2.y << 16), bits_f32(u2.y & 0xFFFF0000u));
+        dst4[i + 3 * kThreads] = make_float4(bits_f32(u3.x << 16), bits_f32(u3.x & 0xFFFF0000u),
+                                             bits_f32(u3.y << 16), bits_f32(u3.y & 0xFFFF0000u));
+    }
+    for (; i < h4; i += kThreads) {
         const uint2 u = src4[i];
         dst4[i] = make_float4(bits_f32(u.x << 16), bits_f32(u.x & 0xFFFF0000u),
                               bits_f32(u.y << 16), bits_f32(u.y & 0xFFFF0000u));
     }
-    for (int i = (h4 << 2) + threadIdx.x; i < hidden; i += blockDim.x) dst[i] = bf16_to_f32(row[i]);
+    for (int j = (h4 << 2) + threadIdx.x; j < hidden; j += blockDim.x) dst[j] = bf16_to_f32(row[j]);
 }
 
 __global__ void count_kernel(const int32_t* __restrict__ ids, int n, uint32_t* __restrict__ heat) {

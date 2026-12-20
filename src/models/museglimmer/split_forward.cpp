@@ -2,6 +2,7 @@
 // hand-off, a window's graphs (one a card), a prompt chunk's or a picture's rows card by card.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 
@@ -242,7 +243,9 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
         cudaStreamWaitEvent(cd.stream, before.done, 0);
         const int32_t* pos = p.positions(n, pos0, cd.stream);
         cudaMemcpyPeerAsync(p.x_rows(), cd.dev, prev->x_rows(), before.dev, (size_t) n * E * 4, cd.stream);
-        cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream);
+        const size_t a4_bytes =
+            basalt::core::kCudaCC < 120 ? (size_t) n * E * 2 : basalt::prefill::fp4_dense::act_bytes(n, E);
+        cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, a4_bytes, cd.stream);
         cudaMemcpyPeerAsync(p.gs_rows(), cd.dev, prev->gs_rows(), before.dev, (size_t) n * 4, cd.stream);
         p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false);
         prev = &p;
