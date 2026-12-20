@@ -104,5 +104,12 @@ target_link_libraries(fitq_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_tar
 basalt_gpu_test(NAME fitq_parity COMMAND fitq_parity)
 set_tests_properties(fitq_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
 
+# Q4_U (type 50) uniform-INT4 mma.m16n8k64.s4/u4 GEMM + embed + i8 unpack parity & microbench
+add_executable(q4u_parity ${_amp_tests}/kernels/q4u_parity.cpp)
+target_include_directories(q4u_parity PRIVATE ${AMPERITE_ROOT}/sm86/include ${_gpu_include_directories})
+target_link_libraries(q4u_parity PRIVATE window_gemm ${_gpu_runtime_target})
+basalt_gpu_test(NAME q4u_parity COMMAND q4u_parity)
+set_tests_properties(q4u_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+
 # Mistral 5 Nano: kernels, parity test, block plan
 include(${AMPERITE_ROOT}/mistral5.cmake)

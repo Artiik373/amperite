@@ -25,6 +25,7 @@ enum class Format {
     Bf16,    // [rows][K]
     Q8,      // Q8_0 in planes: int8 codes [rows][K], then fp16 scales [rows][K / 32] (q8_planes); a code times its scale
              // rounds to bf16
+    Q4U,     // uniform 256-weight INT4 (133 B/256, sm_86 mma.m16n8k64.s4/u4)
 };
 
 /// Q8_0 blocks (rows x K, ggml's 34-byte blocks) into Q8 planes, the same bytes, `planes` distinct from `blocks`.

@@ -3,6 +3,7 @@
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "window_gemm_kernels.hpp"
 #if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 900
+#include "basalt/kernels/q4u_sm86.hpp"
 #include "basalt/kernels/w4a8_nvfp4_sm86.hpp"
 #endif
 
@@ -443,19 +444,41 @@ void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, v
 void plan_device(int device) { plan_dev.store(device, std::memory_order_relaxed); }
 
 void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tickets) {
+    if (c.fmt == Format::Q4U) {
+        partial_floats = 0;
+        tickets = 0;
+        return;
+    }
     const Plan p = plan_for(c);
     partial_floats = p.ks > 1 ? (size_t) p.ks * kRows * part_rows(c) : 0;
     tickets = p.ks > 1 ? (size_t) p.tiles : 0;
 }
 
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 900
+namespace detail {
+namespace {
+std::atomic<int> g_w4a8_default_min_t{0};
+}
+void set_w4a8_default_min_t(int min_t) { g_w4a8_default_min_t.store(min_t, std::memory_order_relaxed); }
+int w4a8_default_min_t() { return g_w4a8_default_min_t.load(std::memory_order_relaxed); }
+}  // namespace detail
+#endif
+
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
 #if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 900
-    static const bool kW4a8 = [] {
+    if (c.fmt == Format::Q4U) {
+        if (!basalt::kernels::q4u::gemm(c, (const uint16_t*) act, T, stream)) refuse("q4u unsupported shape", c);
+        check("window gemm q4u");
+        return;
+    }
+    static const int kW4a8Env = [] {
         const char* v = std::getenv("BASALT_NVFP4_W4A8");
-        return v && v[0] == '1';
+        if (!v) return -1;
+        return v[0] == '0' ? 0 : 1;
     }();
-    if (kW4a8 && c.fmt == Format::Nvfp4 && detail::w4a8_nvfp4_gemm(c, (const uint16_t*) act, T, stream)) {
+    const int min_t = kW4a8Env >= 0 ? kW4a8Env : detail::w4a8_default_min_t();
+    if (min_t > 0 && T >= min_t && c.fmt == Format::Nvfp4 && detail::w4a8_nvfp4_gemm(c, (const uint16_t*) act, T, stream)) {
         check("window gemm w4a8");
         return;
     }
