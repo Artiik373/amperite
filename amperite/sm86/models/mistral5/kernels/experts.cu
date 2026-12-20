@@ -92,6 +92,12 @@ __global__ void __launch_bounds__(512) plan_kernel(const int32_t* __restrict__ i
 // in the same order as a lone 8-pair group.
 // h is kept as fp16 (the bf16 value the reference rounds to, then fp16 as the product reads it) and read with cp.async;
 // with kX16 so is the input, already fp16 (half_of_bf16r), else the fp32 input is rounded as it is staged.
+__device__ __forceinline__ float tanh_approx_f32(float x) {
+    float r;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
 template <bool kDown, int kWarps, int kMaxN, int kRing, int kMinBlocks, typename Group = ExpertGroup, bool kX16 = false>
 __global__ void __launch_bounds__(kWarps * 32, kMinBlocks)
 grouped_mma_kernel(const uint8_t* const* __restrict__ blobs, const Group* __restrict__ groups,
@@ -102,6 +108,7 @@ grouped_mma_kernel(const uint8_t* const* __restrict__ blobs, const Group* __rest
     constexpr int kThreads = kWarps * 32;
     constexpr int kUnitsStep = 4;            // 128 K elements per stage (64 bytes of nibbles, 4 bytes of scales per row)
     constexpr int kKStep = kUnitsStep * 32;  // 128
+    constexpr int kQsStride = 80;            // 64 bytes + 16 pad (16B aligned, bank-conflict free across 8 rows)
     constexpr int kXStride = kKStep + 8;     // 136 halfs
     constexpr int kNT = (kMaxN + 7) / 8;     // column tiles
     constexpr int kGroupRows = (int) (sizeof(Group::pair) / sizeof(int32_t));
@@ -143,7 +150,7 @@ grouped_mma_kernel(const uint8_t* const* __restrict__ blobs, const Group* __rest
     const int units = k_in / 32;
     const int n_stages = units / kUnitsStep;
 
-    __shared__ __align__(16) uint8_t s_qs[kRing][kRows][64];
+    __shared__ __align__(16) uint8_t s_qs[kRing][kRows][kQsStride];
     __shared__ __align__(4) uint32_t s_sc[kRing][kRows];
     __shared__ __align__(16) uint16_t s_x[kRing][kMaxN][kXStride];
 
@@ -265,7 +272,7 @@ grouped_mma_kernel(const uint8_t* const* __restrict__ blobs, const Group* __rest
     auto relu2_bits = [&](float v) -> uint16_t {
         const float rb = bf16r_hw(v);
         if (rb <= 0.0f) return 0;
-        const float c = bf16r_hw(clamp * tanhf(rb * inv_clamp));
+        const float c = bf16r_hw(clamp * tanh_approx_f32(rb * inv_clamp));
         return __half_as_ushort(__float2half_rn(bf16r_hw(c * c)));
     };
     if constexpr (!kDown && kMaxN == kExpertGroupRowsW) {
@@ -330,12 +337,6 @@ __device__ __forceinline__ uint8_t ld_stream_u8(const void* p) {
 // Shared-memory stride in half2s per 32-element MXFP4 unit (odd so all 32 lanes hit distinct banks).
 constexpr int kUnitH2Stride = 17;
 
-__device__ __forceinline__ float tanh_approx_f32(float x) {
-    float r;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
-    return r;
-}
-
 __device__ __forceinline__ uint16_t relu2_bits_dev(float v, float clamp, float inv_clamp) {
     const float rb = bf16r_hw(v);
     if (rb <= 0.0f) return 0;
@@ -343,9 +344,12 @@ __device__ __forceinline__ uint16_t relu2_bits_dev(float v, float clamp, float i
     return __half_as_ushort(__float2half_rn(bf16r_hw(c * c)));
 }
 
-__device__ __forceinline__ void dot_e2m1_u4_smem(uint4 qw, const __half2* __restrict__ x0,
-                                                 const __half2* __restrict__ x1, bool two, float& s0, float& s1) {
+// Inline FP32-accumulating dot product for up to 2 pairs (narrow decode windows T <= 2).
+__device__ __forceinline__ void dot_e2m1_u4_pair(uint4 qw, const __half2* __restrict__ x0,
+                                                 const __half2* __restrict__ x1, bool two, float sv,
+                                                 float& acc0, float& acc1) {
     const uint32_t words[4] = {qw.x, qw.y, qw.z, qw.w};
+    const float svs = sv * 16384.f;
     float a = 0.0f, b = 0.0f;
 #pragma unroll
     for (int wi = 0; wi < 4; ++wi) {
@@ -363,12 +367,12 @@ __device__ __forceinline__ void dot_e2m1_u4_smem(uint4 qw, const __half2* __rest
             }
         }
     }
-    s0 = a;
-    s1 = b;
+    acc0 = fmaf(svs, a, acc0);
+    if (two) acc1 = fmaf(svs, b, acc1);
 }
 
 // Low-register streaming MXFP4 GEMV for narrow decode windows (T <= 2): no weight smem, no inner barriers,
-// bank-conflict-free shared half2 activations, 2-deep global streaming prefetch.
+// zero g_off loop overhead, 2-deep global streaming prefetch.
 template <bool kDown, int kWarps, int kLanesPerRow, int kSteps, int kMinBlocks>
 __global__ void __launch_bounds__(kWarps * 32, kMinBlocks)
 mx4_gemv_narrow_kernel(const uint8_t* const* __restrict__ blobs, const ExpertGroup* __restrict__ groups,
@@ -379,7 +383,7 @@ mx4_gemv_narrow_kernel(const uint8_t* const* __restrict__ blobs, const ExpertGro
     constexpr int kRowsPerWarp = 32 / kLanesPerRow;
     constexpr int kRows = kWarps * kRowsPerWarp;
 
-    extern __shared__ __align__(16) __half2 s_x[];  // [gn][units * kUnitH2Stride]
+    extern __shared__ __align__(16) __half2 s_x[];  // [2][units * kUnitH2Stride]
 
     const int g_idx = g0 + blockIdx.y;
     if (n_groups != nullptr && g_idx >= *n_groups) return;
@@ -412,12 +416,19 @@ mx4_gemv_narrow_kernel(const uint8_t* const* __restrict__ blobs, const ExpertGro
         return;
     }
 
+    const uint8_t* qs1 = blob;
+    const uint8_t* sc1 = qs1 + (size_t) ffn * (latent / 2);
+    const uint8_t* qs2 = sc1 + (size_t) ffn * (latent / 32);
+    const uint8_t* sc2 = qs2 + (size_t) latent * (ffn / 2);
+    const uint8_t* qs = (kDown ? qs2 : qs1) + (size_t) row * (k_in / 2);
+    const uint8_t* sc = (kDown ? sc2 : sc1) + (size_t) row * units;
+    const float inv_clamp = 1.0f / clamp;
+
     if constexpr (kDown) {
         const int vecs = k_in >> 3;
         for (int idx = tid; idx < gn * vecs; idx += kThreads) {
             const int ri = idx / vecs, v = idx - ri * vecs;
-            const int u = v >> 2, c = v & 3;
-            const int p = s_grp.pair[ri];
+            const int u = v >> 2, c = v & 3, p = s_grp.pair[ri];
             const uint4 val = __ldg(reinterpret_cast<const uint4*>(h_ws + (size_t) h_row(ri, p) * ffn) + v);
             __half2* dst = s_x + ri * x_tok_stride + u * kUnitH2Stride + c * 4;
             dst[0] = *reinterpret_cast<const __half2*>(&val.x);
@@ -429,26 +440,15 @@ mx4_gemv_narrow_kernel(const uint8_t* const* __restrict__ blobs, const ExpertGro
         const int pairs = k_in >> 1;
         for (int idx = tid; idx < gn * pairs; idx += kThreads) {
             const int ri = idx / pairs, c2 = idx - ri * pairs;
-            const int u = c2 >> 4, c = c2 & 15;
-            const int p = s_grp.pair[ri];
+            const int u = c2 >> 4, c = c2 & 15, p = s_grp.pair[ri];
             const float2 v = __ldg(reinterpret_cast<const float2*>(x + (size_t) (p / top_k) * latent) + c2);
             const float2 br = __bfloat1622float2(__floats2bfloat162_rn(v.x, v.y));
             s_x[ri * x_tok_stride + u * kUnitH2Stride + c] = __float22half2_rn(br);
         }
     }
     __syncthreads();
-
     if (row >= r_out) return;
-
-    const uint8_t* qs1 = blob;
-    const uint8_t* sc1 = qs1 + (size_t) ffn * (latent / 2);
-    const uint8_t* qs2 = sc1 + (size_t) ffn * (latent / 32);
-    const uint8_t* sc2 = qs2 + (size_t) latent * (ffn / 2);
-    const uint8_t* qs = (kDown ? qs2 : qs1) + (size_t) row * (k_in / 2);
-    const uint8_t* sc = (kDown ? sc2 : sc1) + (size_t) row * units;
-
     const bool two = (gn > 1);
-    // 2-deep prefetch keeps registers low for high occupancy while overlapping DRAM latency.
     uint4 qw_cur = ld_stream_u4(qs + sub_lane * 16);
     uint8_t sb_cur = ld_stream_u8(sc + sub_lane);
     float acc0 = 0.0f, acc1 = 0.0f;
@@ -462,24 +462,17 @@ mx4_gemv_narrow_kernel(const uint8_t* const* __restrict__ blobs, const ExpertGro
             sb_nxt = ld_stream_u8(sc + un);
         }
         const int u = sub_lane + s * kLanesPerRow;
-        const float sv = e8m0_decode(sb_cur) * 16384.f;
         const __half2* x0 = s_x + u * kUnitH2Stride;
-        float d0 = 0.0f, d1 = 0.0f;
-        dot_e2m1_u4_smem(qw_cur, x0, x0 + x_tok_stride, two, d0, d1);
-        acc0 = fmaf(sv, d0, acc0);
-        if (two) acc1 = fmaf(sv, d1, acc1);
+        dot_e2m1_u4_pair(qw_cur, x0, x0 + x_tok_stride, two, e8m0_decode(sb_cur), acc0, acc1);
         qw_cur = qw_nxt;
         sb_cur = sb_nxt;
     }
-
 #pragma unroll
     for (int off = kLanesPerRow >> 1; off > 0; off >>= 1) {
         acc0 += __shfl_xor_sync(0xffffffffu, acc0, off);
         if (two) acc1 += __shfl_xor_sync(0xffffffffu, acc1, off);
     }
-
     if (sub_lane == 0) {
-        const float inv_clamp = 1.0f / clamp;
         const int p0 = s_grp.pair[0];
         if constexpr (kDown) y_ws[(size_t) p0 * latent + row] = bf16r_hw(acc0 * weights[p0]);
         else h_ws[(size_t) h_row(0, p0) * ffn + row] = relu2_bits_dev(acc0, clamp, inv_clamp);
@@ -571,7 +564,7 @@ void experts_groups(const ExpertDims& d, const uint8_t* const* blobs, const Expe
             grouped_mma_kernel<false, 4, 2, 2, 6><<<dim3(d.ffn / 64, ng), 128, 0, as_stream(stream)>>>(
                 blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0, h_base);
         } else {
-            grouped_mma_kernel<false, 4, kExpertGroupRows, 3, 4><<<dim3(d.ffn / 64, ng), 128, 0, as_stream(stream)>>>(
+            grouped_mma_kernel<false, 4, kExpertGroupRows, 2, 4><<<dim3(d.ffn / 64, ng), 128, 0, as_stream(stream)>>>(
                 blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0, h_base);
         }
         check_launch("experts up");
@@ -586,7 +579,7 @@ void experts_groups(const ExpertDims& d, const uint8_t* const* blobs, const Expe
             grouped_mma_kernel<true, 2, 2, 2, 6><<<dim3(d.latent / 32, ng), 64, 0, as_stream(stream)>>>(
                 blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0, h_base);
         } else {
-            grouped_mma_kernel<true, 2, kExpertGroupRows, 3, 4><<<dim3(d.latent / 32, ng), 64, 0, as_stream(stream)>>>(
+            grouped_mma_kernel<true, 4, kExpertGroupRows, 2, 4><<<dim3(d.latent / 64, ng), 128, 0, as_stream(stream)>>>(
                 blobs, groups, n_groups, x, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0, h_base);
         }
         check_launch("experts down");
