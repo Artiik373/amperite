@@ -334,17 +334,17 @@ def convert(a) -> None:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
                               size_of=lambda name, t: arch.own_section_bytes(name, t))
-        arch.split_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
         dropped = arch.dropped_layers(model.files[0].metadata)
         # the next-n block becomes the drafter (mtp/*) unless --mtp-source gives one
         next_n = S.MtpGguf(model, dropped[0], a.compat_bf16) if len(dropped) == 1 and not a.mtp_source and base is None else None
+        arch.split_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
         for layer in dropped:
             print(f"note: layer {layer} (the GGUF's MTP block) is left out of the main layers"
                   f"{'; it is the drafter' if next_n else ''}", flush=True)
             for n in [n for n in model.where if n.startswith(f"blk.{layer}.")]:
                 del model.where[n]
         kv, tensors = source_tensors(model, arch.own_sections)
-        if dropped:   # the pack's metadata counts the layers it holds
+        if dropped and kv.get(f"{kv['general.architecture']}.nextn_predict_layers", 0):
             an = kv["general.architecture"]
             kv[f"{an}.block_count"] = int(kv[f"{an}.block_count"]) - len(dropped)
             kv[f"{an}.nextn_predict_layers"] = 0

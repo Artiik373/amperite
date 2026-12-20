@@ -463,9 +463,9 @@ int main() {
         CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 8) < 0.0);
         // the GDN split only on a peer of this build's compute capability
         CHECK(gdn_peer_cc_supported(basalt::core::kCudaCCMajor, basalt::core::kCudaCCMinor));
-        CHECK(!gdn_peer_cc_supported(8, 9) && !gdn_peer_cc_supported(8, 6) && !gdn_peer_cc_supported(8, 0));
+        CHECK(!gdn_peer_cc_supported(8, 9) && !gdn_peer_cc_supported(12, 0) && !gdn_peer_cc_supported(8, 0));
         CHECK(!gdn_peer_cc_supported(0, 0));
-        // compiled peer cubins follow PEER_ADA / PEER_AMPERE build options
+        // compiled peer cubins follow the build target and PEER_ADA / PEER_AMPERE build options
         CHECK(basalt::core::cuda_cc_peer_compiled(basalt::core::kCudaCCMajor, basalt::core::kCudaCCMinor));
         CHECK(!basalt::core::cuda_cc_peer_compiled(7, 5) && !basalt::core::cuda_cc_peer_compiled(0, 0));
 #ifdef BASALT_PEER_ADA
@@ -473,8 +473,10 @@ int main() {
 #else
         CHECK(!basalt::core::cuda_cc_peer_compiled(8, 9));
 #endif
-#ifdef BASALT_PEER_AMPERE
+#if defined(BASALT_PEER_AMPERE)
         CHECK(basalt::core::cuda_cc_peer_compiled(8, 6) && basalt::core::cuda_cc_peer_compiled(8, 0));
+#elif BASALT_CUDA_CC == 86
+        CHECK(basalt::core::cuda_cc_peer_compiled(8, 6) && !basalt::core::cuda_cc_peer_compiled(8, 0));
 #else
         CHECK(!basalt::core::cuda_cc_peer_compiled(8, 6) && !basalt::core::cuda_cc_peer_compiled(8, 0));
 #endif

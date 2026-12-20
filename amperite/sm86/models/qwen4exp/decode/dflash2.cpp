@@ -556,8 +556,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     if (!has_rings(sess)) { err = "dflash2: a draft for a session without its rings"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
     const int B = c_.block, D1 = B - 1;
-    const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim;
-    const int groups = (int) (N / c_.conv_group);
+    const int64_t N = n_embd_;
     scratch_in_flight_ = true;
     scratch_stream_ = s;
     h_meta_[0] = anchor;
