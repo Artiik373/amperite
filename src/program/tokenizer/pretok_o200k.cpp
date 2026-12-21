@@ -1,4 +1,4 @@
-// src/program/tokenizer/pretok_o200k.cpp - the o200k and Tekken pre-tokenizers (Inkling 2, GigaChat4, Mistral 5).
+// src/program/tokenizer/pretok_o200k.cpp - the o200k and Tekken pre-tokenizers.
 // Delegates to the shared cased split (program/tokenizer/pretok_cased.hpp).
 #include "basalt/program/pretok_o200k.hpp"
 
