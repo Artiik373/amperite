@@ -35,7 +35,7 @@ void ck(cudaError_t e) {
 double fp16(float x) { return (double) __half2float(__float2half_rn(x)); }
 
 // One layer: `rows` positions from pos0 over keys [max(0, p - window + 1), p] (window 0: [0, p]), a cache of `cap` cells.
-void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std) {
+void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std, int stride = 7) {
     constexpr int H = 32, KV = 2, HD = mg::kHeadDim, G = H / KV;
     const int64_t keys = pos0 + rows;
     std::mt19937 rng(1234 + window);
@@ -75,7 +75,7 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     // the reference on every 7th row (and the last): fp16 q, k, v as the kernel reads them, everything else in double
     double max_err = 0, sum_sq = 0, ref_sq = 0;
     std::vector<double> s;
-    for (int r = 0; r < rows; r = r + 7 < rows || r == rows - 1 ? r + 7 : rows - 1) {
+    for (int r = 0; r < rows; r = r + stride < rows || r == rows - 1 ? r + stride : rows - 1) {
         const int64_t p = pos0 + r, lo = window > 0 ? std::max<int64_t>(0, p - window + 1) : 0;
         for (int h = 0; h < H; ++h) {
             const int kh = h / G;
@@ -119,8 +119,13 @@ int main() {
         return 77;
     }
     run("sliding window 2048, ring of 4128, rows 3000..3299", 2048, 4128, 3000, 300, 0.25);
+    run("sliding window 2048, ring wraps, rows 6000..6599", 2048, 4128, 6000, 600, 0.25, 61);
     run("global, rows 2048..2347 over every key", 0, 2048 + 300, 2048, 300, 0.25);
     run("global, sharp scores, rows 0..199", 0, 200, 0, 200, 0.6);
+    run("global non-chunked, rows 512..1111 over every key", 0, 2048 + 600, 2048, 600, 0.25, 61);
+    run("global chunked, rows 4096..4695 over every key", 0, 4096 + 600, 4096, 600, 0.25, 61);
+    run("global chunked, rows 8192..8695 past 4K", 0, 8192 + 512, 8192, 512, 0.25, 53);
+    run("global chunked full grid, rows 4096..6143", 0, 6144, 4096, 2048, 0.25, 683);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

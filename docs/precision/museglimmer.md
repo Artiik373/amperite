@@ -10,14 +10,33 @@ Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 
 - **Decode is A16:** every product takes the release's NVFP4 weights against bf16 activations. Teacher-forced on eight chat
   prompts, the engine's decode matches an fp32 reference of the same weights and activations to mean KLD 0.00007 (top-1
   99.6%; the misses are near-ties).
-- **The prompt path runs W4A4:** the MLP's activations rounded to NVFP4 with the release's static input scales (the
-  release's recipe), the attention projections' with per-token scales; the embedding stays A16 and the prompt path runs no
-  head. Reading the attention's projections in 4 bits costs 0.008 KLD on the rows after a prompt and reads a 16K prompt about
-  half again as fast ([guide](../models/museglimmer.md#arithmetic)).
+- **The prompt path runs W4A4 for the NVFP4 pack:** the MLP's activations rounded to NVFP4 with the release's static input
+  scales (the release's recipe), the attention projections' with per-token scales; the embedding stays A16 and the prompt
+  path runs no head. Reading the attention's projections in 4 bits costs 0.008 KLD on the rows after a prompt and reads a
+  16K prompt about half again as fast ([guide](../models/museglimmer.md#arithmetic)). The local Q4_U pack on `sm_86` runs
+  the different prompt path below.
 - **Against the BF16 model** over quality suite v2 (`--kv int8`, decode): mean KLD 0.0493, top-1 93.09%
   ([below](#quality-suite)).
 - **Greedy tokens do not depend on batching or drafting:** alone, in any slot and beside other slots, drafted or not, a
   request gives the same tokens; a split over several cards gives one card's.
+
+## Q4_U packs on sm_86
+
+The local Q4_U pack of Meta's uniform INT4 QAT weights (`museglimmer_q4u_pack.py`) keeps its Q4_U decode/verify kernels
+(12-bit three-plane activations on `mma.m16n8k64.s4.{s4,u4}`) and uses this prompt path on Ampere:
+
+- Attention projections stay per-row INT8 (`cublasGemmEx`, INT32 accumulation); attention uses the sliding-window kernel
+  for the 39 window layers and a 16-warp chunked kernel for the 13 global layers once a chunk has at least 512 rows from
+  position 4096 on, with FP16-accumulate QK (flushed to FP32 every 32 dimensions) and PV (flushed every 32 tiles).
+- The MLP rounds the normed residual and the SwiGLU output to signed 4-bit values per 256-value block (`scale = amax / 7`,
+  the block sum folded into the weight block's affine minimum) and runs `mma.m16n8k64.s4.s4` against the packed Q4_U
+  weights, with SwiGLU fused into the up projection. This removes the per-chunk Q4_U-to-INT8 weight unpack and writes
+  FP32/SwiGLU outputs directly.
+
+`museglimmer_q4u_prompt_parity` passes against a CPU double reference (`bf16 quant + gemm` rel `4.06e-8`, normed
+`8.52e-8`, SwiGLU `1.68e-3` from BF16 output rounding); `museglimmer_attn_parity` covers chunked global ranges and ring
+wrap around a double reference (relative rms `7.7e-5` to `8.9e-5`). Full BF16 quality for this Q4_U prompt path has not
+been measured yet.
 
 ## Weights
 

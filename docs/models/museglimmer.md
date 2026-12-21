@@ -9,7 +9,9 @@ as any model: `basalt serve PACK`. What it supports next to the others: [models]
 `Muse-Glimmer-1.5-30B-NVFP4.basalt` ([Hugging Face](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt), 17.98 GiB),
 or build it from Meta's NVFP4 release and its `assistant` checkpoint (the drafter) with `tools/convert/convert.py
 --checkpoint DIR --drafter DIR` (16.24 GiB without `--drafter`). Every tensor in it is the release's bytes, the vision
-tower's included, and `convert.py --verify` checks that ([model file](../model-file/museglimmer.md)).
+tower's included, and `convert.py --verify` checks that ([model file](../model-file/museglimmer.md)). A local Q4_U pack
+of Meta's INT4 QAT weights is built with `amperite/sm86/tools/convert/museglimmer_q4u_pack.py` (optional `--drafter`
+and `--vision-from`); its `sm_86` prompt path is in [precision](../precision/museglimmer.md#q4_u-packs-on-sm_86).
 
 ## Architecture
 

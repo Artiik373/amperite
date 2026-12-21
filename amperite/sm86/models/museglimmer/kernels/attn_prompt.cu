@@ -41,6 +41,19 @@ __device__ __forceinline__ void mma(float (&c)[4], const unsigned (&a)[4], unsig
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+__device__ __forceinline__ void mma_h(unsigned (&c)[2], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void add_hacc(const unsigned (&h)[2], float (&s)[4]) {
+    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&h[0]));
+    const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&h[1]));
+    s[0] += a.x;
+    s[1] += a.y;
+    s[2] += b.x;
+    s[3] += b.y;
+}
 __device__ __forceinline__ void cp_async16_z(void* dst, const void* src, bool valid) {
     const unsigned n = valid ? 16u : 0u;
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(su32(dst)), "l"(src), "r"(n));
@@ -449,7 +462,7 @@ int shape(PromptArgs& a, int rows, int G) {
 
 template <int kKeys, int kWarps, int kFlushTiles, int kMinBlks = 2>
 __global__ void __launch_bounds__(kWarps * 32, kMinBlks)
-    attn_prompt_i8_global_chunked_kernel(const PromptArgs a, int rows) {
+    attn_prompt_i8_chunked_kernel(const PromptArgs a, int rows) {
     using C = Cfg<(int) KvType::I8, kKeys, 2>;
     static constexpr int KS = HD / 16, NT = HD / 8, NK = kKeys / 8;
     extern __shared__ __align__(1024) uint8_t sm[];
@@ -553,22 +566,32 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlks)
         __syncthreads();
         if (wp < active) {
             float s[NK][4] = {};
+            // 2x-rate FP16-accumulate QK MMA flushed to FP32 every 32 dimensions.
 #pragma unroll
-            for (int kb = 0; kb < kKeys / 16; ++kb)
+            for (int kb = 0; kb < kKeys / 16; ++kb) {
+                unsigned h0[2], h1[2];
 #pragma unroll
-                for (int ks = 0; ks < KS; ++ks) {
-                    unsigned b0, b1, b2, b3;
-                    ldsm4(b0, b1, b2, b3,
-                          st + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
-                    mma(s[2 * kb], qf[ks], b0, b1);
-                    mma(s[2 * kb + 1], qf[ks], b2, b3);
+                for (int kg = 0; kg < KS / 2; ++kg) {
+                    h0[0] = h0[1] = h1[0] = h1[1] = 0u;
+#pragma unroll
+                    for (int kk = 0; kk < 2; ++kk) {
+                        const int ks = kg * 2 + kk;
+                        unsigned b0, b1, b2, b3;
+                        ldsm4(b0, b1, b2, b3,
+                              st + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
+                        mma_h(h0, qf[ks], b0, b1);
+                        mma_h(h1, qf[ks], b2, b3);
+                    }
+                    add_hacc(h0, s[2 * kb]);
+                    add_hacc(h1, s[2 * kb + 1]);
                 }
+            }
             const int tile_lo = i * kKeys, tile_hi = tile_lo + kKeys - 1;
-            const bool need_mask = tile_hi > rhi[0] || tile_hi > rhi[1];
             float p[2][NK][2];
             float corr_e[2];
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
+                const bool need_mask = tile_hi > rhi[e];
                 float mx = -INFINITY;
 #pragma unroll
                 for (int nt = 0; nt < NK; ++nt) {
@@ -644,7 +667,7 @@ void launch_i8_chunked(PromptArgs a, int rows, int G, cudaStream_t st) {
     if (kv.vcs == 0) kv.vcs = cb;
     a.valid_cells = (int) std::min<int64_t>(kv.cap, a.pos0 + rows);
     const dim3 grid((unsigned) shape<kWarps>(a, rows, G));
-    const auto kernel = attn_prompt_i8_global_chunked_kernel<kKeys, kWarps, kFlushTiles, kMinBlks>;
+    const auto kernel = attn_prompt_i8_chunked_kernel<kKeys, kWarps, kFlushTiles, kMinBlks>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
     bk::launch_pdl(kernel, grid, dim3(kWarps * 32), C::smem(), st, a, rows);
 }
@@ -682,8 +705,10 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         else launch<F16, 48, 2>(a, rows, G, st);
     } else if (p.kv_type == KvType::I8) {
         if ((16 * 8) % G == 0 && rows >= 512) {
-            if (p.sh.window == 0 && p.pos0 + rows >= 4096) launch_i8_chunked<32, 8, 32, 2>(a, rows, G, st);
-            else launch<I8, 32, 2, 8, 2>(a, rows, G, st);
+            if (p.sh.window == 0 && p.pos0 + rows >= 4096) {
+                if ((16 * 16) % G == 0) launch_i8_chunked<32, 16, 32, 1>(a, rows, G, st);
+                else launch_i8_chunked<32, 8, 32, 2>(a, rows, G, st);
+            } else launch<I8, 32, 2, 8, 2>(a, rows, G, st);
         } else launch<I8, 96, 2>(a, rows, G, st);
     } else if (p.kv_type == KvType::N4) launch<N4, 32, 1>(a, rows, G, st);
     else launch<F8, 48, 1>(a, rows, G, st);
@@ -969,6 +994,197 @@ __global__ void swiglu_i32_bf16_slice_kernel(const int4* __restrict__ g, const i
     out[r * ld_out4 + c] = make_uint2(*reinterpret_cast<const unsigned*>(&a), *reinterpret_cast<const unsigned*>(&b));
 }
 
+// ---- Q4_U prompt GEMM: uniform 4-bit weights (mma.m16n8k64.s4.s4) against per-256-block 4-bit activations ----
+// Activations are packed in the same 8-token fragment layout the Q4_U decode kernel uses for its one plane, with a
+// per-token block scale and scaled sum for the weights' asymmetric minimum. One warp computes a 16-row weight tile
+// against 64 tokens (8 groups of 8); a 256-thread block covers 128 rows x 64 tokens and stages the 8 token groups in
+// shared memory once per 256-wide K block.
+struct Q4ActGroup {
+    int4 q[2][32];
+    float4 s[4];
+};
+static_assert(sizeof(Q4ActGroup) == 1088, "Q4ActGroup layout");
+
+__device__ __forceinline__ int q4_offset(int lane) {
+    return (lane / 8) * 64 + ((lane / 4) % 2) * 16 + (lane % 4) * 4;
+}
+
+__device__ __forceinline__ void q4_pack_group(Q4ActGroup& y, int n, const int (&q)[8], float s, int sum, int lane) {
+    uint32_t even[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t lo = (uint32_t) q[i], hi = (uint32_t) q[i + 4];
+        even[i] = (lo & 0x0F0Fu) | ((hi & 0x0F0Fu) << 4);
+    }
+    const int j = lane / 8, word = (lane / 4) % 2, t = lane % 4;
+    reinterpret_cast<uint32_t*>(&y.q[j / 2][n * 4 + t])[2 * (j & 1) + word] =
+        __byte_perm(even[0] | (even[1] << 16), even[2] | (even[3] << 16), 0x6420u);
+    if (lane == 0) {
+        float* s01 = reinterpret_cast<float*>(&y.s[n / 2]) + (n & 1);
+        s01[0] = s;
+        s01[2] = s * (float) sum;
+    }
+}
+
+__device__ __forceinline__ void q4_quantize_pack(const float (&v)[8], Q4ActGroup& y, int n, int lane) {
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(v[i]));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float s = amax / 7.0f;
+    const float is = amax > 0.0f ? 7.0f / amax : 0.0f;
+    int q[8];
+    int sum = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        q[i] = __float2int_rn(v[i] * is);
+        sum += q[i];
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    q4_pack_group(y, n, q, s, sum, lane);
+}
+
+__global__ void __launch_bounds__(256)
+q4u_prompt_rms_inv_kernel(const float* __restrict__ x, float eps, int64_t K, float* __restrict__ inv) {
+    __shared__ float red[8];
+    const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float4* r4 = reinterpret_cast<const float4*>(x + (int64_t) row * K);
+    const int64_t K4 = K >> 2;
+    float ss = 0.0f;
+    for (int64_t i = tid; i < K4; i += blockDim.x) {
+        const float4 v = r4[i];
+        ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+    }
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float t = lane < 8 ? red[lane] : 0.0f;
+        for (int o = 4; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
+        if (lane == 0) inv[row] = rsqrtf(t / (float) K + eps);
+    }
+}
+
+__global__ void __launch_bounds__(256)
+q4u_prompt_quant_norm_kernel(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ inv,
+                             int rows, int64_t K, int ngroups_pad, Q4ActGroup* __restrict__ act) {
+    const int u = blockIdx.x, group = blockIdx.y, lane = threadIdx.x, n = threadIdx.y;
+    Q4ActGroup& y = act[(int64_t) u * ngroups_pad + group];
+    const int64_t row = (int64_t) group * 8 + n;
+    float v[8] = {};
+    if (row < rows) {
+        const int64_t off = (int64_t) u * 256 + q4_offset(lane);
+        const float4 lo = *reinterpret_cast<const float4*>(x + row * K + off);
+        const float4 hi = *reinterpret_cast<const float4*>(x + row * K + off + 32);
+        const float4 wlo = __ldg(reinterpret_cast<const float4*>(w + off));
+        const float4 whi = __ldg(reinterpret_cast<const float4*>(w + off + 32));
+        const float iv = __ldg(inv + row);
+        v[0] = lo.x * iv * wlo.x; v[1] = lo.y * iv * wlo.y; v[2] = lo.z * iv * wlo.z; v[3] = lo.w * iv * wlo.w;
+        v[4] = hi.x * iv * whi.x; v[5] = hi.y * iv * whi.y; v[6] = hi.z * iv * whi.z; v[7] = hi.w * iv * whi.w;
+    }
+    q4_quantize_pack(v, y, n, lane);
+}
+
+__global__ void __launch_bounds__(256)
+q4u_prompt_quant_bf16_kernel(const uint16_t* __restrict__ x, int rows, int64_t K, int ngroups_pad,
+                             Q4ActGroup* __restrict__ act) {
+    const int u = blockIdx.x, group = blockIdx.y, lane = threadIdx.x, n = threadIdx.y;
+    Q4ActGroup& y = act[(int64_t) u * ngroups_pad + group];
+    const int64_t row = (int64_t) group * 8 + n;
+    float v[8] = {};
+    if (row < rows) {
+        const uint16_t* p = x + row * K + (int64_t) u * 256 + q4_offset(lane);
+        const uint2 lo = *reinterpret_cast<const uint2*>(p);
+        const uint2 hi = *reinterpret_cast<const uint2*>(p + 32);
+        const float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&lo.x));
+        const float2 a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&lo.y));
+        const float2 a2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hi.x));
+        const float2 a3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hi.y));
+        v[0] = a0.x; v[1] = a0.y; v[2] = a1.x; v[3] = a1.y;
+        v[4] = a2.x; v[5] = a2.y; v[6] = a3.x; v[7] = a3.y;
+    }
+    q4_quantize_pack(v, y, n, lane);
+}
+
+__device__ __forceinline__ void q4_mma(int (&c)[4], int4 a, int b0, int b1) {
+    asm("mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+}
+
+template <int kMode>   // 0: FP32 y; 1: SwiGLU with gate into BF16 y16
+__global__ void __launch_bounds__(256)
+q4u_prompt_gemm_kernel(const uint8_t* __restrict__ w, int64_t total_rows, int64_t K, int64_t row0, int64_t n_rows,
+                       const Q4ActGroup* __restrict__ act, int tokens, int ngroups_pad, int ld_y, float* __restrict__ y,
+                       const float* __restrict__ gate, int ld_gate, uint16_t* __restrict__ y16, int ld_y16) {
+    __shared__ Q4ActGroup sh[8];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int tile = (int) (row0 / 16) + blockIdx.y * 8 + warp;
+    const int tok_block = blockIdx.x;
+    const int nu = (int) (K / 256);
+    const int64_t total_tiles = total_rows / 16;
+    const int64_t size = total_tiles * nu * 16;
+    const int4* xq = reinterpret_cast<const int4*>(w);
+    const uint32_t* xd = reinterpret_cast<const uint32_t*>(w + size * 128);
+    const uint8_t* xm = w + size * 132;
+    float acc[8][4] = {};
+    for (int u = 0; u < nu; ++u) {
+        const int4* src = reinterpret_cast<const int4*>(act + (int64_t) u * ngroups_pad + tok_block * 8);
+        int4* dst = reinterpret_cast<int4*>(sh);
+        constexpr int N4 = 8 * (int) sizeof(Q4ActGroup) / 16;
+        for (int i = tid; i < N4; i += 256) dst[i] = src[i];
+        __syncthreads();
+        int4 x[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            x[j] = xq[((int64_t) tile * nu + u) * 128 + j * 32 + lane];
+        const int64_t md = (int64_t) tile * nu * 16 + u * 16;
+        const uint32_t dm0 = xd[md + g], dm1 = xd[md + g + 8];
+        const half2 h0 = *reinterpret_cast<const half2*>(&dm0);
+        const half2 h1 = *reinterpret_cast<const half2*>(&dm1);
+        const float d0 = __low2float(h0), d1 = __low2float(h1);
+        const float b0 = fmaf(8.0f, d0, -__high2float(h0) * (float) xm[md + g]);
+        const float b1 = fmaf(8.0f, d1, -__high2float(h1) * (float) xm[md + g + 8]);
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const int4 ba = sh[c].q[0][lane];
+            const int4 bb = sh[c].q[1][lane];
+            const float4 sv = sh[c].s[t];
+            int q[4] = {0, 0, 0, 0};
+            q4_mma(q, x[0], ba.x, ba.y);
+            q4_mma(q, x[1], ba.z, ba.w);
+            q4_mma(q, x[2], bb.x, bb.y);
+            q4_mma(q, x[3], bb.z, bb.w);
+            acc[c][0] += d0 * (sv.x * (float) q[0]) + b0 * sv.z;
+            acc[c][1] += d0 * (sv.y * (float) q[1]) + b0 * sv.w;
+            acc[c][2] += d1 * (sv.x * (float) q[2]) + b1 * sv.z;
+            acc[c][3] += d1 * (sv.y * (float) q[3]) + b1 * sv.w;
+        }
+        __syncthreads();
+    }
+    const int row_base = blockIdx.y * 128 + warp * 16 + g;
+    const int tok0 = tok_block * 64;
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        const int col0 = tok0 + c * 8 + 2 * t;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = row_base + 8 * (i / 2);
+            const int col = col0 + (i & 1);
+            if (row >= n_rows || col >= tokens) continue;
+            if constexpr (kMode == 0) {
+                y[(int64_t) col * ld_y + row] = acc[c][i];
+            } else {
+                const float gv = gate[(int64_t) col * ld_gate + row];
+                const float val = gv / (1.0f + __expf(-gv)) * acc[c][i];
+                y16[(int64_t) col * ld_y16 + row] = __bfloat16_as_ushort(__float2bfloat16_rn(val));
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void nvfp4_to_bf16_slice(const void* planes, int64_t total_rows, int64_t K, int64_t row0, int64_t n_rows, uint16_t* out,
@@ -1214,6 +1430,70 @@ void quantize_bf16_with_amax(const uint16_t* src, const unsigned* amax_u32, int6
     const dim3 grid((unsigned) ((K8 + 255) / 256), (unsigned) rows);
     quantize_bf16_with_amax_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
         reinterpret_cast<const uint4*>(src), amax_u32, K8, reinterpret_cast<uint2*>(dst_codes), dst_scales);
+}
+
+int64_t q4u_prompt_act_bytes(int64_t rows, int64_t K) {
+    if (rows <= 0 || K <= 0 || K % 256 != 0) return 0;
+    return (K / 256) * (((rows + 63) / 64) * 8) * (int64_t) sizeof(Q4ActGroup);
+}
+
+void q4u_prompt_rms_inv(const float* x, float eps, int64_t rows, int64_t K, float* inv, void* stream) {
+    if (rows <= 0) return;
+    if (K <= 0 || K % 4 != 0) throw std::runtime_error("museglimmer q4u prompt rms: K must be a multiple of 4");
+    q4u_prompt_rms_inv_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(x, eps, K, inv);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("museglimmer q4u prompt rms: ") + cudaGetErrorString(e));
+}
+
+void q4u_prompt_quantize_norm(const float* x, const float* w, const float* inv, int64_t rows, int64_t K, void* act,
+                              void* stream) {
+    if (rows <= 0) return;
+    if (K <= 0 || K % 256 != 0) throw std::runtime_error("museglimmer q4u prompt quant: K must be a multiple of 256");
+    const int ngroups = (int) (((rows + 63) / 64) * 8);
+    const dim3 grid((unsigned) (K / 256), (unsigned) ngroups), block(32, 8);
+    q4u_prompt_quant_norm_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(
+        x, w, inv, (int) rows, K, ngroups, static_cast<Q4ActGroup*>(act));
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("museglimmer q4u prompt quant norm: ") + cudaGetErrorString(e));
+}
+
+void q4u_prompt_quantize_bf16(const uint16_t* x, int64_t rows, int64_t K, void* act, void* stream) {
+    if (rows <= 0) return;
+    if (K <= 0 || K % 256 != 0) throw std::runtime_error("museglimmer q4u prompt quant: K must be a multiple of 256");
+    const int ngroups = (int) (((rows + 63) / 64) * 8);
+    const dim3 grid((unsigned) (K / 256), (unsigned) ngroups), block(32, 8);
+    q4u_prompt_quant_bf16_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(
+        x, (int) rows, K, ngroups, static_cast<Q4ActGroup*>(act));
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("museglimmer q4u prompt quant bf16: ") + cudaGetErrorString(e));
+}
+
+void q4u_prompt_gemm(const void* w, int64_t total_rows, int64_t K, int64_t row0, int64_t n_rows, const void* act,
+                     int tokens, int ld_y, float* y, void* stream) {
+    if (tokens <= 0 || n_rows <= 0) return;
+    if (K <= 0 || K % 256 != 0 || n_rows % 128 != 0 || row0 % 16 != 0 || row0 + n_rows > total_rows)
+        throw std::runtime_error("museglimmer q4u prompt gemm: unsupported shape");
+    const int ngroups = (int) (((tokens + 63) / 64) * 8);
+    const dim3 grid((unsigned) ((tokens + 63) / 64), (unsigned) (n_rows / 128));
+    q4u_prompt_gemm_kernel<0><<<grid, 256, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint8_t*>(w), total_rows, K, row0, n_rows, static_cast<const Q4ActGroup*>(act), tokens,
+        ngroups, ld_y, y, nullptr, 0, nullptr, 0);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("museglimmer q4u prompt gemm: ") + cudaGetErrorString(e));
+}
+
+void q4u_prompt_gemm_swiglu(const void* w, int64_t total_rows, int64_t K, int64_t row0, int64_t n_rows, const void* act,
+                            int tokens, const float* gate, int ld_gate, uint16_t* y16, int ld_y16, void* stream) {
+    if (tokens <= 0 || n_rows <= 0) return;
+    if (K <= 0 || K % 256 != 0 || n_rows % 128 != 0 || row0 % 16 != 0 || row0 + n_rows > total_rows)
+        throw std::runtime_error("museglimmer q4u prompt gemm swiglu: unsupported shape");
+    const int ngroups = (int) (((tokens + 63) / 64) * 8);
+    const dim3 grid((unsigned) ((tokens + 63) / 64), (unsigned) (n_rows / 128));
+    q4u_prompt_gemm_kernel<1><<<grid, 256, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint8_t*>(w), total_rows, K, row0, n_rows, static_cast<const Q4ActGroup*>(act), tokens,
+        ngroups, 0, nullptr, gate, ld_gate, y16, ld_y16);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("museglimmer q4u prompt gemm swiglu: ") + cudaGetErrorString(e));
 }
 
 }  // namespace basalt::models::museglimmer

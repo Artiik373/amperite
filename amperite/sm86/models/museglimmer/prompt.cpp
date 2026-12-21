@@ -53,6 +53,14 @@ void swiglu_f16_slice(const uint16_t* gate, const uint16_t* up, uint16_t* out, i
                       void* stream);
 void swiglu_bf16_slice(const float* gate, const float* up, uint16_t* out, int64_t rows, int64_t cols, int64_t ld_out,
                        void* stream);
+void q4u_prompt_rms_inv(const float* x, float eps, int64_t rows, int64_t K, float* inv, void* stream);
+void q4u_prompt_quantize_norm(const float* x, const float* w, const float* inv, int64_t rows, int64_t K, void* act,
+                              void* stream);
+void q4u_prompt_quantize_bf16(const uint16_t* x, int64_t rows, int64_t K, void* act, void* stream);
+void q4u_prompt_gemm(const void* w, int64_t total_rows, int64_t K, int64_t row0, int64_t n_rows, const void* act,
+                     int tokens, int ld_y, float* y, void* stream);
+void q4u_prompt_gemm_swiglu(const void* w, int64_t total_rows, int64_t K, int64_t row0, int64_t n_rows, const void* act,
+                            int tokens, const float* gate, int ld_gate, uint16_t* y16, int ld_y16, void* stream);
 
 struct PromptPath::Carve {
     uint8_t* base = nullptr;
@@ -399,7 +407,36 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             product(w.o, tmp_, E, a4_, rows, st);
         }
         add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
-        if (use_i8) {
+        const bool q4u_mlp = use_i8 && w.gate.q4u && w.up.q4u && w.down.q4u &&
+            w.gate.rows % 128 == 0 && w.up.rows % 128 == 0 && w.down.rows % 128 == 0 &&
+            w.gate.K % 256 == 0 && w.up.K % 256 == 0 && w.down.K % 256 == 0 &&
+            f_tile_f16 % 128 == 0 && F % 128 == 0 && E % 128 == 0;
+        if (q4u_mlp) {
+            q4u_prompt_rms_inv(x_, g.rms_eps, rows, E, gs_, st);
+            q4u_prompt_quantize_norm(x_, w.ffn_norm, gs_, rows, E, a4_, st);
+            for (int64_t f0 = 0; f0 < F; f0 += f_tile_f16) {
+                const int64_t fc = std::min<int64_t>(f_tile_f16, F - f0);
+                q4u_prompt_gemm(w.gate.w, w.gate.rows, w.gate.K, f0, fc, a4_, rows, (int) fc, qg_, st);
+                q4u_prompt_gemm_swiglu(w.up.w, w.up.rows, w.up.K, f0, fc, a4_, rows, qg_, (int) fc, d_bf16_i8 + f0,
+                                       (int) F, st);
+            }
+            q4u_prompt_quantize_bf16(d_bf16_i8, rows, F, a4d_, st);
+            q4u_prompt_gemm(w.down.w, w.down.rows, w.down.K, 0, E, a4d_, rows, (int) E, mlp_, st);
+            bool is_tap = false;
+            if (m.has_drafter()) {
+                for (int j = 0; j < kTaps; ++j)
+                    if (kTapLayers[j] == l) is_tap = true;
+            }
+            if (overlap_all && l + 1 < l1 && !is_tap) {
+                const LayerWeights& wn = m.layer(l + 1);
+                cudaEventRecord(ev_qg_go, st);
+                cudaStreamWaitEvent(beside_, ev_qg_go, 0);
+                float* wsc_qg = i8::plane_scales(wb_g, wn.qgkv.rows, wn.qgkv.K);
+                unpack_i8_slice(wn.qgkv, 0, wn.qgkv.rows, wb_g, wsc_qg, beside_);
+                cudaEventRecord(ev_qg_done, beside_);
+                qg_prefetched = true;
+            }
+        } else if (use_i8) {
             rms_norm_i8(x_, w.ffn_norm, g.rms_eps, rows, E, a4_codes, a4_sc_e, st);
             int32_t* const gbuf = reinterpret_cast<int32_t*>(qg_);
             int32_t* const ubuf = static_cast<int32_t*>(a4d_);

@@ -118,5 +118,14 @@ target_link_libraries(q4u_expert_parity PRIVATE kernels kernels_cpu ${_gpu_runti
 basalt_gpu_test(NAME q4u_expert_parity COMMAND q4u_expert_parity)
 set_tests_properties(q4u_expert_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
 
+if(TARGET museglimmer_kernels)
+  # Muse Glimmer Q4_U prompt products: quantize + m16n8k64 s4 GEMM against a double reference, plus microbench
+  add_executable(museglimmer_q4u_prompt_parity ${_amp_tests}/models/museglimmer/q4u_prompt_parity.cpp)
+  target_include_directories(museglimmer_q4u_prompt_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(museglimmer_q4u_prompt_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_q4u_prompt_parity COMMAND museglimmer_q4u_prompt_parity)
+  set_tests_properties(museglimmer_q4u_prompt_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+endif()
+
 # Mistral 5 Nano: kernels, parity test, block plan
 include(${AMPERITE_ROOT}/mistral5.cmake)
