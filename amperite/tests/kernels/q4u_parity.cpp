@@ -27,16 +27,11 @@ using namespace basalt::kernels;
     } while (0)
 
 uint16_t f32_to_bf16(float f) {
-    __nv_bfloat16 b = __float2bfloat16(f);
-    uint16_t u;
-    std::memcpy(&u, &b, 2);
-    return u;
+    return __bfloat16_as_ushort(__float2bfloat16(f));
 }
 
 float bf16_to_f32(uint16_t u) {
-    __nv_bfloat16 b;
-    std::memcpy(&b, &u, 2);
-    return __bfloat162float(b);
+    return __bfloat162float(__ushort_as_bfloat16(u));
 }
 
 struct Q4UHost {

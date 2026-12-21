@@ -23,15 +23,6 @@ void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, voi
     if (j > 0) bk::add_scaled(dacc, tmp, nullptr, (int64_t) rows * E, s);
 }
 
-// The context of n rows (dacc: their projected taps) into the session's rings at pos ..
-void commit_rows(const DraftWeights& w, const Geometry& g, DraftState& ds, const float* dacc, int n, int64_t pos, void* act, float* k,
-                 float* v, const int32_t* cpos, const wg::Workspace& ws, cudaStream_t s) {
-    DraftOps ops{w, g, act, nullptr, ws, s};
-    wg::norm_pack(dacc, w.hidden_norm, w.g.eps, g.n_embd, n, act, nullptr, s);
-    spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), act, k, v, cpos, n, ds.dk.data(), ds.dv.data(), pos, ds.cells, s);
-    note_commit(ds, pos, n);
-}
-
 }  // namespace
 
 void Session::drafter_tap(int j, const float* x, int rows) {
