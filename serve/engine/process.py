@@ -78,7 +78,8 @@ from serve.engine.slots import AdmissionQueue
 from serve.prompt import CLIP_KEY, REPLY_KEY
 from serve.util.loglevel import unstamp
 from serve.util.text import valid_think_close, valid_think_close_seq
-from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
+from serve.engine.progress import (engine_crashed, engine_exit_words, narrate_start, start_errors, start_exit_note,
+                                   start_failure_hint, start_last_line)
 from serve.engine.process_lines import (engine_line, frame_pipes,
                                         info_facts, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags,
                                         stamped_writer)
@@ -344,13 +345,23 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                     self.log_ready_pos = 0
         if failure is not None:
             self._abort_start(kill=bool(failure))
+            note = ""
             if failure:
                 reason = failure
-            elif errors := start_errors(log, log_start):
+            elif errors := start_errors(log, log_start):   # the engine's own reason
                 reason = "; ".join(dict.fromkeys(errors))
+                note = start_exit_note(self.proc.returncode) if engine_crashed(self.proc.returncode) else ""
             else:
-                reason = start_last_line(log, log_start) or "the engine exited before it was ready"
-            raise EngineStartError(reason + start_failure_hint(log, log_start), log)
+                own = start_last_line(log, log_start)
+                reason = own or "the engine exited before it was ready"
+                # the exit itself is the story only when the log stayed silent; a crash is always worth naming
+                note = "" if own and not engine_crashed(self.proc.returncode) else \
+                    start_exit_note(self.proc.returncode)
+            err = EngineStartError(reason + note + start_failure_hint(log, log_start), log)
+            if not failure:                              # failure nonempty: the kill is ours, not the system's end
+                err.exit_words = engine_exit_words(self.proc.returncode)
+                err.crashed = engine_crashed(self.proc.returncode)
+            raise err
         try:
             self._activate(args)
         except BaseException:
@@ -367,7 +378,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             with self.slot_cv:
                 self.proc = proc
         except OSError as e:                            # missing or not executable: nothing started, so this is a start error
-            raise EngineStartError(f"the engine could not be started: {e}", log) from e
+            why = str(e) if engine_bin in str(e) else f"{e}: {engine_bin}"   # Windows' message names no file
+            raise EngineStartError(f"the engine could not be started: {why}", log) from e
         frame_pipes(proc, sink is not None or bool(stamped))
         if stamped:
             sink = stamped_writer(self.log)
@@ -649,11 +661,15 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                         self.proc.wait(timeout=60)
                     except (subprocess.TimeoutExpired, OSError):
                         pass
+                    if getattr(e, "crashed", False):    # the system ended it: a second try repeats the crash
+                        raise
                     if self.proc.poll() is None:
                         raise EngineStuck("the engine is still releasing GPU/RAM; retry starting after it exits") from None
                     if i == tries - 1 or self.proc.returncode == SETTINGS_REFUSED_EXIT:   # refused its settings: so would a retry
                         raise
-                    print(f"[server] warning: the engine did not start (try {i + 1} of {tries}): {e}; retrying in "
+                    words = getattr(e, "exit_words", "")
+                    print(f"[server] warning: the engine did not start{f' ({words})' if words else ''} "
+                          f"(try {i + 1} of {tries}): {str(e).splitlines()[0]}; retrying in "
                           f"{self.RESTART_RETRY_S:g} s", flush=True)
                     time.sleep(self.RESTART_RETRY_S)
         finally:

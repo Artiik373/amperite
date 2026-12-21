@@ -135,7 +135,10 @@ class MaxTokens(unittest.TestCase):
                     "model": "basalt", "messages": messages, "max_tokens": 8,
                 })
                 self.assertEqual(status, 200, answer)
-                self.assertEqual(counted["input_tokens"], answer["usage"]["input_tokens"])
+                usage = answer["usage"]
+                self.assertEqual(counted["input_tokens"],
+                                 sum(usage.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens",
+                                                                 "cache_read_input_tokens")))
 
     def test_count_tokens_counts_a_forced_call_opening(self):
         # A forced tool_choice ends the prompt with the call's opening when thinking is off, so the count counts

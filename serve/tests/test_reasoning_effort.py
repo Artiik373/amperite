@@ -137,7 +137,7 @@ def dialect_services(effort=None):
         ("gemma4", Gemma4(), fixture("gemma4_chat_template.jinja")),
         ("gigachat4", GigaChat4(), ""),
         ("hy4", Hy4(), ""),
-        ("museglimmer", MuseGlimmer(), fixture("museglimmer_chat_template.jinja"))]
+        ("museglimmer", MuseGlimmer(), fixture("museglimmer_chat_template.jinja")))]
 
 
 def concrete_dialects():
