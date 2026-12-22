@@ -165,6 +165,36 @@ void test_wide(Timer& tm) {
     const auto one = single.down();
     expect("wide window invariance (row 3)", std::memcmp(one.data(), win.data() + 3 * H, H * sizeof(float)) == 0);
 
+    // bf16 stream storage variant matches the float path bit for bit
+    {
+        ds.up(streams);
+        wide_write_read(d, T, ds.p, &w, a, &b, nullptr);
+        const auto float_streams = ds.down();
+        std::vector<uint16_t> s16(streams.size());
+        for (size_t i = 0; i < streams.size(); ++i) s16[i] = (uint16_t) (f32_bits(streams[i]) >> 16);
+        Dev<uint16_t> ds16;
+        Dev<float> o1b((size_t) T * H), o2b((size_t) T * H);
+        ds16.up(s16);
+        const WideRead ab{dr1.p, dn1.p, o1b.p}, bb{dr2.p, dn2.p, o2b.p};
+        wide_write_read_b16(d, T, ds16.p, &w, ab, &bb, nullptr);
+        std::vector<float> s16_back(s16.size());
+        auto s16d = ds16.down();
+        for (size_t i = 0; i < s16d.size(); ++i) s16_back[i] = bits_f32((uint32_t) s16d[i] << 16);
+        expect("wide_b16 streams match float", same_bits(s16_back, float_streams));
+        expect("wide_b16 read 1 matches float", same_bits(o1b.down(), o1.down()));
+        expect("wide_b16 read 2 matches float", same_bits(o2b.down(), o2.down()));
+        std::vector<float> xb((size_t) T * H);
+        for (auto& v : xb) v = bf16r(randn() * 0.8f);
+        Dev<float> dxb, sb((size_t) T * S * H), sbf((size_t) T * S * H);
+        dxb.up(xb);
+        wide_broadcast(dxb.p, sb.p, T, d, nullptr);
+        wide_broadcast_b16(dxb.p, ds16.p, T, d, nullptr);
+        const auto b16b = ds16.down();
+        std::vector<float> b16f(b16b.size());
+        for (size_t i = 0; i < b16b.size(); ++i) b16f[i] = bits_f32((uint32_t) b16b[i] << 16);
+        expect("wide_broadcast_b16 matches float", same_bits(b16f, sb.down()));
+    }
+
     // timing: a decode window of 16 rows and a prompt chunk of 512
     for (int rows : {16, 512}) {
         Dev<float> bs((size_t) rows * S * H), bu((size_t) rows * H), bo((size_t) rows * H);
@@ -176,6 +206,11 @@ void test_wide(Timer& tm) {
         char nm[48];
         std::snprintf(nm, sizeof nm, "wide_write_read T=%d", rows);
         bench_line(nm, us, (double) rows * (2.0 * S * H + 2.0 * H) * 4);
+        Dev<uint16_t> bs16((size_t) rows * S * H);
+        cudaMemset(bs16.p, 0, bs16.n * 2);
+        const double us16 = tm.us([&](cudaStream_t s) { wide_write_read_b16(d, rows, bs16.p, &ww, rr, nullptr, s); });
+        std::snprintf(nm, sizeof nm, "wide_write_read_b16 T=%d", rows);
+        bench_line(nm, us16, (double) rows * (2.0 * S * H * 2 + 2.0 * H * 4));
     }
 }
 
@@ -638,6 +673,93 @@ void test_experts(Timer& tm) {
         experts_groups(d, dtable.p, dgr.p, dng.p, dx.p, dw.p, T, dh.p, dy.p, ng / 2, ng, nullptr);
         experts_combine(d, dy.p, o2.p, T, nullptr);
         expect("experts group ranges", o2.down() == got);
+    }
+
+    // wide prompt path: 32-pair ExpertGroupW groups with bf16 y_ws
+    {
+        std::vector<ExpertGroupW> gw;
+        for (int e = 0; e < d.n_expert; ++e) {
+            std::vector<int> ps;
+            for (int p = 0; p < T * K; ++p)
+                if (ids[(size_t) p] == e) ps.push_back(p);
+            for (size_t at = 0; at < ps.size(); at += kExpertGroupRowsW) {
+                ExpertGroupW g;
+                g.expert = e;
+                g.n = (int) std::min<size_t>(kExpertGroupRowsW, ps.size() - at);
+                for (int i = 0; i < kExpertGroupRowsW; ++i) g.pair[i] = i < g.n ? ps[at + i] : 0;
+                gw.push_back(g);
+            }
+        }
+        Dev<ExpertGroupW> dgw;
+        dgw.up(gw);
+        Dev<uint16_t> dx16((size_t) T * d.latent), dhw((size_t) gw.size() * kExpertGroupRowsW * d.ffn);
+        Dev<uint16_t> dy16((size_t) T * K * d.latent);
+        Dev<float> owide((size_t) T * d.latent);
+        half_of_bf16r(dx.p, dx16.p, (int64_t) T * d.latent, nullptr);
+        experts_groups_wide(d, dtable.p, dgw.p, dx16.p, dw.p, dhw.p, reinterpret_cast<float*>(dy16.p), 0, (int) gw.size(),
+                            nullptr);
+        experts_combine_bf16(d, dy16.p, owide.p, T, nullptr);
+        const auto gotw = owide.down();
+        report("experts wide bf16 (6 tokens, 1 absent)", compare(gotw, want), 4e-2);
+        // hybrid bf16 combine: masked GPU slots plus the CPU partial sum
+        {
+            std::vector<uint8_t> mh((size_t) T * K);
+            for (size_t p = 0; p < mh.size(); ++p) mh[p] = (uint8_t) ((p % 3) == 0 ? 0 : 1);
+            std::vector<float> ch((size_t) T * d.latent);
+            for (auto& v : ch) v = bf16r(randn() * 0.5f);
+            Dev<uint8_t> dm;
+            dm.up(mh);
+            Dev<float> dc, oh((size_t) T * d.latent);
+            dc.up(ch);
+            experts_combine_hybrid_bf16(d, dy16.p, dm.p, dc.p, oh.p, T, nullptr);
+            auto y16h = dy16.down();
+            std::vector<float> expect_h(ch.size());
+            for (int t = 0; t < T; ++t)
+                for (int l = 0; l < d.latent; ++l) {
+                    float sum = ch[(size_t) t * d.latent + l];
+                    for (int j = 0; j < K; ++j) {
+                        if (mh[(size_t) t * K + j] == 0) continue;
+                        const size_t p = (size_t) t * K + j;
+                        sum += bits_f32((uint32_t) y16h[p * d.latent + l] << 16);
+                    }
+                    expect_h[(size_t) t * d.latent + l] = bf16r(sum);
+                }
+            expect("experts combine hybrid bf16", same_bits(oh.down(), expect_h));
+
+            // compact map variant: cpu rows are indexed through a per-token map (-1 = none)
+            std::vector<float> cc((size_t) 4 * d.latent);
+            for (auto& v : cc) v = bf16r(randn() * 0.5f);
+            std::vector<int32_t> map_h(T);
+            for (int t = 0; t < T; ++t) map_h[t] = (t % 3 == 0) ? -1 : (t % 4);
+            Dev<float> dcc((size_t) 4 * d.latent), om((size_t) T * d.latent);
+            Dev<int32_t> dmap;
+            dcc.up(cc);
+            dmap.up(map_h);
+            experts_combine_hybrid_bf16_map(d, dy16.p, dm.p, dcc.p, dmap.p, om.p, T, nullptr);
+            std::vector<float> expect_m(expect_h.size());
+            for (int t = 0; t < T; ++t)
+                for (int l = 0; l < d.latent; ++l) {
+                    float sum = map_h[t] >= 0 ? cc[(size_t) map_h[t] * d.latent + l] : 0.f;
+                    for (int j = 0; j < K; ++j) {
+                        if (mh[(size_t) t * K + j] == 0) continue;
+                        const size_t p = (size_t) t * K + j;
+                        sum += bits_f32((uint32_t) y16h[p * d.latent + l] << 16);
+                    }
+                    expect_m[(size_t) t * d.latent + l] = bf16r(sum);
+                }
+            expect("experts combine hybrid bf16 map", same_bits(om.down(), expect_m));
+
+            std::vector<int32_t> rows_h = {3, 0, 5, 1};
+            Dev<int32_t> drows;
+            drows.up(rows_h);
+            Dev<float> dgsrc((size_t) T * d.latent), dgdst((size_t) rows_h.size() * d.latent);
+            dgsrc.up(ch);
+            gather_rows_flat(dgsrc.p, drows.p, dgdst.p, (int) rows_h.size(), d.latent, nullptr);
+            std::vector<float> gwant;
+            for (int r : rows_h)
+                for (int l = 0; l < d.latent; ++l) gwant.push_back(ch[(size_t) r * d.latent + l]);
+            expect("gather_rows_flat", same_bits(dgdst.down(), gwant));
+        }
     }
 
     for (int rows : {1, 2, 16}) {

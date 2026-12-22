@@ -47,6 +47,11 @@ struct WideRead {
 void wide_write_read(const WideDims& d, int n_tokens, float* streams, const WideWrite* write, const WideRead& read1,
                      const WideRead* read2, void* stream);
 
+/// bf16 stream storage variants (same bits as the float streams: every stored value is bf16-rounded).
+void wide_broadcast_b16(const float* x, uint16_t* streams, int n_tokens, const WideDims& d, void* stream);
+void wide_write_read_b16(const WideDims& d, int n_tokens, uint16_t* streams, const WideWrite* write, const WideRead& read1,
+                         const WideRead* read2, void* stream);
+
 // ------------------------------------------------------------------------------------------------- activation
 
 /// out = relu(scale * tanh(x / scale))^2. round_mid: the clamped value is rounded to bf16 before the ReLU and square (the
@@ -212,6 +217,15 @@ void half_of_bf16r(const float* x, uint16_t* out, int64_t n, void* stream);
 /// Wide grouped MXFP4 experts for prompt parts (kExpertGroupRowsW pairs/group, pre-converted fp16 inputs, h by group).
 void experts_groups_wide(const ExpertDims& d, const uint8_t* const* blobs, const ExpertGroupW* groups, const uint16_t* x16,
                          const float* weights, uint16_t* h_ws, float* y_ws, int first, int end, void* stream);
+/// Combines a wide expert pass whose y_ws is stored as bf16 [T * top_k][latent] (bits, exact bf16r values).
+void experts_combine_bf16(const ExpertDims& d, const uint16_t* y16, float* out, int n_tokens, void* stream);
+/// Hybrid combine for the bf16 wide workspace: sums masked GPU slots with cpu_add [T][latent] and rounds to bf16.
+void experts_combine_hybrid_bf16(const ExpertDims& d, const uint16_t* y16, const uint8_t* gpu_mask, const float* cpu_add,
+                                float* out, int n_tokens, void* stream);
+/// Hybrid bf16 combine with a per-token dense map into compact CPU rows (-1 when the token has no CPU expert).
+void experts_combine_hybrid_bf16_map(const ExpertDims& d, const uint16_t* y16, const uint8_t* gpu_mask,
+                                     const float* cpu_compact, const int32_t* cpu_row, float* out, int n_tokens,
+                                     void* stream);
 void experts_combine(const ExpertDims& d, const float* y_ws, float* out, int n_tokens, void* stream);
 /// Hybrid combine: sums GPU-computed slots (where gpu_mask[t * top_k + j] != 0) from y_ws plus optional cpu_add [T][latent],
 /// rounded to bf16 into out [T][latent].
@@ -225,6 +239,8 @@ void embed_gather(const uint16_t* table, const int32_t* tokens, float* out, int 
 
 /// x[i] = bf16(x[i]) in place.
 void round_bf16(float* x, int64_t n, void* stream);
+/// dst[r][i] = src[ids[r]][i] for r < n_rows, i < width.
+void gather_rows_flat(const float* src, const int32_t* ids, float* dst, int n_rows, int width, void* stream);
 /// LayerNorm with weight and bias over each of `n_rows` rows of width `n`, summed in double.
 void layernorm_rows(const float* x, const float* w, const float* b, int n_rows, int n, float eps, float* out, void* stream);
 /// heat[ids[i]] += 1 for i < n: how often the router picked each expert of one block.

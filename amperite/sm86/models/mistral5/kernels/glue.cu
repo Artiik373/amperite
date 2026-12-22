@@ -228,6 +228,17 @@ pick_d2h_signal_kernel(const int32_t* __restrict__ pick, int32_t* __restrict__ h
 
 }  // namespace
 
+__global__ void __launch_bounds__(256)
+gather_rows_flat_kernel(const float* __restrict__ src, const int32_t* __restrict__ ids, float* __restrict__ dst,
+                        int width) {
+    const int r = blockIdx.x;
+    const int t = ids[r];
+    const float4* s4 = reinterpret_cast<const float4*>(src + (size_t) t * width);
+    float4* d4 = reinterpret_cast<float4*>(dst + (size_t) r * width);
+    const int w4 = width >> 2;
+    for (int i = threadIdx.x; i < w4; i += blockDim.x) d4[i] = s4[i];
+}
+
 void embed_gather(const uint16_t* table, const int32_t* tokens, float* out, int n_tokens, int hidden, void* stream) {
     if (n_tokens <= 0) return;
     gather_kernel<<<n_tokens, kThreads, 0, as_stream(stream)>>>(table, tokens, out, hidden);
@@ -243,6 +254,12 @@ void layernorm_rows(const float* x, const float* w, const float* b, int n_rows, 
     if (n_rows <= 0) return;
     layernorm_kernel<<<n_rows, kThreads, 0, as_stream(stream)>>>(x, w, b, n, eps, out);
     finish("layernorm_rows", stream);
+}
+
+void gather_rows_flat(const float* src, const int32_t* ids, float* dst, int n_rows, int width, void* stream) {
+    if (n_rows <= 0) return;
+    gather_rows_flat_kernel<<<n_rows, 256, 0, as_stream(stream)>>>(src, ids, dst, width);
+    finish("gather_rows_flat", stream);
 }
 
 void round_bf16(float* x, int64_t n, void* stream) {

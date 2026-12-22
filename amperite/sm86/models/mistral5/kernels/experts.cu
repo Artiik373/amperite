@@ -98,7 +98,8 @@ __device__ __forceinline__ float tanh_approx_f32(float x) {
     return r;
 }
 
-template <bool kDown, int kWarps, int kMaxN, int kRing, int kMinBlocks, typename Group = ExpertGroup, bool kX16 = false>
+template <bool kDown, int kWarps, int kMaxN, int kRing, int kMinBlocks, typename Group = ExpertGroup, bool kX16 = false,
+          bool kY16 = false>
 __global__ void __launch_bounds__(kWarps * 32, kMinBlocks)
 grouped_mma_kernel(const uint8_t* const* __restrict__ blobs, const Group* __restrict__ groups,
                    const int32_t* __restrict__ n_groups, const void* __restrict__ xv, const float* __restrict__ weights,
@@ -134,8 +135,15 @@ grouped_mma_kernel(const uint8_t* const* __restrict__ blobs, const Group* __rest
             if (row >= r_out) continue;
             for (int rr = 0; rr < gn; ++rr) {
                 const int p = s_grp.pair[rr];
-                if (kDown) y_ws[(size_t) p * latent + row] = 0.f;
-                else h_ws[(size_t) h_row(rr, p) * ffn + row] = 0;
+                if (kDown) {
+                    if constexpr (kY16)
+                        reinterpret_cast<uint16_t*>(y_ws)[(size_t) p * latent + row] =
+                            __bfloat16_as_ushort(__float2bfloat16_rn(0.f));
+                    else
+                        y_ws[(size_t) p * latent + row] = 0.f;
+                } else {
+                    h_ws[(size_t) h_row(rr, p) * ffn + row] = 0;
+                }
             }
         }
         return;
@@ -306,7 +314,12 @@ grouped_mma_kernel(const uint8_t* const* __restrict__ blobs, const Group* __rest
         if (rr >= gn) return;
         const int p = s_grp.pair[rr];
         if constexpr (kDown) {
-            y_ws[(size_t) p * latent + row] = bf16r_hw(v * weights[p]);
+            const float rv = bf16r_hw(v * weights[p]);
+            if constexpr (kY16)
+                reinterpret_cast<uint16_t*>(y_ws)[(size_t) p * latent + row] =
+                    __bfloat16_as_ushort(__float2bfloat16_rn(rv));
+            else
+                y_ws[(size_t) p * latent + row] = rv;
         } else {
             h_ws[(size_t) h_row(rr, p) * ffn + row] = relu2_bits(v);
         }
@@ -504,6 +517,28 @@ __global__ void __launch_bounds__(256) combine_kernel(const float* __restrict__ 
     }
 }
 
+__global__ void __launch_bounds__(256) combine_bf16_kernel(const uint16_t* __restrict__ y16, float* __restrict__ out,
+                                                           int top_k, int latent) {
+    const int t = blockIdx.x;
+    const int l4 = latent >> 2;
+    float4* out4 = reinterpret_cast<float4*>(out + (size_t) t * latent);
+    for (int i = threadIdx.x; i < l4; i += blockDim.x) {
+        float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int j = 0; j < top_k; ++j) {
+            const uint2 vv = *reinterpret_cast<const uint2*>(y16 + ((size_t) t * top_k + j) * latent + i * 4);
+            const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv.x));
+            const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv.y));
+            s.x += a.x;
+            s.y += a.y;
+            s.z += b.x;
+            s.w += b.y;
+        }
+        const float2 a = __bfloat1622float2(__floats2bfloat162_rn(s.x, s.y));
+        const float2 b = __bfloat1622float2(__floats2bfloat162_rn(s.z, s.w));
+        out4[i] = make_float4(a.x, a.y, b.x, b.y);
+    }
+}
+
 __global__ void __launch_bounds__(256)
 combine_hybrid_kernel(const float* __restrict__ y_ws, const uint8_t* __restrict__ gpu_mask,
                       const float* __restrict__ cpu_add, float* __restrict__ out, int top_k, int latent) {
@@ -524,6 +559,68 @@ combine_hybrid_kernel(const float* __restrict__ y_ws, const uint8_t* __restrict_
             s.y += v.y;
             s.z += v.z;
             s.w += v.w;
+        }
+        const float2 a = __bfloat1622float2(__floats2bfloat162_rn(s.x, s.y));
+        const float2 b = __bfloat1622float2(__floats2bfloat162_rn(s.z, s.w));
+        out4[i] = make_float4(a.x, a.y, b.x, b.y);
+    }
+}
+
+__global__ void __launch_bounds__(256)
+combine_hybrid_bf16_kernel(const uint16_t* __restrict__ y16, const uint8_t* __restrict__ gpu_mask,
+                           const float* __restrict__ cpu_add, float* __restrict__ out, int top_k, int latent) {
+    __shared__ uint8_t s_mask[16];
+    const int t = blockIdx.x;
+    if (gpu_mask && threadIdx.x < top_k) s_mask[threadIdx.x] = gpu_mask[(size_t) t * top_k + threadIdx.x];
+    __syncthreads();
+    const int l4 = latent >> 2;
+    float4* out4 = reinterpret_cast<float4*>(out + (size_t) t * latent);
+    const float4* c4 = cpu_add ? reinterpret_cast<const float4*>(cpu_add + (size_t) t * latent) : nullptr;
+    for (int i = threadIdx.x; i < l4; i += blockDim.x) {
+        float4 s = c4 ? c4[i] : make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int j = 0; j < top_k; ++j) {
+            if (gpu_mask && s_mask[j] == 0) continue;
+            const size_t pair = (size_t) t * top_k + j;
+            const uint2 vv = *reinterpret_cast<const uint2*>(y16 + pair * latent + i * 4);
+            const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv.x));
+            const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv.y));
+            s.x += a.x;
+            s.y += a.y;
+            s.z += b.x;
+            s.w += b.y;
+        }
+        const float2 a = __bfloat1622float2(__floats2bfloat162_rn(s.x, s.y));
+        const float2 b = __bfloat1622float2(__floats2bfloat162_rn(s.z, s.w));
+        out4[i] = make_float4(a.x, a.y, b.x, b.y);
+    }
+}
+
+__global__ void __launch_bounds__(256)
+combine_hybrid_bf16_map_kernel(const uint16_t* __restrict__ y16, const uint8_t* __restrict__ gpu_mask,
+                               const float* __restrict__ cpu_compact, const int32_t* __restrict__ cpu_row,
+                               float* __restrict__ out, int top_k, int latent) {
+    __shared__ uint8_t s_mask[16];
+    __shared__ int s_cpu;
+    const int t = blockIdx.x;
+    if (gpu_mask && threadIdx.x < top_k) s_mask[threadIdx.x] = gpu_mask[(size_t) t * top_k + threadIdx.x];
+    if (threadIdx.x == 0) s_cpu = cpu_row ? cpu_row[t] : -1;
+    __syncthreads();
+    const int ci = s_cpu;
+    const int l4 = latent >> 2;
+    float4* out4 = reinterpret_cast<float4*>(out + (size_t) t * latent);
+    const float4* c4 = (ci >= 0 && cpu_compact) ? reinterpret_cast<const float4*>(cpu_compact + (size_t) ci * latent) : nullptr;
+    for (int i = threadIdx.x; i < l4; i += blockDim.x) {
+        float4 s = c4 ? c4[i] : make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int j = 0; j < top_k; ++j) {
+            if (gpu_mask && s_mask[j] == 0) continue;
+            const size_t pair = (size_t) t * top_k + j;
+            const uint2 vv = *reinterpret_cast<const uint2*>(y16 + pair * latent + i * 4);
+            const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv.x));
+            const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv.y));
+            s.x += a.x;
+            s.y += a.y;
+            s.z += b.x;
+            s.w += b.y;
         }
         const float2 a = __bfloat1622float2(__floats2bfloat162_rn(s.x, s.y));
         const float2 b = __bfloat1622float2(__floats2bfloat162_rn(s.z, s.w));
@@ -604,13 +701,13 @@ void experts_groups_wide(const ExpertDims& d, const uint8_t* const* blobs, const
     constexpr int kMaxGridY = 65535;
     for (int g0 = first; g0 < end; g0 += kMaxGridY) {
         const int ng = std::min(kMaxGridY, end - g0);
-        grouped_mma_kernel<false, 8, kExpertGroupRowsW, 2, 2, ExpertGroupW, true><<<dim3(d.ffn / 128, ng), 256, 0, as_stream(stream)>>>(
+        grouped_mma_kernel<false, 8, kExpertGroupRowsW, 2, 2, ExpertGroupW, true, true><<<dim3(d.ffn / 128, ng), 256, 0, as_stream(stream)>>>(
             blobs, groups, nullptr, x16, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0, first);
         check_launch("experts wide up");
     }
     for (int g0 = first; g0 < end; g0 += kMaxGridY) {
         const int ng = std::min(kMaxGridY, end - g0);
-        grouped_mma_kernel<true, 4, kExpertGroupRowsW, 2, 3, ExpertGroupW, true><<<dim3(d.latent / 64, ng), 128, 0, as_stream(stream)>>>(
+        grouped_mma_kernel<true, 4, kExpertGroupRowsW, 2, 3, ExpertGroupW, true, true><<<dim3(d.latent / 64, ng), 128, 0, as_stream(stream)>>>(
             blobs, groups, nullptr, x16, weights, h_ws, y_ws, d.top_k, d.latent, d.ffn, d.clamp, g0, first);
         check_launch("experts wide down");
     }
@@ -621,6 +718,28 @@ void experts_combine(const ExpertDims& d, const float* y_ws, float* out, int n_t
     if (n_tokens <= 0) return;
     combine_kernel<<<n_tokens, 256, 0, as_stream(stream)>>>(y_ws, out, d.top_k, d.latent);
     finish("experts_combine", stream);
+}
+
+void experts_combine_bf16(const ExpertDims& d, const uint16_t* y16, float* out, int n_tokens, void* stream) {
+    if (n_tokens <= 0) return;
+    combine_bf16_kernel<<<n_tokens, 256, 0, as_stream(stream)>>>(y16, out, d.top_k, d.latent);
+    finish("experts_combine_bf16", stream);
+}
+
+void experts_combine_hybrid_bf16(const ExpertDims& d, const uint16_t* y16, const uint8_t* gpu_mask, const float* cpu_add,
+                                 float* out, int n_tokens, void* stream) {
+    if (n_tokens <= 0) return;
+    combine_hybrid_bf16_kernel<<<n_tokens, 256, 0, as_stream(stream)>>>(y16, gpu_mask, cpu_add, out, d.top_k, d.latent);
+    finish("experts_combine_hybrid_bf16", stream);
+}
+
+void experts_combine_hybrid_bf16_map(const ExpertDims& d, const uint16_t* y16, const uint8_t* gpu_mask,
+                                     const float* cpu_compact, const int32_t* cpu_row, float* out, int n_tokens,
+                                     void* stream) {
+    if (n_tokens <= 0) return;
+    combine_hybrid_bf16_map_kernel<<<n_tokens, 256, 0, as_stream(stream)>>>(y16, gpu_mask, cpu_compact, cpu_row, out,
+                                                                         d.top_k, d.latent);
+    finish("experts_combine_hybrid_bf16_map", stream);
 }
 
 void experts_combine_hybrid(const ExpertDims& d, const float* y_ws, const uint8_t* gpu_mask, const float* cpu_add,

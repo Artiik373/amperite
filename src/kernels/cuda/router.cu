@@ -452,25 +452,39 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
     cudaStream_t st = (cudaStream_t) stream;
     constexpr int kLaunchTok = kMaxTok * 65535;   // grid.y limit
     // a prompt's many tokens: cache kXregTok token vectors in registers and sweep experts from L2
-    constexpr int kXregTok = 4;
+    constexpr int kXregTok4 = 4;
+    constexpr int kXregTok8 = 8;
     const bool xreg3 = a.n_embd == 4 * 3 * kLogitThreads;
     const bool xreg5 = a.n_embd == 4 * 5 * kLogitThreads;
     const bool rows2_2304 = n_tokens >= 2 && a.n_embd == 2304 && a.n_expert % 2 == 0;
     for (int t0 = 0; t0 < n_tokens; t0 += kLaunchTok) {
         const int nt = n_tokens - t0 < kLaunchTok ? n_tokens - t0 : kLaunchTok;
         if (nt >= kRowsMinTok && (xreg3 || xreg5)) {
-            const int blocks_e = nt >= 1024 ? 1 : nt >= 512 ? 2 : nt >= 256 ? 4 : 8;
+            const bool mt8 = nt >= 256;
+            const int blocks_e = mt8 ? (nt >= 2048 ? 1 : nt >= 1024 ? 2 : nt >= 512 ? 4 : 8) : 8;
             const int e_per_block = (a.n_expert + blocks_e - 1) / blocks_e;
             const int gx = (a.n_expert + e_per_block - 1) / e_per_block;
-            const dim3 grid(gx, (nt + kXregTok - 1) / kXregTok);
-            if (xreg3)
-                router_logits_xreg_kernel<W, 3, kXregTok><<<grid, kLogitThreads, 0, st>>>(
-                    x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, e_per_block,
-                    logits + (size_t) t0 * a.n_expert);
-            else
-                router_logits_xreg_kernel<W, 5, kXregTok><<<grid, kLogitThreads, 0, st>>>(
-                    x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, e_per_block,
-                    logits + (size_t) t0 * a.n_expert);
+            if (mt8) {
+                const dim3 grid(gx, (nt + kXregTok8 - 1) / kXregTok8);
+                if (xreg3)
+                    router_logits_xreg_kernel<W, 3, kXregTok8><<<grid, kLogitThreads, 0, st>>>(
+                        x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, e_per_block,
+                        logits + (size_t) t0 * a.n_expert);
+                else
+                    router_logits_xreg_kernel<W, 5, kXregTok8><<<grid, kLogitThreads, 0, st>>>(
+                        x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, e_per_block,
+                        logits + (size_t) t0 * a.n_expert);
+            } else {
+                const dim3 grid(gx, (nt + kXregTok4 - 1) / kXregTok4);
+                if (xreg3)
+                    router_logits_xreg_kernel<W, 3, kXregTok4><<<grid, kLogitThreads, 0, st>>>(
+                        x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, e_per_block,
+                        logits + (size_t) t0 * a.n_expert);
+                else
+                    router_logits_xreg_kernel<W, 5, kXregTok4><<<grid, kLogitThreads, 0, st>>>(
+                        x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, e_per_block,
+                        logits + (size_t) t0 * a.n_expert);
+            }
             continue;
         }
         if constexpr (std::is_same_v<W, float>) {

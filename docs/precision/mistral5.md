@@ -19,7 +19,9 @@ packs (such as `mistral5` MC-MXFP4-Q8_0 GGUFs), dense matrices stay in native Q8
 ## Activations and accumulation
 
 - Activations are fp32 on the device; bf16 rounding is applied at the reference's rounding points (wide-residual write
-  and read, expert `w1` product, clamped value, square, weighted `w2` product, and linear outputs).
+  and read, expert `w1` product, clamped value, square, weighted `w2` product, and linear outputs). Prompt parts store
+  the wide-residual streams as bf16 bits (they are already bf16-rounded) and wide expert outputs as bf16 bits; both
+  match the fp32-stored values bit for bit (`kernels_parity.cpp` checks the stream path).
 - GDP state is fp32 `[24][64][128]`; the recurrence sums in fp32, the CPU reference in double.
 - Indexer: `q` and `k` are quantised to E4M3 with a power-of-two scale, then scored via exact E4M3->FP16 conversion on
   FP16 Tensor Cores (`mma.m16n8k16`, fp32 accumulation).
@@ -58,7 +60,12 @@ Window invariance (one pass of `T` tokens equals narrower passes) is checked bit
   `max_rel 4.35e-3` (`tol 1.0e-2`).
 - CPU routed experts (`cpu_experts.cpp`): AVX2+FMA sums each 32-weight unit in fp32 before scaling (`max_rel 2.86e-5` vs
   `ref::expert_one` at `T=4`), with a `[7/6]` Pade `fast_tanh_pos` approximant (max abs error `< 1e-4` vs `std::tanh`,
-  clamped at `4.97f`) and the same bf16 rounding points as GPU experts.
+  clamped at `4.97f`) and the same bf16 rounding points as GPU experts. Prompt parts route low-multiplicity misses
+  (`<= 8` pairs) through the same CPU path and combine their compact partial sums in the GPU combine kernel; as in
+  decode, a resident-vs-CPU placement change can flip a greedy tie through the two kernels' small order difference.
+- Prompt parts keep every non-resident expert RAM-backed: adaptive cache eviction copies the cold blob from its VRAM slot
+  to the promoted expert's host arena slot through a staging slot, so the CPU path never reads the file mapping after
+  warm-up (the `resident experts:` line counts 0 mapped).
 
 ## Packs from a GGUF
 

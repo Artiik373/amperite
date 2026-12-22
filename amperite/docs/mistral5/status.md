@@ -34,13 +34,26 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
 
 ### Implemented (recent)
 
+- RAM-backed adaptive cache: evicted resident experts are staged GPU-to-host asynchronously into the promoted expert's
+  host arena slot, commit is two-phase and non-blocking, warm-up cap 24 / steady cap 16, minimum hot heat 1.2, and
+  prompt refill is capped at 256 experts. With `--spec 2 --max-new 512` on the required flags: verify `20.9 ms/window`
+  (`run=20.0 ms`, `cpu_w=5.7 ms`, `cpu=68` jobs, `vram=378` groups) vs `34.3 ms/window` (`cpu_w=23.4 ms`, 32% resident
+  groups) with `--adapt-every 0`; 96-token verify `27.7 ms/window`, draft `3.2 ms`.
+- 16,384-row auto prompt parts with bf16 wide-residual streams (`wide_*_b16`, bit-identical) and bf16 wide expert
+  outputs; part CPU hybrid offload for misses with `<= 8` pairs (compact token gather/scatter, `gather_rows_flat`,
+  `experts_combine_hybrid_bf16_map`). 14,856-token prefill: `6.43-6.60 s` (`2,252-2,310 tok/s`) vs `7.69 s`
+  (`1,932 tok/s`) before; 1,023-token prefill `966 ms` (`1,061 tok/s`, `moe_dma 496 ms`, 3,363 CPU jobs) vs `1,335 ms`
+  (`766 tok/s`, `moe_dma 918 ms`); 21-token post-prompt first-decode stall after a 14,856-token prompt dropped from
+  ~1.0 s to ~50 ms (`32 generated in 880 ms`).
+- Router xreg prompt path processes 8 tokens per block for `n >= 256` (4 below), bit-exact to the old order
+  (`hy4flash_kernels_parity` router checks equal); `moe_route` region about `451 -> 415-443 ms` on 14,856-token parts.
 - Streaming register MXFP4 GEMV (`mx4_gemv_narrow_kernel`) for `T <= 2` (`experts_forward T=2`: `136.7 -> 99.0–100.2 us`).
 - 4-token tiled `recur_bv8_r2_kernel` in `gdp.cu` (`gdp_recur T=256`: `680 -> 470 us`).
-- Selective prefill expert streamer (skips zero-hit experts, `-35.7%` DMA) and `kPartAuto = 8704` (fits 8K prompts in 1 part).
+- Selective prefill expert streamer (skips zero-hit experts, `-35.7%` DMA); `kPartAuto = 16384` (fits 16K prompts in 1 part).
 - Per-expert host RAM cache under `--resident-experts`: skips experts already in VRAM slots and keeps the prompt's
   lent-slot tail in RAM; with `--vram-reserve-mib 1600 --ram-reserve-mib 4096` on a 64 GiB host this removes the
   offloaded mapped experts (prefill 14,856 tokens: 1,033 -> 1,932 tok/s; 0 mapped stream blobs).
-- Prompt-seeded VRAM cache, non-blocking pinned `adapt_vram_slots` (`warmup=48`, `steady=16`, `refill=2048`), and intra-block MTP cold-to-hot swaps (`draft`: `2.44 -> 2.22 ms`).
+- Prompt-seeded VRAM cache, non-blocking pinned `adapt_vram_slots` (`warmup=24`, `steady=16`, `refill=256`), and intra-block MTP cold-to-hot swaps.
 - AVX2 `[7/6]` Pade `fast_tanh_pos` and 5 ms worker spin-window in `cpu_experts.cpp`.
 
 ## Implemented

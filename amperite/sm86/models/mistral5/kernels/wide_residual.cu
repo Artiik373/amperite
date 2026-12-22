@@ -47,6 +47,150 @@ struct ReadArgs {
     float* out;
 };
 
+__device__ __forceinline__ void store_bf16x4(uint16_t* p, float4 v) {
+    const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+    uint2 u;
+    u.x = *reinterpret_cast<const uint32_t*>(&lo);
+    u.y = *reinterpret_cast<const uint32_t*>(&hi);
+    *reinterpret_cast<uint2*>(p) = u;
+}
+
+__global__ void __launch_bounds__(kThreads) broadcast_b16_kernel(const float* __restrict__ x, uint16_t* __restrict__ streams,
+                                                                  int hidden, int n_streams) {
+    const float4* xr = reinterpret_cast<const float4*>(x + (size_t) blockIdx.x * hidden);
+    uint16_t* row = streams + (size_t) blockIdx.x * hidden * n_streams;
+    const int h4 = hidden >> 2;
+    for (int i = threadIdx.x; i < h4; i += kThreads) {
+        const float4 v = xr[i];
+        for (int s = 0; s < n_streams; ++s) store_bf16x4(row + (size_t) s * hidden + i * 4, v);
+    }
+}
+
+template <int kVecs, bool kHasWrite, bool kHasR2>
+__global__ void __launch_bounds__(kThreads)
+write_read_reg_b16_kernel(uint16_t* __restrict__ streams, const float* __restrict__ update, const float* __restrict__ extra,
+                          const uint16_t* __restrict__ write_logit, const uint16_t* __restrict__ retention_logit,
+                          ReadArgs r1, ReadArgs r2, int n_streams, float max_forget, float eps) {
+    constexpr int kHidden = kVecs * kThreads * 4;
+    __shared__ float red[32];
+    __shared__ float wr[kMaxStreams], ret[kMaxStreams], f1[kMaxStreams], f2[kMaxStreams];
+    const int t = blockIdx.x;
+    if (threadIdx.x < n_streams) {
+        const int s = threadIdx.x;
+        if constexpr (kHasWrite) {
+            wr[s] = sigmoidf(bf16_to_f32(write_logit[s])) * 2.0f;
+            ret[s] = fmaf(sigmoidf(-bf16_to_f32(retention_logit[s])), -max_forget, 1.0f);
+        }
+        f1[s] = bf16r_hw(sigmoidf(bf16_to_f32(r1.read_logit[s])));
+        if constexpr (kHasR2) f2[s] = bf16r_hw(sigmoidf(bf16_to_f32(r2.read_logit[s])));
+    }
+    __syncthreads();
+
+    uint16_t* row = streams + (size_t) t * kHidden * n_streams;
+    const float4* upd4 = kHasWrite ? reinterpret_cast<const float4*>(update + (size_t) t * kHidden) : nullptr;
+    const float4* ext4 = (kHasWrite && extra != nullptr) ? reinterpret_cast<const float4*>(extra + (size_t) t * kHidden) : nullptr;
+
+    float4 m1[kVecs], m2[kVecs];
+    float ss1 = 0.f, ss2 = 0.f;
+#pragma unroll
+    for (int v = 0; v < kVecs; ++v) {
+        const int idx = threadIdx.x + v * kThreads;
+        float4 u = make_float4(0.f, 0.f, 0.f, 0.f);
+        if constexpr (kHasWrite) {
+            u = upd4[idx];
+            if (ext4 != nullptr) {
+                const float4 e = ext4[idx];
+                u.x += e.x; u.y += e.y; u.z += e.z; u.w += e.w;
+            }
+        }
+        float4 a1 = make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 a2 = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            if (s >= n_streams) break;
+            float4 x = load_bf16x4(row + (size_t) s * kHidden + idx * 4);
+            if constexpr (kHasWrite) {
+                x.x = bf16r_hw(fmaf(u.x, wr[s], x.x * ret[s]));
+                x.y = bf16r_hw(fmaf(u.y, wr[s], x.y * ret[s]));
+                x.z = bf16r_hw(fmaf(u.z, wr[s], x.z * ret[s]));
+                x.w = bf16r_hw(fmaf(u.w, wr[s], x.w * ret[s]));
+                store_bf16x4(row + (size_t) s * kHidden + idx * 4, x);
+            }
+            const float c1 = f1[s];
+            a1.x = fmaf(c1, x.x, a1.x);
+            a1.y = fmaf(c1, x.y, a1.y);
+            a1.z = fmaf(c1, x.z, a1.z);
+            a1.w = fmaf(c1, x.w, a1.w);
+            if constexpr (kHasR2) {
+                const float c2 = f2[s];
+                a2.x = fmaf(c2, x.x, a2.x);
+                a2.y = fmaf(c2, x.y, a2.y);
+                a2.z = fmaf(c2, x.z, a2.z);
+                a2.w = fmaf(c2, x.w, a2.w);
+            }
+        }
+        for (int s = 3; s < n_streams; ++s) {
+            float4 x = load_bf16x4(row + (size_t) s * kHidden + idx * 4);
+            if constexpr (kHasWrite) {
+                x.x = bf16r_hw(fmaf(u.x, wr[s], x.x * ret[s]));
+                x.y = bf16r_hw(fmaf(u.y, wr[s], x.y * ret[s]));
+                x.z = bf16r_hw(fmaf(u.z, wr[s], x.z * ret[s]));
+                x.w = bf16r_hw(fmaf(u.w, wr[s], x.w * ret[s]));
+                store_bf16x4(row + (size_t) s * kHidden + idx * 4, x);
+            }
+            const float c1 = f1[s];
+            a1.x = fmaf(c1, x.x, a1.x);
+            a1.y = fmaf(c1, x.y, a1.y);
+            a1.z = fmaf(c1, x.z, a1.z);
+            a1.w = fmaf(c1, x.w, a1.w);
+            if constexpr (kHasR2) {
+                const float c2 = f2[s];
+                a2.x = fmaf(c2, x.x, a2.x);
+                a2.y = fmaf(c2, x.y, a2.y);
+                a2.z = fmaf(c2, x.z, a2.z);
+                a2.w = fmaf(c2, x.w, a2.w);
+            }
+        }
+        m1[v] = bf16r4_hw(a1);
+        ss1 = fmaf(m1[v].x, m1[v].x, fmaf(m1[v].y, m1[v].y, fmaf(m1[v].z, m1[v].z, fmaf(m1[v].w, m1[v].w, ss1))));
+        if constexpr (kHasR2) {
+            m2[v] = bf16r4_hw(a2);
+            if (r2.norm_w != nullptr)
+                ss2 = fmaf(m2[v].x, m2[v].x, fmaf(m2[v].y, m2[v].y, fmaf(m2[v].z, m2[v].z, fmaf(m2[v].w, m2[v].w, ss2))));
+        }
+    }
+
+    const float inv1 = rsqrtf(block_sum(ss1, red) / (float) kHidden + eps);
+    float4* out1 = reinterpret_cast<float4*>(r1.out + (size_t) t * kHidden);
+#pragma unroll
+    for (int v = 0; v < kVecs; ++v) {
+        const int idx = threadIdx.x + v * kThreads;
+        const float4 w = load_bf16x4(r1.norm_w + idx * 4);
+        out1[idx] = bf16r4_hw(make_float4(m1[v].x * inv1 * w.x, m1[v].y * inv1 * w.y,
+                                          m1[v].z * inv1 * w.z, m1[v].w * inv1 * w.w));
+    }
+    if constexpr (kHasR2) {
+        float4* out2 = reinterpret_cast<float4*>(r2.out + (size_t) t * kHidden);
+        if (r2.norm_w != nullptr) {
+            const float inv2 = rsqrtf(block_sum(ss2, red) / (float) kHidden + eps);
+#pragma unroll
+            for (int v = 0; v < kVecs; ++v) {
+                const int idx = threadIdx.x + v * kThreads;
+                const float4 w = load_bf16x4(r2.norm_w + idx * 4);
+                out2[idx] = bf16r4_hw(make_float4(m2[v].x * inv2 * w.x, m2[v].y * inv2 * w.y,
+                                                  m2[v].z * inv2 * w.z, m2[v].w * inv2 * w.w));
+            }
+        } else {
+#pragma unroll
+            for (int v = 0; v < kVecs; ++v) {
+                const int idx = threadIdx.x + v * kThreads;
+                out2[idx] = m2[v];
+            }
+        }
+    }
+}
+
 // Fast path for hidden == 3072 (3 float4 per thread in registers, zero shared memory for mix).
 template <int kVecs, bool kHasWrite, bool kHasR2>
 __global__ void __launch_bounds__(kThreads)
@@ -296,6 +440,37 @@ void wide_write_read(const WideDims& d, int n_tokens, float* streams, const Wide
         streams, hw ? write->update : nullptr, hw ? write->extra : nullptr, hw ? write->write_logit : nullptr,
         hw ? write->retention_logit : nullptr, a1, a2, hw, hr2, d.hidden, d.streams, d.max_forget, d.eps);
     finish("wide_write_read", stream);
+}
+
+void wide_broadcast_b16(const float* x, uint16_t* streams, int n_tokens, const WideDims& d, void* stream) {
+    if (n_tokens <= 0) return;
+    broadcast_b16_kernel<<<n_tokens, kThreads, 0, as_stream(stream)>>>(x, streams, d.hidden, d.streams);
+    finish("wide_broadcast_b16", stream);
+}
+
+void wide_write_read_b16(const WideDims& d, int n_tokens, uint16_t* streams, const WideWrite* write,
+                         const WideRead& read1, const WideRead* read2, void* stream) {
+    if (n_tokens <= 0) return;
+    if (d.streams > kMaxStreams) throw std::runtime_error("mistral5 wide_write_read_b16: too many streams");
+    if (d.hidden != 3072) throw std::runtime_error("mistral5 wide_write_read_b16: hidden must be 3072");
+    const ReadArgs a1{read1.read_logit, read1.norm_w, read1.out};
+    const ReadArgs a2 = read2 ? ReadArgs{read2->read_logit, read2->norm_w, read2->out} : a1;
+    const bool hw = write != nullptr, hr2 = read2 != nullptr;
+    if (hw && hr2)
+        write_read_reg_b16_kernel<3, true, true><<<n_tokens, kThreads, 0, as_stream(stream)>>>(
+            streams, write->update, write->extra, write->write_logit, write->retention_logit, a1, a2,
+            d.streams, d.max_forget, d.eps);
+    else if (hw)
+        write_read_reg_b16_kernel<3, true, false><<<n_tokens, kThreads, 0, as_stream(stream)>>>(
+            streams, write->update, write->extra, write->write_logit, write->retention_logit, a1, a2,
+            d.streams, d.max_forget, d.eps);
+    else if (hr2)
+        write_read_reg_b16_kernel<3, false, true><<<n_tokens, kThreads, 0, as_stream(stream)>>>(
+            streams, nullptr, nullptr, nullptr, nullptr, a1, a2, d.streams, d.max_forget, d.eps);
+    else
+        write_read_reg_b16_kernel<3, false, false><<<n_tokens, kThreads, 0, as_stream(stream)>>>(
+            streams, nullptr, nullptr, nullptr, nullptr, a1, a2, d.streams, d.max_forget, d.eps);
+    finish("wide_write_read_b16", stream);
 }
 
 void clamped_relu2(const float* x, float* out, int64_t n, float scale, bool round_mid, void* stream) {

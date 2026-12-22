@@ -5,7 +5,8 @@ The AVX2+FMA CPU expert pool is in `amperite/sm86/models/mistral5/cpu_experts.cp
 Activations are fp32 on the device. Every kernel takes `void* stream` (null = synchronise). CPU references with the
 same rounding points are in `reference.hpp`; shared scalars (bf16, E4M3, UE8M0, E2M1) are in `numerics.hpp`.
 
-Reused, not new: `router_bf16` / `router` (Sigmoid gate, k 10, 512 experts, `weight_scale` 3.16), `rms_norm_rows`,
+Reused, not new: `router_bf16` / `router` (Sigmoid gate, k 10, 512 experts, `weight_scale` 3.16; shared xreg prompt path
+processes up to 8 tokens per block, bit-exact to the 4-token path), `rms_norm_rows`,
 `bf16_gemv` for BF16 decode, and `native_q8_planes_mmvq` / `prefill::q8::gemm` for Q8_0 decode and prefill.
 
 ## Kernels (sm_86)
@@ -14,6 +15,7 @@ Reused, not new: `router_bf16` / `router` (Sigmoid gate, k 10, 512 experts, `wei
 |---|---|---|---|
 | `wide_broadcast` | wide_residual.cu | x `[T,3072]` to `[T,3,3072]` | Vectorized `float4` broadcast across 3 streams. |
 | `wide_write_read` | wide_residual.cu | `[T,3,3072]`, update `[T,3072]` | Register-resident `float4` fast path for `H=3072` (zero smem for mix) with hardware `cvt.rn.bf16x2.f32`; optional `r2.norm_w == nullptr` writes un-normed wide readout for MTP. |
+| `wide_broadcast_b16`, `wide_write_read_b16` | wide_residual.cu | bf16 `[T,3,3072]` streams | Prompt-part stream storage: same bits as the float path, half the bytes (`uint2` loads/stores); `wide_broadcast_b16` writes bf16 stream values. |
 | `clamped_relu2` | wide_residual.cu | any `n` | Vectorized `float4` `relu(16*tanh(x/16))^2`. |
 | `gdp_conv` | gdp.cu | `[T,16896]`, weight `[16896,4]` | Depthwise causal conv width 4 + SiLU, updates history after `n_keep`. |
 | `gdp_recur` | gdp.cu | 24 heads, k 128, v 64, 3 updates | Coalesced `float4` state. Single-launch fused kernel for `T <= 8`; `BV=8` V-tiled (`192` blocks) + per-head RMSNorm for `T > 8`, bitwise identical reduction order. |
@@ -24,8 +26,9 @@ Reused, not new: `router_bf16` / `router` (Sigmoid gate, k 10, 512 experts, `wei
 | `sparse_mqa_int8` | attention.cu | as `sparse_mqa`, int8 K/V + fp16 scale per 64 | Same kernel: K codes widened to BF16 while the tile is staged, V codes kept int8 in smem and widened to fp32 in `P*V`. |
 | `kv_store_int8` | glue.cu | k, v `[T,256]` | One warp per 64 channels: bf16 round, amax, fp16 scale, `rint` codes. |
 | `bf16_linear` | linear.cu | x `[T,K]` fp32, w `[N,K]` BF16 | `128x128x32` 2-stage double-buffered `cp.async.cg` + `ldmatrix` + BF16 TC `mma.m16n8k16`. |
-| `experts_groups` | experts.cu | 512 experts, 768->4096->768, MXFP4 | 3-stage `cp.async.cg` + FP16 TC `mma.m16n8k16` (128 K/stage, coalesced 4B scale loads, 2-way ILP); `experts_combine_hybrid` fuses masked GPU + CPU partial sums. |
-| `CpuExpertPool` | cpu_experts.cpp | planar MXFP4 blobs in host RAM | AVX2+FMA `_mm_shuffle_epi8` LUT, 2-row unrolled `NT=1` path, ReLU<=0 `tanh` skip, lock-free 16-slot epoch-ring thread pool. |
+| `experts_groups` | experts.cu | 512 experts, 768->4096->768, MXFP4 | 3-stage `cp.async.cg` + FP16 TC `mma.m16n8k16` (128 K/stage, coalesced 4B scale loads, 2-way ILP); `experts_groups_wide` (32 pairs/group, pre-converted fp16 `x16`, bf16 `y16`) serves prompt parts; `experts_combine_bf16` / `experts_combine_hybrid_bf16_map` combine GPU slots with compact per-token CPU partial sums. |
+| `gather_rows_flat` | glue.cu | rows `[M][width]` | Device gather of compact CPU token rows for the prompt-part CPU expert path. |
+| `CpuExpertPool` | cpu_experts.cpp | planar MXFP4 blobs in host RAM | AVX2+FMA `_mm_shuffle_epi8` LUT, 2-row unrolled `NT=1` path, ReLU<=0 `tanh` skip, lock-free 16-slot epoch-ring thread pool; prompt parts pass compact token sets (`n_tokens = M`, `tok` remapped). |
 
 ## Parity tests & microbenches
 

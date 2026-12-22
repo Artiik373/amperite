@@ -21,16 +21,22 @@ projection executes in a single GEMV launch; at `n > 1`, Q8_0 uses segmented MMV
 - **VRAM-resident experts** run on GPU FP16 Tensor Cores (`experts_groups`).
 - **Offloaded experts** run on `CpuExpertPool` (AVX2+FMA) at full host RAM bandwidth overlapped with GPU `shared_expert`
   and VRAM-resident experts. `experts_combine_hybrid` sums masked GPU outputs with the small `[n, 768]` CPU partial sum.
-- **Prefill (`n > 8`)**: offloaded experts with `>= 4` tokens stream via double-buffered pinned DMA (`copy_st`) to GPU
-  Tensor Cores while low-multiplicity (`<= 3`) misses run concurrently on CPU.
-- **Adaptive VRAM cache**: tracks host EMA pick counts and promotes hot offloaded experts into coldest VRAM slots
-  (double-buffered H2D bounce; faster warmup every 4 steps for the first 96 steps, then every 16 steps steady-state).
-  `--adapt-every N` sets the steady interval (0: off; warm-up uses the smaller of 4 and N) and `--adapt-decay F` the
-  factor on the counts each round (default 0.9). `--expert-profile` / `--expert-profile-save` seed and export rankings.
+- **Prefill (`n > 8`)**: the 256-row chunk path sends misses with `>= 4` pairs through the pinned DMA stage and `<= 3`
+  pairs to CPU. Prompt parts (`n >= 512`, one part up to 16,384 rows) run resident experts on GPU, misses with `<= 8`
+  pairs on a compact CPU token set, and the remaining misses stream once per layer through `copy_st` (up to 384 pinned
+  ring slots with prompt-lent cache slots); GPU pair outputs are bf16 `y_ws`, combined by `experts_combine_bf16` or
+  `experts_combine_hybrid_bf16_map`, and the part's wide-residual streams live in bf16 (`wide_*_b16`, bit-identical to
+  the float stream path).
+- **Adaptive VRAM cache**: tracks host EMA pick counts and promotes hot offloaded experts into coldest VRAM slots after
+  warm-up (warm-up: up to 24 swaps per decode window for the first 64 steps; steady: up to 16 swaps per window unless
+  `--adapt-every N` sets the interval). `--adapt-decay F` scales the counts. A promoted expert is published when its
+  H2D finishes; evicted experts are copied GPU-to-host through a staging VRAM slot asynchronously, so every
+  non-resident expert stays RAM-backed and prompt-lent tail slots never fall back to the file. `--expert-profile` /
+  `--expert-profile-save` seed and export rankings.
 - **`--resident-experts`**: the VRAM slots fill from the file first; the host RAM cache then takes individual
   expert blobs (skipping experts already in VRAM slots) up to the RAM budget, and keeps a copy of the tail slots a
-  prompt lends. The rest is read through a file mapping the RAM guard gives back under pressure. Off: every block is
-  copied, and the load stops when RAM runs out.
+  prompt lends. Prompt heat promotes at most 256 experts at part end. The rest is read through a file mapping the RAM
+  guard gives back under pressure. Off: every block is copied, and the load stops when RAM runs out.
 - **CPU pool size**: `--pool-workers` / `--pool-affinity` as for the other models; with neither, all hardware threads
   less 2, at most 14.
 
@@ -44,7 +50,9 @@ through initial GDP/dense blocks), per-block `pre` (previous `moe_tail` + any st
 (final `moe_tail` + trailing GDP/dense blocks + `head_rows`). Only `pos`-dependent attention kernels and dynamic MoE
 expert dispatch execute outside the graphs.
 
-Prompts (`n > 8`) execute eagerly in chunks of up to 256 rows (`PQ8::gemm` for Q8_0, `bf16_linear` for BF16).
+Prompts (`n > 8`) execute eagerly: parts up to 16,384 rows run sub-chunks of 256 rows with `PQ8::gemm` (Q8_0) /
+`bf16_linear` (BF16) and one wide grouped expert pass per layer; shorter chunks use the per-chunk path. Decode graphs
+commit finished cache swaps before each MoE layer's dispatch.
 
 ## Images (`--vision`)
 
