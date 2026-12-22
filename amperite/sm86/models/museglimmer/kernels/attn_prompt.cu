@@ -1171,7 +1171,7 @@ __global__ void __launch_bounds__(256)
 q4u_prompt_gemm_kernel(const uint8_t* __restrict__ w, int64_t total_rows, int64_t K, int64_t row0, int64_t n_rows,
                        const Q4ActGroup* __restrict__ act, int tokens, int ngroups_pad, int ld_y, float* __restrict__ y,
                        const float* __restrict__ gate, int ld_gate, uint16_t* __restrict__ y16, int ld_y16) {
-    __shared__ Q4ActGroup sh[8];
+    __shared__ Q4ActGroup sh[2][16];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int tile = (int) (row0 / 16) + blockIdx.y * 8 + warp;
     const int tok_block = blockIdx.x;
@@ -1181,13 +1181,23 @@ q4u_prompt_gemm_kernel(const uint8_t* __restrict__ w, int64_t total_rows, int64_
     const int4* xq = reinterpret_cast<const int4*>(w);
     const uint32_t* xd = reinterpret_cast<const uint32_t*>(w + size * 128);
     const uint8_t* xm = w + size * 132;
-    float acc[8][4] = {};
+    float acc[16][4] = {};
+    constexpr int N4 = 16 * (int) sizeof(Q4ActGroup) / 16;
+    const auto copy_act = [&](int u, Q4ActGroup* dstg) {
+        const int4* src = reinterpret_cast<const int4*>(act + (int64_t) u * ngroups_pad + tok_block * 16);
+        int4* dst = reinterpret_cast<int4*>(dstg);
+        for (int i = tid; i < N4; i += 256) cp_async16_z(&dst[i], &src[i], true);
+    };
+    copy_act(0, sh[0]);
+    cp_commit();
+    cp_wait<0>();
+    __syncthreads();
     for (int u = 0; u < nu; ++u) {
-        const int4* src = reinterpret_cast<const int4*>(act + (int64_t) u * ngroups_pad + tok_block * 8);
-        int4* dst = reinterpret_cast<int4*>(sh);
-        constexpr int N4 = 8 * (int) sizeof(Q4ActGroup) / 16;
-        for (int i = tid; i < N4; i += 256) dst[i] = src[i];
-        __syncthreads();
+        const int cur = u & 1;
+        if (u + 1 < nu) {
+            copy_act(u + 1, sh[cur ^ 1]);
+            cp_commit();
+        }
         int4 x[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j)
@@ -1200,10 +1210,10 @@ q4u_prompt_gemm_kernel(const uint8_t* __restrict__ w, int64_t total_rows, int64_
         const float b0 = fmaf(8.0f, d0, -__high2float(h0) * (float) xm[md + g]);
         const float b1 = fmaf(8.0f, d1, -__high2float(h1) * (float) xm[md + g + 8]);
 #pragma unroll
-        for (int c = 0; c < 8; ++c) {
-            const int4 ba = sh[c].q[0][lane];
-            const int4 bb = sh[c].q[1][lane];
-            const float4 sv = sh[c].s[t];
+        for (int c = 0; c < 16; ++c) {
+            const int4 ba = sh[cur][c].q[0][lane];
+            const int4 bb = sh[cur][c].q[1][lane];
+            const float4 sv = sh[cur][c].s[t];
             int q[4] = {0, 0, 0, 0};
             q4_mma(q, x[0], ba.x, ba.y);
             q4_mma(q, x[1], ba.z, ba.w);
@@ -1214,12 +1224,15 @@ q4u_prompt_gemm_kernel(const uint8_t* __restrict__ w, int64_t total_rows, int64_
             acc[c][2] += d1 * (sv.x * (float) q[2]) + b1 * sv.z;
             acc[c][3] += d1 * (sv.y * (float) q[3]) + b1 * sv.w;
         }
-        __syncthreads();
+        if (u + 1 < nu) {
+            cp_wait<0>();
+            __syncthreads();
+        }
     }
     const int row_base = blockIdx.y * 128 + warp * 16 + g;
-    const int tok0 = tok_block * 64;
+    const int tok0 = tok_block * 128;
 #pragma unroll
-    for (int c = 0; c < 8; ++c) {
+    for (int c = 0; c < 16; ++c) {
         const int col0 = tok0 + c * 8 + 2 * t;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -1486,7 +1499,7 @@ void quantize_bf16_with_amax(const uint16_t* src, const unsigned* amax_u32, int6
 
 int64_t q4u_prompt_act_bytes(int64_t rows, int64_t K) {
     if (rows <= 0 || K <= 0 || K % 256 != 0) return 0;
-    return (K / 256) * (((rows + 63) / 64) * 8) * (int64_t) sizeof(Q4ActGroup);
+    return (K / 256) * (((rows + 127) / 128) * 16) * (int64_t) sizeof(Q4ActGroup);
 }
 
 void q4u_prompt_rms_inv(const float* x, float eps, int64_t rows, int64_t K, float* inv, void* stream) {
@@ -1501,7 +1514,7 @@ void q4u_prompt_quantize_norm(const float* x, const float* w, const float* inv, 
                               void* stream) {
     if (rows <= 0) return;
     if (K <= 0 || K % 256 != 0) throw std::runtime_error("museglimmer q4u prompt quant: K must be a multiple of 256");
-    const int ngroups = (int) (((rows + 63) / 64) * 8);
+    const int ngroups = (int) (((rows + 127) / 128) * 16);
     const dim3 grid((unsigned) (K / 256), (unsigned) ngroups), block(32, 8);
     q4u_prompt_quant_norm_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(
         x, w, inv, (int) rows, K, ngroups, static_cast<Q4ActGroup*>(act));
@@ -1512,7 +1525,7 @@ void q4u_prompt_quantize_norm(const float* x, const float* w, const float* inv, 
 void q4u_prompt_quantize_bf16(const uint16_t* x, int64_t rows, int64_t K, void* act, void* stream) {
     if (rows <= 0) return;
     if (K <= 0 || K % 256 != 0) throw std::runtime_error("museglimmer q4u prompt quant: K must be a multiple of 256");
-    const int ngroups = (int) (((rows + 63) / 64) * 8);
+    const int ngroups = (int) (((rows + 127) / 128) * 16);
     const dim3 grid((unsigned) (K / 256), (unsigned) ngroups), block(32, 8);
     q4u_prompt_quant_bf16_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(
         x, (int) rows, K, ngroups, static_cast<Q4ActGroup*>(act));
@@ -1525,8 +1538,8 @@ void q4u_prompt_gemm(const void* w, int64_t total_rows, int64_t K, int64_t row0,
     if (tokens <= 0 || n_rows <= 0) return;
     if (K <= 0 || K % 256 != 0 || n_rows % 128 != 0 || row0 % 16 != 0 || row0 + n_rows > total_rows)
         throw std::runtime_error("museglimmer q4u prompt gemm: unsupported shape");
-    const int ngroups = (int) (((tokens + 63) / 64) * 8);
-    const dim3 grid((unsigned) ((tokens + 63) / 64), (unsigned) (n_rows / 128));
+    const int ngroups = (int) (((tokens + 127) / 128) * 16);
+    const dim3 grid((unsigned) ((tokens + 127) / 128), (unsigned) (n_rows / 128));
     q4u_prompt_gemm_kernel<0><<<grid, 256, 0, (cudaStream_t) stream>>>(
         static_cast<const uint8_t*>(w), total_rows, K, row0, n_rows, static_cast<const Q4ActGroup*>(act), tokens,
         ngroups, ld_y, y, nullptr, 0, nullptr, 0);
@@ -1539,8 +1552,8 @@ void q4u_prompt_gemm_swiglu(const void* w, int64_t total_rows, int64_t K, int64_
     if (tokens <= 0 || n_rows <= 0) return;
     if (K <= 0 || K % 256 != 0 || n_rows % 128 != 0 || row0 % 16 != 0 || row0 + n_rows > total_rows)
         throw std::runtime_error("museglimmer q4u prompt gemm swiglu: unsupported shape");
-    const int ngroups = (int) (((tokens + 63) / 64) * 8);
-    const dim3 grid((unsigned) ((tokens + 63) / 64), (unsigned) (n_rows / 128));
+    const int ngroups = (int) (((tokens + 127) / 128) * 16);
+    const dim3 grid((unsigned) ((tokens + 127) / 128), (unsigned) (n_rows / 128));
     q4u_prompt_gemm_kernel<1><<<grid, 256, 0, (cudaStream_t) stream>>>(
         static_cast<const uint8_t*>(w), total_rows, K, row0, n_rows, static_cast<const Q4ActGroup*>(act), tokens,
         ngroups, 0, nullptr, gate, ld_gate, y16, ld_y16);
