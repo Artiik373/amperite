@@ -25,18 +25,22 @@ Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 
 The local Q4_U pack of Meta's uniform INT4 QAT weights (`museglimmer_q4u_pack.py`) keeps its Q4_U decode/verify kernels
 (12-bit three-plane activations on `mma.m16n8k64.s4.{s4,u4}`) and uses this prompt path on Ampere:
 
-- Attention projections stay per-row INT8 (`cublasGemmEx`, INT32 accumulation); attention uses the sliding-window kernel
-  for the 39 window layers and a 16-warp chunked kernel for the 13 global layers once a chunk has at least 512 rows from
-  position 4096 on, with FP16-accumulate QK (flushed to FP32 every 32 dimensions) and PV (flushed every 32 tiles).
+- Attention projections stay per-row INT8 (`cublasGemmEx`, INT32 accumulation); the o projection's dequantization is
+  fused into the post-attention residual RMSNorm. I8 prompt attention uses one chunked kernel for both kinds of layer
+  once a chunk has at least 512 rows: 16-warp blocks for the 13 global layers from position 4096 on and 8-warp blocks
+  for the 39 sliding-window layers. It prefetches the raw I8 codes into registers, decodes them into double-buffered
+  fp16 stages with one barrier per tile, accumulates QK in FP16 (flushed to FP32 every 32 dimensions) and PV in FP16
+  (flushed to FP32 every 128 tiles, 4096 keys).
 - The MLP rounds the normed residual and the SwiGLU output to signed 4-bit values per 256-value block (`scale = amax / 7`,
   the block sum folded into the weight block's affine minimum) and runs `mma.m16n8k64.s4.s4` against the packed Q4_U
-  weights, with SwiGLU fused into the up projection. This removes the per-chunk Q4_U-to-INT8 weight unpack and writes
-  FP32/SwiGLU outputs directly.
+  weights, with SwiGLU fused into the up projection. Each block covers 128 weight rows by 128 tokens, staging the 16
+  token groups per key block with double-buffered `cp.async`; RMSNorm inverse and activation quantization run in one
+  kernel. This removes the per-chunk Q4_U-to-INT8 weight unpack for gate/up/down and writes FP32/SwiGLU outputs directly.
 
 `museglimmer_q4u_prompt_parity` passes against a CPU double reference (`bf16 quant + gemm` rel `4.06e-8`, normed
-`8.52e-8`, SwiGLU `1.68e-3` from BF16 output rounding); `museglimmer_attn_parity` covers chunked global ranges and ring
-wrap around a double reference (relative rms `7.7e-5` to `8.9e-5`). Full BF16 quality for this Q4_U prompt path has not
-been measured yet.
+`8.52e-8`, SwiGLU `1.68e-3` from BF16 output rounding) and checks the fused RMSNorm+quantization bit for bit against
+the two-stage path; `museglimmer_attn_parity` covers chunked global and window ranges and ring wrap around a double
+reference (relative rms `7.7e-5` to `8.9e-5`). Full BF16 quality for this Q4_U prompt path has not been measured yet.
 
 ## Weights
 
