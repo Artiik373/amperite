@@ -1147,6 +1147,51 @@ q4u_prompt_quant_norm_kernel(const float* __restrict__ x, const float* __restric
 }
 
 __global__ void __launch_bounds__(256)
+q4u_prompt_rms_quant_norm_kernel(const float* __restrict__ x, const float* __restrict__ w, float eps, int rows, int64_t K,
+                                 int ngroups_pad, Q4ActGroup* __restrict__ act) {
+    __shared__ float red[8];
+    extern __shared__ float srow[];
+    const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const bool valid = row < rows;
+    float ss = 0.0f;
+    if (valid) {
+        const float4* r4 = reinterpret_cast<const float4*>(x + (int64_t) row * K);
+        float4* s4 = reinterpret_cast<float4*>(srow);
+        const int64_t K4 = K >> 2;
+        for (int64_t i = tid; i < K4; i += 256) {
+            const float4 v = r4[i];
+            ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+            s4[i] = v;
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float t = lane < 8 ? red[lane] : 0.0f;
+        for (int o = 4; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
+        if (lane == 0) red[0] = valid ? rsqrtf(t / (float) K + eps) : 0.0f;
+    }
+    __syncthreads();
+    const float iv = red[0];
+    const int group = row >> 3, n = row & 7;
+    const int nu = (int) (K / 256);
+    for (int u = warp; u < nu; u += 8) {
+        float v[8] = {};
+        if (valid) {
+            const int off = u * 256 + q4_offset(lane);
+            const float4 lo = *reinterpret_cast<const float4*>(srow + off);
+            const float4 hi = *reinterpret_cast<const float4*>(srow + off + 32);
+            const float4 wlo = __ldg(reinterpret_cast<const float4*>(w + off));
+            const float4 whi = __ldg(reinterpret_cast<const float4*>(w + off + 32));
+            v[0] = lo.x * iv * wlo.x; v[1] = lo.y * iv * wlo.y; v[2] = lo.z * iv * wlo.z; v[3] = lo.w * iv * wlo.w;
+            v[4] = hi.x * iv * whi.x; v[5] = hi.y * iv * whi.y; v[6] = hi.z * iv * whi.z; v[7] = hi.w * iv * whi.w;
+        }
+        q4_quantize_pack(v, act[(int64_t) u * ngroups_pad + group], n, lane);
+    }
+}
+
+__global__ void __launch_bounds__(256)
 q4u_prompt_quant_bf16_kernel(const uint16_t* __restrict__ x, int rows, int64_t K, int ngroups_pad,
                              Q4ActGroup* __restrict__ act) {
     const int u = blockIdx.x, group = blockIdx.y, lane = threadIdx.x, n = threadIdx.y;
@@ -1418,6 +1463,58 @@ void i32_to_f32_scaled(const int32_t* src, const float* wsc, const float* asc, i
         reinterpret_cast<float4*>(dst));
 }
 
+// i32_to_f32_scaled followed by add_norm in one kernel: same per-row reduction order and rounding as add_norm.
+__global__ void __launch_bounds__(256)
+i32_epilogue_add_norm_kernel(const int32_t* __restrict__ src, const float* __restrict__ wsc,
+                             const float* __restrict__ asc, float* __restrict__ x, const float* __restrict__ w,
+                             float eps, int width) {
+    __shared__ float part[8], total;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int n = (width - tid + 255) / 256;
+    const int r = blockIdx.x;
+    const int32_t* sr = src + (int64_t) r * width;
+    const float sa = __ldg(asc + r);
+    float yv[32];
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        yv[j] = 0.f;
+        if (j < n) {
+            const int c = tid + j * 256;
+            yv[j] = __fmul_rn(__fmul_rn((float) sr[c], __ldg(wsc + c)), sa);
+            ss = __fmaf_rn(yv[j], yv[j], ss);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if (lane == 0) part[warp] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float s = 0.f;
+        for (int i = 0; i < 8; ++i) s += part[i];
+        total = s;
+    }
+    __syncthreads();
+    const float inv = 1.0f / sqrtf(total / (float) width + eps);
+    float* xr = x + (int64_t) r * width;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        if (j < n) {
+            const int c = tid + j * 256;
+            xr[c] = __fmaf_rn(__fmul_rn(yv[j], inv), __ldg(w + c), xr[c]);
+        }
+    }
+}
+
+void i32_to_f32_scaled_add_norm(const int32_t* src, const float* wsc, const float* asc, int64_t rows, int64_t N,
+                                float* x, const float* w, float eps, void* stream) {
+    if (rows <= 0 || N <= 0) return;
+    if (N > 8192) throw std::runtime_error("museglimmer i32_epilogue_add_norm: width over 8192");
+    i32_epilogue_add_norm_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(src, wsc, asc, x, w, eps, (int) N);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("museglimmer i32_epilogue_add_norm: ") + cudaGetErrorString(e));
+}
+
 __global__ void swiglu_i32_bf16_slice_amax_kernel(const int4* __restrict__ g, const int4* __restrict__ u,
                                                    const float4* __restrict__ wg, const float4* __restrict__ wu,
                                                    const float* __restrict__ asc, uint2* __restrict__ out,
@@ -1515,6 +1612,19 @@ void q4u_prompt_rms_inv(const float* x, float eps, int64_t rows, int64_t K, floa
     q4u_prompt_rms_inv_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(x, eps, K, inv);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("museglimmer q4u prompt rms: ") + cudaGetErrorString(e));
+}
+
+void q4u_prompt_rms_quant_norm(const float* x, const float* w, float eps, int64_t rows, int64_t K, void* act,
+                               void* stream) {
+    if (rows <= 0) return;
+    if (K <= 0 || K % 256 != 0 || K * (int64_t) sizeof(float) > 48 * 1024)
+        throw std::runtime_error("museglimmer q4u prompt rms quant norm: K must be a multiple of 256 up to 12288");
+    const int ngroups = (int) (((rows + 127) / 128) * 16);
+    const int padded_rows = ngroups * 8;
+    q4u_prompt_rms_quant_norm_kernel<<<(unsigned) padded_rows, 256, (size_t) K * sizeof(float), (cudaStream_t) stream>>>(
+        x, w, eps, (int) rows, K, ngroups, static_cast<Q4ActGroup*>(act));
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("museglimmer q4u prompt rms quant norm: ") + cudaGetErrorString(e));
 }
 
 void q4u_prompt_quantize_norm(const float* x, const float* w, const float* inv, int64_t rows, int64_t K, void* act,

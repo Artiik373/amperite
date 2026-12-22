@@ -21,6 +21,8 @@ int64_t q4u_prompt_act_bytes(int64_t rows, int64_t K);
 void q4u_prompt_rms_inv(const float* x, float eps, int64_t rows, int64_t K, float* inv, void* stream);
 void q4u_prompt_quantize_norm(const float* x, const float* w, const float* inv, int64_t rows, int64_t K, void* act,
                               void* stream);
+void q4u_prompt_rms_quant_norm(const float* x, const float* w, float eps, int64_t rows, int64_t K, void* act,
+                               void* stream);
 void q4u_prompt_quantize_bf16(const uint16_t* x, int64_t rows, int64_t K, void* act, void* stream);
 void q4u_prompt_gemm(const void* w, int64_t total_rows, int64_t K, int64_t row0, int64_t n_rows, const void* act,
                      int tokens, int ld_y, float* y, void* stream);
@@ -234,6 +236,15 @@ int main() {
     const double reln = rel_rms(got, ref, mx);
     std::printf("normed quant + gemm: rel %.3g, max abs %.3g\n", reln, mx);
     check(reln < 1e-4 && mx < 1e-3, "normed gemm vs double reference");
+
+    std::vector<uint8_t> act_ref((size_t) ab), act_fused((size_t) ab);
+    ck(cudaMemcpy(act_ref.data(), dact, ab, cudaMemcpyDeviceToHost), "act ref copy");
+    void* dact2;
+    ck(cudaMalloc(&dact2, ab), "act2");
+    q4u_prompt_rms_quant_norm(dxf, dwn, eps, T, K, dact2, nullptr);
+    ck(cudaMemcpy(act_fused.data(), dact2, ab, cudaMemcpyDeviceToHost), "act fused copy");
+    check(act_ref == act_fused, "fused rms quant norm bits");
+    cudaFree(dact2);
 
     std::vector<float> gate((size_t) T * n_rows);
     for (float& v : gate) v = nd(rng) * 2.0f;

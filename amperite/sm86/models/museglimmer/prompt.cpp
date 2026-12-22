@@ -41,6 +41,8 @@ void rms_norm_i8(const float* x, const float* w, float eps, int64_t rows, int64_
                  int8_t* dst_codes, float* dst_scales, void* stream);
 void i32_to_f32_scaled(const int32_t* src, const float* wsc, const float* asc, int64_t rows, int64_t N,
                        float* dst, void* stream);
+void i32_to_f32_scaled_add_norm(const int32_t* src, const float* wsc, const float* asc, int64_t rows, int64_t N,
+                                float* x, const float* w, float eps, void* stream);
 void swiglu_i32_bf16_slice_amax(const int32_t* gate, const int32_t* up, const float* wsc_g, const float* wsc_u,
                                 const float* asc, uint16_t* out, unsigned* amax_u32, int64_t rows, int64_t cols,
                                 int64_t ld_out, void* stream);
@@ -56,6 +58,8 @@ void swiglu_bf16_slice(const float* gate, const float* up, uint16_t* out, int64_
 void q4u_prompt_rms_inv(const float* x, float eps, int64_t rows, int64_t K, float* inv, void* stream);
 void q4u_prompt_quantize_norm(const float* x, const float* w, const float* inv, int64_t rows, int64_t K, void* act,
                               void* stream);
+void q4u_prompt_rms_quant_norm(const float* x, const float* w, float eps, int64_t rows, int64_t K, void* act,
+                               void* stream);
 void q4u_prompt_quantize_bf16(const uint16_t* x, int64_t rows, int64_t K, void* act, void* stream);
 void q4u_prompt_gemm(const void* w, int64_t total_rows, int64_t K, int64_t row0, int64_t n_rows, const void* act,
                      int tokens, int ld_y, float* y, void* stream);
@@ -350,6 +354,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
+        bool o_normed = false;
         if (use_i8) {
             float* wsc = i8::plane_scales(wb_g, w.qgkv.rows, w.qgkv.K);
             if (qg_prefetched) {
@@ -396,7 +401,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             }
             int32_t* ci_o = reinterpret_cast<int32_t*>(qg_);
             cublas_i8_gemm(blas_, blas_ws_, kBlasWorkspace, w.o.rows, rows, w.o.K, wb_g, a4_codes, ci_o, st);
-            i32_to_f32_scaled(ci_o, wsc, a4_sc_q, rows, E, tmp_, st);
+            i32_to_f32_scaled_add_norm(ci_o, wsc, a4_sc_q, rows, E, x_, w.post_attn, g.post_eps, st);
+            o_normed = true;
         } else if (use_f16) {
             uint16_t* stg = static_cast<uint16_t*>(a4d_);
             f32_to_f16(att_, static_cast<uint16_t*>(a4_), (int64_t) rows * qd, st);
@@ -406,14 +412,13 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             bk::to_bf16(att_, static_cast<uint16_t*>(a4_), (int64_t) rows * qd, st);
             product(w.o, tmp_, E, a4_, rows, st);
         }
-        add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
+        if (!o_normed) add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
         const bool q4u_mlp = use_i8 && w.gate.q4u && w.up.q4u && w.down.q4u &&
             w.gate.rows % 128 == 0 && w.up.rows % 128 == 0 && w.down.rows % 128 == 0 &&
             w.gate.K % 256 == 0 && w.up.K % 256 == 0 && w.down.K % 256 == 0 &&
             f_tile_f16 % 128 == 0 && F % 128 == 0 && E % 128 == 0;
         if (q4u_mlp) {
-            q4u_prompt_rms_inv(x_, g.rms_eps, rows, E, gs_, st);
-            q4u_prompt_quantize_norm(x_, w.ffn_norm, gs_, rows, E, a4_, st);
+            q4u_prompt_rms_quant_norm(x_, w.ffn_norm, g.rms_eps, rows, E, a4_, st);
             for (int64_t f0 = 0; f0 < F; f0 += f_tile_f16) {
                 const int64_t fc = std::min<int64_t>(f_tile_f16, F - f0);
                 q4u_prompt_gemm(w.gate.w, w.gate.rows, w.gate.K, f0, fc, a4_, rows, (int) fc, qg_, st);
