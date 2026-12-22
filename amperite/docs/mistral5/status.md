@@ -37,6 +37,9 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
 - Streaming register MXFP4 GEMV (`mx4_gemv_narrow_kernel`) for `T <= 2` (`experts_forward T=2`: `136.7 -> 99.0–100.2 us`).
 - 4-token tiled `recur_bv8_r2_kernel` in `gdp.cu` (`gdp_recur T=256`: `680 -> 470 us`).
 - Selective prefill expert streamer (skips zero-hit experts, `-35.7%` DMA) and `kPartAuto = 8704` (fits 8K prompts in 1 part).
+- Per-expert host RAM cache under `--resident-experts`: skips experts already in VRAM slots and keeps the prompt's
+  lent-slot tail in RAM; with `--vram-reserve-mib 1600 --ram-reserve-mib 4096` on a 64 GiB host this removes the
+  offloaded mapped experts (prefill 14,856 tokens: 1,033 -> 1,932 tok/s; 0 mapped stream blobs).
 - Prompt-seeded VRAM cache, non-blocking pinned `adapt_vram_slots` (`warmup=48`, `steady=16`, `refill=2048`), and intra-block MTP cold-to-hot swaps (`draft`: `2.44 -> 2.22 ms`).
 - AVX2 `[7/6]` Pade `fast_tanh_pos` and 5 ms worker spin-window in `cpu_experts.cpp`.
 

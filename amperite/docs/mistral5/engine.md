@@ -27,9 +27,9 @@ projection executes in a single GEMV launch; at `n > 1`, Q8_0 uses segmented MMV
   (double-buffered H2D bounce; faster warmup every 4 steps for the first 96 steps, then every 16 steps steady-state).
   `--adapt-every N` sets the steady interval (0: off; warm-up uses the smaller of 4 and N) and `--adapt-decay F` the
   factor on the counts each round (default 0.9). `--expert-profile` / `--expert-profile-save` seed and export rankings.
-- **`--resident-experts`**: the VRAM slots fill from the file first; the RAM copy then takes the expert blocks with the
-  fewest VRAM experts, as many as the RAM budget holds (free RAM less `--ram-reserve-mib` and 1 GiB for the rest of the
-  load). The other blocks are read through a file mapping the RAM guard gives back under pressure. Off: every block is
+- **`--resident-experts`**: the VRAM slots fill from the file first; the host RAM cache then takes individual
+  expert blobs (skipping experts already in VRAM slots) up to the RAM budget, and keeps a copy of the tail slots a
+  prompt lends. The rest is read through a file mapping the RAM guard gives back under pressure. Off: every block is
   copied, and the load stops when RAM runs out.
 - **CPU pool size**: `--pool-workers` / `--pool-affinity` as for the other models; with neither, all hardware threads
   less 2, at most 14.
