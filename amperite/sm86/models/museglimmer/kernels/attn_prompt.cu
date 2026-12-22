@@ -1,6 +1,7 @@
 // amperite/sm86/models/museglimmer/kernels/attn_prompt.cu - sm_86 twin of src/models/museglimmer/kernels/attn_prompt.cu.
 // Uses cooperative cp.async staging + __syncthreads() double buffering into the same 128-byte-swizzled shared-memory
-// tile layout, keeping the exact same m16n8k16 fp16 FlashAttention-2 fragment math, online softmax, and gate sigmoid.
+// tile layout (the chunked I8 path prefetches raw codes in registers and decodes into a double-buffered fp16 stage),
+// keeping the exact same m16n8k16 fp16 FlashAttention-2 fragment math, online softmax, and gate sigmoid.
 #include "basalt/kernels/narrow_bf16.cuh"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -463,8 +464,12 @@ int shape(PromptArgs& a, int rows, int G) {
 template <int kKeys, int kWarps, int kFlushTiles, int kMinBlks = 2>
 __global__ void __launch_bounds__(kWarps * 32, kMinBlks)
     attn_prompt_i8_chunked_kernel(const PromptArgs a, int rows) {
-    using C = Cfg<(int) KvType::I8, kKeys, 2>;
     static constexpr int KS = HD / 16, NT = HD / 8, NK = kKeys / 8;
+    static constexpr int kThr = kWarps * 32;
+    static constexpr int kStageH = 2 * kKeys * HD;
+    static constexpr int kChunks = 2 * kKeys * (HD / 16);
+    static constexpr int kSlots = (kChunks + kThr - 1) / kThr;
+    static constexpr int kScBytes = (HD / kKvGroup) * 2;
     extern __shared__ __align__(1024) uint8_t sm[];
     const int n_head = a.sh.n_head, n_kv = a.sh.n_kv, G = n_head / n_kv;
     const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, g = lane >> 2, t = lane & 3;
@@ -475,9 +480,8 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlks)
     const int active = (P * G + 15) / 16;
     const int kmax = (int) a.pos0 + last;
     const int ntiles = kmax / kKeys + 1;
-    const int cap = (int) a.kv.cap;
-    __half* const st = reinterpret_cast<__half*>(sm);
-    uint8_t* const raw0 = sm + C::kStage;
+    const int cap = (int) a.kv.cap, kbase = 0;
+    __half* const stage = reinterpret_cast<__half*>(sm);
 
     int rhi[2] = {};
     unsigned qf[KS][4];
@@ -503,6 +507,60 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlks)
 #pragma unroll
         for (int i = 0; i < NT; ++i) o16[i][0] = o16[i][1] = 0u;
     }
+
+    const auto cell_at = [&](int tile) {
+        const int c = tile * kKeys - kbase;
+        return c >= cap ? c - cap : c;
+    };
+    const auto issue = [&](int tile, uint4 (&cd)[kSlots], __half (&sc)[kSlots]) {
+        const int c0 = cell_at(tile);
+#pragma unroll
+        for (int slot = 0; slot < kSlots; ++slot) {
+            const int ci = tid + slot * kThr;
+            cd[slot] = make_uint4(0u, 0u, 0u, 0u);
+            sc[slot] = __ushort_as_half(0);
+            if (ci >= kChunks) continue;
+            const int part = ci / (kKeys * 8), rem = ci - part * kKeys * 8;
+            const int r = rem >> 3, c16 = rem & 7;
+            const int cell = c0 + r;
+            if (cell < 0 || cell >= a.valid_cells || cell >= cap) continue;
+            const uint8_t* base = static_cast<const uint8_t*>(part == 0 ? a.kv.k : a.kv.v);
+            const int64_t stride = part == 0 ? a.kv.cs : a.kv.vcs;
+            const uint8_t* rowp = base + (int64_t) cell * stride;
+            const uint4 v = __ldg(reinterpret_cast<const uint4*>(rowp + (int64_t) h * HD + 16 * c16));
+            cd[slot] = v;
+            sc[slot] = __ldg(reinterpret_cast<const __half*>(rowp + (int64_t) n_kv * HD + (int64_t) h * kScBytes) +
+                             (c16 >> 2));
+        }
+    };
+    const auto decode_into = [&](__half* dst, const uint4 (&cd)[kSlots], const __half (&sc)[kSlots]) {
+#pragma unroll
+        for (int slot = 0; slot < kSlots; ++slot) {
+            const int ci = tid + slot * kThr;
+            if (ci >= kChunks) continue;
+            const int part = ci / (kKeys * 8), rem = ci - part * kKeys * 8;
+            const int r = rem >> 3, c16 = rem & 7;
+            const __half2 sc2 = __half2(sc[slot], sc[slot]);
+            const __half2 bias = __half2(__ushort_as_half(0x6480), __ushort_as_half(0x6480));
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const unsigned w0 = (u == 0 ? cd[slot].x : cd[slot].z) ^ 0x80808080u;
+                const unsigned w1 = (u == 0 ? cd[slot].y : cd[slot].w) ^ 0x80808080u;
+                unsigned q[4];
+                q[0] = __byte_perm(w0, 0x64646464u, 0x5140);
+                q[1] = __byte_perm(w0, 0x64646464u, 0x7362);
+                q[2] = __byte_perm(w1, 0x64646464u, 0x5140);
+                q[3] = __byte_perm(w1, 0x64646464u, 0x7362);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const __half2 v = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&q[k]), bias), sc2);
+                    q[k] = *reinterpret_cast<const unsigned*>(&v);
+                }
+                *reinterpret_cast<uint4*>(dst + part * kKeys * HD + sw<kKeys>(r, 16 * c16 + 8 * u)) =
+                    make_uint4(q[0], q[1], q[2], q[3]);
+            }
+        }
+    };
 
     auto flush_merge = [&](bool first_flush, bool final_flush) {
 #pragma unroll
@@ -548,22 +606,15 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlks)
         }
     };
 
+    uint4 cd[kSlots];
+    __half sc[kSlots];
+    issue(0, cd, sc);
+    decode_into(stage, cd, sc);
+    __syncthreads();
     bool flushed_once = false;
-    load_raw_i8<kKeys, kWarps>(raw0, a.kv, n_kv, h, 0, cap, a.valid_cells, tid);
-    cp_commit();
     for (int i = 0; i < ntiles; ++i) {
-        const int cur = i & 1;
-        if (i + 1 < ntiles) {
-            load_raw_i8<kKeys, kWarps>(raw0 + (cur ^ 1) * C::kRawI8Stage, a.kv, n_kv, h, (i + 1) * kKeys,
-                                       cap, a.valid_cells, tid);
-            cp_commit();
-            cp_wait<1>();
-        } else {
-            cp_wait<0>();
-        }
-        __syncthreads();
-        decode_raw_i8<kKeys, kWarps>(raw0 + cur * C::kRawI8Stage, st, tid);
-        __syncthreads();
+        if (i + 1 < ntiles) issue(i + 1, cd, sc);
+        const __half* st = stage + (i & 1) * kStageH;
         if (wp < active) {
             float s[NK][4] = {};
             // 2x-rate FP16-accumulate QK MMA flushed to FP32 every 32 dimensions.
@@ -587,7 +638,6 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlks)
                 }
             }
             const int tile_lo = i * kKeys, tile_hi = tile_lo + kKeys - 1;
-            float p[2][NK][2];
             float corr_e[2];
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
@@ -614,8 +664,8 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlks)
                 for (int nt = 0; nt < NK; ++nt) {
                     const float p0 = s[nt][2 * e] == -INFINITY ? 0.f : ex2(s[nt][2 * e] - mn);
                     const float p1 = s[nt][2 * e + 1] == -INFINITY ? 0.f : ex2(s[nt][2 * e + 1] - mn);
-                    p[e][nt][0] = p0;
-                    p[e][nt][1] = p1;
+                    s[nt][2 * e] = p0;
+                    s[nt][2 * e + 1] = p1;
                     sum += p0 + p1;
                 }
                 l_w[e] = l_w[e] * corr + sum;
@@ -633,8 +683,8 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlks)
 #pragma unroll
             for (int kb = 0; kb < kKeys / 16; ++kb) {
                 const unsigned pa[4] = {
-                    h2(p[0][2 * kb][0], p[0][2 * kb][1]), h2(p[1][2 * kb][0], p[1][2 * kb][1]),
-                    h2(p[0][2 * kb + 1][0], p[0][2 * kb + 1][1]), h2(p[1][2 * kb + 1][0], p[1][2 * kb + 1][1])};
+                    h2(s[2 * kb][0], s[2 * kb][1]), h2(s[2 * kb][2], s[2 * kb][3]),
+                    h2(s[2 * kb + 1][0], s[2 * kb + 1][1]), h2(s[2 * kb + 1][2], s[2 * kb + 1][3])};
 #pragma unroll
                 for (int dt = 0; dt < NT; dt += 2) {
                     unsigned b0, b1, b2, b3;
@@ -652,6 +702,7 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlks)
                 flushed_once = true;
             }
         }
+        if (i + 1 < ntiles) decode_into(stage + ((i + 1) & 1) * kStageH, cd, sc);
         __syncthreads();
     }
     if (wp < active) flush_merge(!flushed_once, true);
@@ -660,7 +711,8 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlks)
 template <int kKeys, int kWarps, int kFlushTiles, int kMinBlks = 2>
 void launch_i8_chunked(PromptArgs a, int rows, int G, cudaStream_t st) {
     using C = Cfg<(int) KvType::I8, kKeys, 2>;
-    static_assert(C::smem() * kMinBlks <= 100 * 1024, "smem budget");
+    static constexpr size_t kSmem = (size_t) 2 * C::kStage;
+    static_assert(kSmem * kMinBlks <= 100 * 1024, "smem budget");
     SegKv& kv = a.kv;
     const int64_t cb = kv_cell_bytes(KvType::I8, a.sh.n_kv, HD);
     if (kv.cs == 0) kv.cs = cb;
@@ -668,8 +720,8 @@ void launch_i8_chunked(PromptArgs a, int rows, int G, cudaStream_t st) {
     a.valid_cells = (int) std::min<int64_t>(kv.cap, a.pos0 + rows);
     const dim3 grid((unsigned) shape<kWarps>(a, rows, G));
     const auto kernel = attn_prompt_i8_chunked_kernel<kKeys, kWarps, kFlushTiles, kMinBlks>;
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
-    bk::launch_pdl(kernel, grid, dim3(kWarps * 32), C::smem(), st, a, rows);
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmem);
+    bk::launch_pdl(kernel, grid, dim3(kWarps * 32), kSmem, st, a, rows);
 }
 
 template <int KF, int kKeys, int kStages, int kWarps = kConsumers, int kMinBlks = 1>
@@ -706,7 +758,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     } else if (p.kv_type == KvType::I8) {
         if ((16 * 8) % G == 0 && rows >= 512) {
             if (p.sh.window == 0 && p.pos0 + rows >= 4096) {
-                if ((16 * 16) % G == 0) launch_i8_chunked<32, 16, 32, 1>(a, rows, G, st);
+                if ((16 * 16) % G == 0) launch_i8_chunked<32, 16, 128, 1>(a, rows, G, st);
                 else launch_i8_chunked<32, 8, 32, 2>(a, rows, G, st);
             } else launch<I8, 32, 2, 8, 2>(a, rows, G, st);
         } else launch<I8, 96, 2>(a, rows, G, st);
@@ -1497,3 +1549,4 @@ void q4u_prompt_gemm_swiglu(const void* w, int64_t total_rows, int64_t K, int64_
 }
 
 }  // namespace basalt::models::museglimmer
+
