@@ -216,6 +216,31 @@ ids_d2h_signal_kernel(const int32_t* __restrict__ ids, int n, int32_t* __restric
     }
 }
 
+__global__ void __launch_bounds__(1024)
+pick_prob_signal_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ pick,
+                        int32_t* __restrict__ h_pick, float* __restrict__ h_prob, uint32_t* __restrict__ h_flag,
+                        uint32_t* __restrict__ d_seq) {
+    __shared__ float part[32];
+    const int tok = pick[0];
+    const float m = logits[tok];
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += __expf(logits[i] - m);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.f;
+        for (int w = 0; w < 32; ++w) tot += part[w];
+        h_pick[0] = tok;
+        h_prob[0] = 1.f / tot;
+        __threadfence_system();
+        const uint32_t next = *d_seq + 1u;
+        *d_seq = next;
+        *reinterpret_cast<volatile uint32_t*>(h_flag) = next;
+    }
+}
+
 __global__ void __launch_bounds__(1)
 pick_d2h_signal_kernel(const int32_t* __restrict__ pick, int32_t* __restrict__ h_pick,
                        uint32_t* __restrict__ h_flag, uint32_t* __restrict__ d_seq) {
@@ -302,6 +327,13 @@ void moe_d2h_signal(const int32_t* ids, const float* rw, const float* lat, int n
     moe_d2h_signal_kernel<<<1, kThreads, 0, as_stream(stream)>>>(ids, rw, lat, np, lat_floats, h_ids_dev, h_rw_dev,
                                                                   h_lat_dev, h_flag_dev, d_seq);
     finish("moe_d2h_signal", stream);
+}
+
+void pick_prob_d2h_signal(const float* logits, int n_vocab, const int32_t* pick, int32_t* h_pick_dev, float* h_prob_dev,
+                          uint32_t* h_flag_dev, uint32_t* d_seq, void* stream) {
+    pick_prob_signal_kernel<<<1, 1024, 0, as_stream(stream)>>>(logits, n_vocab, pick, h_pick_dev, h_prob_dev, h_flag_dev,
+                                                              d_seq);
+    finish("pick_prob_d2h_signal", stream);
 }
 
 void pick_d2h_signal(const int32_t* pick, int32_t* h_pick_dev, uint32_t* h_flag_dev, uint32_t* d_seq, void* stream) {

@@ -28,6 +28,7 @@ processes up to 8 tokens per block, bit-exact to the 4-token path), `rms_norm_ro
 | `bf16_linear` | linear.cu | x `[T,K]` fp32, w `[N,K]` BF16 | `128x128x32` 2-stage double-buffered `cp.async.cg` + `ldmatrix` + BF16 TC `mma.m16n8k16`. |
 | `experts_groups` | experts.cu | 512 experts, 768->4096->768, MXFP4 | 3-stage `cp.async.cg` + FP16 TC `mma.m16n8k16` (128 K/stage, coalesced 4B scale loads, 2-way ILP); `experts_groups_wide` (32 pairs/group, pre-converted fp16 `x16`, bf16 `y16`) serves prompt parts; `experts_combine_bf16` / `experts_combine_hybrid_bf16_map` combine GPU slots with compact per-token CPU partial sums. |
 | `gather_rows_flat` | glue.cu | rows `[M][width]` | Device gather of compact CPU token rows for the prompt-part CPU expert path. |
+| `pick_prob_d2h_signal` | glue.cu | vocab logits + greedy pick | One-block softmax probability of the MTP draft pick, copied to mapped host memory with the pick flag (draft-policy confidence). |
 | `CpuExpertPool` | cpu_experts.cpp | planar MXFP4 blobs in host RAM | AVX2+FMA `_mm_shuffle_epi8` LUT, 2-row unrolled `NT=1` path, ReLU<=0 `tanh` skip, lock-free 16-slot epoch-ring thread pool; prompt parts pass compact token sets (`n_tokens = M`, `tok` remapped). |
 
 ## Parity tests & microbenches

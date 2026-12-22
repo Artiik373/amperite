@@ -32,6 +32,8 @@ packs (such as `mistral5` MC-MXFP4-Q8_0 GGUFs), dense matrices stay in native Q8
   key's `s`; V becomes `code * s` in fp32 (exact) for `P*V`. Against its CPU reference the kernel is within fp32
   rounding; the format's own error against the bf16 cache is checked by rms in `kernels_parity.cpp`.
 - Router: sigmoid score, bias in score space, weights sum-normalised times 3.16.
+- Draft confidence: the MTP head's greedy pick probability is `1 / sum_v exp(logit_v - logit_pick)` (approximate
+  `__expf` in one block); it only drives draft policy/verification choices and never changes main-model logits.
 - Logits are fp32.
 
 ## Forward

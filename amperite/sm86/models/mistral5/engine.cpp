@@ -63,6 +63,7 @@ constexpr int kAdaptSteadySwaps = 16;   ///< lower steady-state rate to avoid DR
 constexpr float kAdaptMinHot = 1.2f;    ///< promote only experts hit in more than one recent window
 constexpr float kAdaptColdRatio = 1.5f; ///< hot heat must exceed this times the coldest resident's
 constexpr float kAdaptColdBias = 0.8f;  ///< plus this absolute margin
+constexpr float kAdaptMtpMinHot = 0.6f; ///< MTP draft gets one call per window, so its heat grows slower
 constexpr int kPrefillRefillSwaps = 256;  ///< max cold->hot swaps right after a prompt part
 constexpr int kBounceBlobs = 64;        ///< pinned bounce slots (>= max(2 * kStageHalf, kAdaptWarmupSwaps))
 constexpr int kPartAuto = 16384;        ///< rows of one prompt part with --prefill auto (fits 16K prompts in 1 part)
@@ -302,6 +303,7 @@ struct Engine::Impl {
     std::vector<uint32_t> h_moe_seq;
     struct alignas(64) MappedPickSlot {
         int32_t tok;
+        float prob;
         uint32_t flag;
     };
     MappedPickSlot* mapped_pick_h = nullptr;
@@ -616,6 +618,7 @@ struct Engine::Impl {
     float *dh = nullptr, *cat = nullptr, *mtp_logit = nullptr;
     int32_t draft_ids[kMaxWindow] = {};
     float draft_conf[kMaxWindow] = {};
+    float mtp_pick_prob = 0.f;
 
     WideDims wd;
     GdpDims gd;
@@ -2051,7 +2054,7 @@ void Engine::Impl::adapt_vram_slots(bool warmup) {
         const float h_val = ema_heat[id];
         if (eb == mtp_eb) {
             if (resident[id]) mtp_colds.push_back({h_val, (int) id});
-            else if (h_val > 0.35f && (!arena_mode || arena_slot[id] >= 0)) mtp_hots.push_back({h_val, (int) id});
+            else if (h_val > kAdaptMtpMinHot && (!arena_mode || arena_slot[id] >= 0)) mtp_hots.push_back({h_val, (int) id});
             continue;
         }
         if (resident[id]) colds.push_back({h_val, (int) id});
@@ -2077,11 +2080,25 @@ void Engine::Impl::adapt_vram_slots(bool warmup) {
         int cold_slot;
     };
     std::vector<Swap> swaps;
-    swaps.reserve((size_t) cap);
+    const int mtp_cap = warmup ? 8 : 4;
+    swaps.reserve((size_t) cap + (size_t) mtp_cap);
+    // Intra-block MTP cold->hot swaps first (never alters trunk or MTP slot counts).
+    if (have_mtp) {
+        std::sort(mtp_hots.begin(), mtp_hots.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::sort(mtp_colds.begin(), mtp_colds.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        const size_t lim = std::min({(size_t) mtp_cap, mtp_hots.size(), mtp_colds.size()});
+        for (size_t i = 0; i < lim; ++i) {
+            if (mtp_hots[i].first <= mtp_colds[i].first * kAdaptColdRatio + kAdaptColdBias - 0.10f) break;
+            const int cid = mtp_colds[i].second;
+            if (arena_mode && arena_slot[(size_t) cid] < 0 && slot_of_exp[(size_t) cid] >= n_slots - lend_n) continue;
+            swaps.push_back({mtp_hots[i].second, cid, slot_of_exp[(size_t) cid]});
+        }
+    }
+    const size_t n_mtp_swaps = swaps.size();
     std::vector<int> sim_cnt = block_res_cnt;
     std::vector<uint8_t> cold_used((size_t) k_cold, 0);
     int c_hint = 0;
-    for (int hi = 0; hi < k_hot && (int) swaps.size() < cap; ++hi) {
+    for (int hi = 0; hi < k_hot && (int) (swaps.size() - n_mtp_swaps) < cap; ++hi) {
         const float hv = hots[hi].first;
         const int hid = hots[hi].second;
         const int hl = hid / kExperts;
@@ -2108,19 +2125,6 @@ void Engine::Impl::adapt_vram_slots(bool warmup) {
             ++sim_cnt[hl];
         }
         swaps.push_back({hid, cid, slot_of_exp[(size_t) cid]});
-    }
-    // Intra-block MTP cold->hot swaps (never alters trunk or MTP slot counts).
-    if (have_mtp && (int) swaps.size() < cap) {
-        std::sort(mtp_hots.begin(), mtp_hots.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        std::sort(mtp_colds.begin(), mtp_colds.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        const int mtp_cap = std::min(4, cap - (int) swaps.size());
-        const size_t lim = std::min({(size_t) mtp_cap, mtp_hots.size(), mtp_colds.size()});
-        for (size_t i = 0; i < lim; ++i) {
-            if (mtp_hots[i].first <= mtp_colds[i].first * kAdaptColdRatio + kAdaptColdBias - 0.10f) break;
-            const int cid = mtp_colds[i].second;
-            if (arena_mode && arena_slot[(size_t) cid] < 0 && slot_of_exp[(size_t) cid] >= n_slots - lend_n) continue;
-            swaps.push_back({mtp_hots[i].second, cid, slot_of_exp[(size_t) cid]});
-        }
     }
     if (swaps.empty()) return;
 
@@ -3614,7 +3618,8 @@ void Engine::Impl::build_mtp_graphs(int n, bool from_dh) {
         sp.greedy = true;
         sp.temperature = 0.f;
         K::sample_tokens(mtp_logit, 1, g.vocab, nullptr, 0, sp, pick, st);
-        pick_d2h_signal(pick, &mapped_pick_d->tok, &mapped_pick_d->flag, d_pick_seq, st);
+        pick_prob_d2h_signal(mtp_logit, g.vocab, pick, &mapped_pick_d->tok, &mapped_pick_d->prob, &mapped_pick_d->flag,
+                             d_pick_seq, st);
     });
     mg.built = true;
 }
@@ -3637,6 +3642,7 @@ bool Engine::Impl::mtp_feed(const int32_t* next_tok, const float* hidden, int n,
             std::atomic_ref<uint32_t> flag_ref(mapped_pick_h->flag);
             while (flag_ref.load(std::memory_order_acquire) < want) cpu_pause_hint();
             pin_pick[0] = mapped_pick_h->tok;
+            mtp_pick_prob = mapped_pick_h->prob;
             return true;
         }
         gather_embed(next_tok, n);
@@ -3709,13 +3715,15 @@ bool Engine::draft_begin(int32_t anchor, int64_t pos, int n, std::string& err) {
     const auto td0 = D.prof_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!D.mtp_catch_up(anchor, pos, true, err)) return false;
     int32_t tok = D.pin_pick[0];
+    float prob = D.mtp_pick_prob;
     for (int j = 0; j < n; ++j) {
         D.draft_ids[j] = tok;
-        D.draft_conf[j] = 0.5f;
+        D.draft_conf[j] = prob;
         D.pending_drafts = j + 1;
         if (j + 1 == n) break;
         if (!D.mtp_feed(&tok, D.dh, 1, pos + j, true, err)) return false;
         tok = D.pin_pick[0];
+        prob = D.mtp_pick_prob;
     }
     if (D.prof_on) {
         D.prof_draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();

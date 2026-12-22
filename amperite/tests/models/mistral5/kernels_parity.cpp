@@ -194,6 +194,33 @@ void test_wide(Timer& tm) {
         for (size_t i = 0; i < b16b.size(); ++i) b16f[i] = bits_f32((uint32_t) b16b[i] << 16);
         expect("wide_broadcast_b16 matches float", same_bits(b16f, sb.down()));
     }
+    {
+        const int V = 4096;
+        std::vector<float> lg(V);
+        int best_i = 0;
+        for (int i = 0; i < V; ++i) {
+            lg[i] = std::sin((float) i * 0.37f) * 2.f;
+            if (lg[i] > lg[best_i]) best_i = i;
+        }
+        std::vector<int32_t> pick = {best_i};
+        Dev<float> dlg, hprob(1);
+        Dev<int32_t> dpick, htok(1);
+        Dev<uint32_t> hflag(1), dseq(1);
+        dlg.up(lg);
+        dpick.up(pick);
+        std::vector<uint32_t> z(1, 0);
+        hflag.up(z);
+        dseq.up(z);
+        pick_prob_d2h_signal(dlg.p, V, dpick.p, htok.p, hprob.p, hflag.p, dseq.p, nullptr);
+        double sum = 0.0;
+        for (float v : lg) sum += std::exp((double) v - (double) lg[best_i]);
+        const double wantp = 1.0 / sum;
+        const double gotp = hprob.down()[0];
+        expect("pick_prob_d2h_signal token", htok.down()[0] == best_i && hflag.down()[0] == 1u && dseq.down()[0] == 1u);
+        const double rel = std::fabs(gotp - wantp) / wantp;
+        std::printf("%-34s rel %.3e (tol 1.0e-3)  %s\n", "pick_prob_d2h_signal prob", rel, rel <= 1e-3 ? "ok" : "FAIL");
+        if (rel > 1e-3) ++g_fail;
+    }
 
     // timing: a decode window of 16 rows and a prompt chunk of 512
     for (int rows : {16, 512}) {

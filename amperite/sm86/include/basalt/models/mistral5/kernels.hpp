@@ -261,6 +261,9 @@ void moe_d2h_signal(const int32_t* ids, const float* rw, const float* lat, int n
 
 /// Copy one sampled token id to mapped host memory and publish incremented d_seq to h_flag_dev with system fence.
 void pick_d2h_signal(const int32_t* pick, int32_t* h_pick_dev, uint32_t* h_flag_dev, uint32_t* d_seq, void* stream);
+/// The greedy pick and its softmax probability from `logits[0..n_vocab)`, copied to mapped host memory with the flag.
+void pick_prob_d2h_signal(const float* logits, int n_vocab, const int32_t* pick, int32_t* h_pick_dev, float* h_prob_dev,
+                          uint32_t* h_flag_dev, uint32_t* d_seq, void* stream);
 
 /// Copy n routing ids to mapped host memory and publish incremented d_seq to h_flag_dev with system fence.
 void ids_d2h_signal(const int32_t* ids, int n, int32_t* h_ids_dev, uint32_t* h_flag_dev, uint32_t* d_seq, void* stream);

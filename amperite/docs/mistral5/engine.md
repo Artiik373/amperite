@@ -29,7 +29,8 @@ projection executes in a single GEMV launch; at `n > 1`, Q8_0 uses segmented MMV
   the float stream path).
 - **Adaptive VRAM cache**: tracks host EMA pick counts and promotes hot offloaded experts into coldest VRAM slots after
   warm-up (warm-up: up to 24 swaps per decode window for the first 64 steps; steady: up to 16 swaps per window unless
-  `--adapt-every N` sets the interval). `--adapt-decay F` scales the counts. A promoted expert is published when its
+  `--adapt-every N` sets the interval). The MTP block gets its own intra-block swap budget first (8 warm-up / 4 steady)
+  so the drafter's hot experts are promoted even when trunk swaps fill the round. `--adapt-decay F` scales the counts. A promoted expert is published when its
   H2D finishes; evicted experts are copied GPU-to-host through a staging VRAM slot asynchronously, so every
   non-resident expert stays RAM-backed and prompt-lent tail slots never fall back to the file. `--expert-profile` /
   `--expert-profile-save` seed and export rankings.

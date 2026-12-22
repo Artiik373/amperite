@@ -34,6 +34,13 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
 
 ### Implemented (recent)
 
+- Speculative-depth sweep (96 tokens, `--spec N` on the required flags): `spec 2` `verify 27.2 ms + draft 2.9 ms`
+  (`1.58 tok/window`), `spec 3` `34.2 + 6.1` (`1.79`), `spec 4` `38.6 + 8.9` (`1.86`), `spec 5` `48.2 + 12.0`
+  (`1.86`), `spec 8` `62.0 + 21.6` (`1.86`). Per-position acceptance was `34/51`, `8/51`, `2/51`, `0/51...`; extra
+  draft tokens add MoE expert verification work almost linearly, so fixed windows deeper than 1 draft lose throughput.
+  Added real MTP head confidence (`pick_prob_d2h_signal`; previously fixed `0.5`) for serve's draft policy and gave
+  the MTP block independent adaptive swap budget (`8/4` per window), cutting draft time `3.15 -> 2.56 ms` at spec2
+  (`8.87 -> 8.43 ms` for 3 drafts at spec4) with identical greedy output.
 - RAM-backed adaptive cache: evicted resident experts are staged GPU-to-host asynchronously into the promoted expert's
   host arena slot, commit is two-phase and non-blocking, warm-up cap 24 / steady cap 16, minimum hot heat 1.2, and
   prompt refill is capped at 256 experts. With `--spec 2 --max-new 512` on the required flags: verify `20.9 ms/window`
