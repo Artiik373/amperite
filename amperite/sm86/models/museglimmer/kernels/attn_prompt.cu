@@ -478,12 +478,15 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlks)
     const int last = top - 1 - j * per, first = max(0, top - (j + 1) * per);
     const int P = last - first + 1;
     const int active = (P * G + 15) / 16;
+    const int W = a.sh.window;
     const int kmax = (int) a.pos0 + last;
-    const int ntiles = kmax / kKeys + 1;
-    const int cap = (int) a.kv.cap, kbase = 0;
+    const int kmin = W > 0 ? max(0, (int) a.pos0 + first - W + 1) : 0;
+    const int t0 = kmin / kKeys;
+    const int ntiles = kmax / kKeys - t0 + 1;
+    const int cap = (int) a.kv.cap, kbase = kmin - kmin % cap;
     __half* const stage = reinterpret_cast<__half*>(sm);
 
-    int rhi[2] = {};
+    int rlo[2] = {}, rhi[2] = {};
     unsigned qf[KS][4];
     unsigned o16[NT][2];
     float m_w[2] = {-INFINITY, -INFINITY}, l_w[2] = {0.f, 0.f};
@@ -495,7 +498,9 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlks)
             const bool ok = rr < P * G;
             const int rrow = ok ? first + rr % P : last;
             const int rhead = h * G + (ok ? rr / P : 0);
-            rhi[e] = (int) a.pos0 + rrow;
+            const int p = (int) a.pos0 + rrow;
+            rhi[e] = p;
+            rlo[e] = W > 0 ? max(0, p - W + 1) : 0;
 #pragma unroll
             for (int ks = 0; ks < KS; ++ks) {
                 const float2 v0 = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow * n_head + rhead) * HD + ks * 16 + 2 * t);
@@ -608,12 +613,12 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlks)
 
     uint4 cd[kSlots];
     __half sc[kSlots];
-    issue(0, cd, sc);
+    issue(t0, cd, sc);
     decode_into(stage, cd, sc);
     __syncthreads();
     bool flushed_once = false;
     for (int i = 0; i < ntiles; ++i) {
-        if (i + 1 < ntiles) issue(i + 1, cd, sc);
+        if (i + 1 < ntiles) issue(t0 + i + 1, cd, sc);
         const __half* st = stage + (i & 1) * kStageH;
         if (wp < active) {
             float s[NK][4] = {};
@@ -637,19 +642,19 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlks)
                     add_hacc(h1, s[2 * kb + 1]);
                 }
             }
-            const int tile_lo = i * kKeys, tile_hi = tile_lo + kKeys - 1;
+            const int tile_lo = (t0 + i) * kKeys, tile_hi = tile_lo + kKeys - 1;
             float corr_e[2];
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
-                const bool need_mask = tile_hi > rhi[e];
+                const bool need_mask = tile_hi > rhi[e] || tile_lo < rlo[e];
                 float mx = -INFINITY;
 #pragma unroll
                 for (int nt = 0; nt < NK; ++nt) {
                     float v0 = s[nt][2 * e] * kLog2e, v1 = s[nt][2 * e + 1] * kLog2e;
                     if (need_mask) {
                         const int k0 = tile_lo + nt * 8 + 2 * t;
-                        if (k0 > rhi[e]) v0 = -INFINITY;
-                        if (k0 + 1 > rhi[e]) v1 = -INFINITY;
+                        if (k0 < rlo[e] || k0 > rhi[e]) v0 = -INFINITY;
+                        if (k0 + 1 < rlo[e] || k0 + 1 > rhi[e]) v1 = -INFINITY;
                     }
                     s[nt][2 * e] = v0;
                     s[nt][2 * e + 1] = v1;
@@ -717,6 +722,8 @@ void launch_i8_chunked(PromptArgs a, int rows, int G, cudaStream_t st) {
     const int64_t cb = kv_cell_bytes(KvType::I8, a.sh.n_kv, HD);
     if (kv.cs == 0) kv.cs = cb;
     if (kv.vcs == 0) kv.vcs = cb;
+    if (a.sh.window > 0 && kv.cap % kKeys != 0)
+        throw std::runtime_error("museglimmer attn_prompt: a ring of part tiles (ring_cells)");
     a.valid_cells = (int) std::min<int64_t>(kv.cap, a.pos0 + rows);
     const dim3 grid((unsigned) shape<kWarps>(a, rows, G));
     const auto kernel = attn_prompt_i8_chunked_kernel<kKeys, kWarps, kFlushTiles, kMinBlks>;
@@ -757,10 +764,10 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         else launch<F16, 48, 2>(a, rows, G, st);
     } else if (p.kv_type == KvType::I8) {
         if ((16 * 8) % G == 0 && rows >= 512) {
-            if (p.sh.window == 0 && p.pos0 + rows >= 4096) {
-                if ((16 * 16) % G == 0) launch_i8_chunked<32, 16, 128, 1>(a, rows, G, st);
-                else launch_i8_chunked<32, 8, 32, 2>(a, rows, G, st);
-            } else launch<I8, 32, 2, 8, 2>(a, rows, G, st);
+            if ((16 * 16) % G == 0 && (p.sh.window > 0 || p.pos0 + rows >= 4096))
+                launch_i8_chunked<32, 16, 128, 1>(a, rows, G, st);
+            else
+                launch<I8, 32, 2, 8, 2>(a, rows, G, st);
         } else launch<I8, 96, 2>(a, rows, G, st);
     } else if (p.kv_type == KvType::N4) launch<N4, 32, 1>(a, rows, G, st);
     else launch<F8, 48, 1>(a, rows, G, st);
