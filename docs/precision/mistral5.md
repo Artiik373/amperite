@@ -67,7 +67,9 @@ Window invariance (one pass of `T` tokens equals narrower passes) is checked bit
   decode, a resident-vs-CPU placement change can flip a greedy tie through the two kernels' small order difference.
 - Prompt parts keep every non-resident expert RAM-backed: adaptive cache eviction copies the cold blob from its VRAM slot
   to the promoted expert's host arena slot through a staging slot, so the CPU path never reads the file mapping after
-  warm-up (the `resident experts:` line counts 0 mapped).
+  warm-up (the `resident experts:` line counts 0 mapped). Initial VRAM slots are filled by descending router bias per
+  block (unless `--expert-profile` ranks them); because resident (GPU) and offloaded (CPU) experts differ in summation
+  order, a different initial placement can flip a rare greedy tie as the adaptive cache can.
 
 ## Packs from a GGUF
 

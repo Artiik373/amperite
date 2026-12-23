@@ -166,6 +166,7 @@ struct BlockW {
     // latent MoE
     const uint16_t* gate_bf = nullptr;
     const float *gate_f = nullptr, *bias = nullptr, *routed_norm = nullptr;
+    std::vector<float> bias_host;        // router biases on the host: initial VRAM slot ranking
     MatW down, up, sw1, sw2;
     Conn shortcut;
     int expert_block = -1;
@@ -1162,6 +1163,12 @@ bool Engine::Impl::load_block(BlockW& b, std::string& err) {
             b.shortcut = {bf({a + "shortcut_moe_reader.read_logit"}), nullptr, nullptr,
                           bf({a + "shortcut_moe_pre_norm.weight"}, (uint64_t) H * 2)};
             if (!err.empty()) return false;
+            b.bias_host.resize(kExperts);
+            if (b.bias &&
+                cudaMemcpy(b.bias_host.data(), b.bias, (size_t) kExperts * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = "router bias readback failed";
+                return false;
+            }
             if (!take_mat({a + "routed_expert_down_proj.weight"}, g.latent, H, true, b.down, err)) return false;
             if (!take_mat({a + "routed_expert_up_proj.weight"}, H, g.latent, true, b.up, err)) return false;
             if (!take_mat({a + "shared_experts.w1.weight"}, g.shared_ffn, H, true, b.sw1, err)) return false;
@@ -1202,6 +1209,12 @@ bool Engine::Impl::load_mtp(std::string& err) {
     mtp.bias = fl({a + "router_biases"}, 0);
     mtp.routed_norm = fl({a + "routed_expert_norm.weight"}, (uint64_t) g.latent * 2);
     if (!err.empty()) return false;
+    mtp.bias_host.resize(kExperts);
+    if (mtp.bias &&
+        cudaMemcpy(mtp.bias_host.data(), mtp.bias, (size_t) kExperts * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        err = "router bias readback failed";
+        return false;
+    }
     if (!take_mat({a + "routed_expert_down_proj.weight"}, g.latent, H, true, mtp.down, err)) return false;
     if (!take_mat({a + "routed_expert_up_proj.weight"}, H, g.latent, true, mtp.up, err)) return false;
     if (!take_mat({a + "shared_experts.w1.weight"}, g.shared_ffn, H, true, mtp.sw1, err)) return false;
@@ -1409,9 +1422,36 @@ bool Engine::Impl::load_experts(std::string& err) {
         order.push_back(l * kExperts + e);
         seen[(size_t) order.back()] = 1;
     }
+    // Default placement ranks each block's experts by router bias (descending, id ties), keeping the slot counts spread
+    // evenly across blocks; with a profile, its entries stay first and the bias order fills the rest.
+    bool have_bias = true;
+    std::vector<std::vector<int>> bias_rank((size_t) n_eblocks);
+    for (int l = 0; l < n_eblocks; ++l) {
+        const std::vector<float>* bh = nullptr;
+        for (const BlockW& b : B)
+            if (b.expert_block == l) {
+                bh = &b.bias_host;
+                break;
+            }
+        if (has_mtp && l == mtp.expert_block) bh = &mtp.bias_host;
+        if (!bh || (int) bh->size() != kExperts) {
+            have_bias = false;
+            break;
+        }
+        bias_rank[(size_t) l].resize(kExperts);
+        for (int e = 0; e < kExperts; ++e) bias_rank[(size_t) l][(size_t) e] = e;
+        std::stable_sort(bias_rank[(size_t) l].begin(), bias_rank[(size_t) l].end(), [&](int x, int y) {
+            return (*bh)[(size_t) x] > (*bh)[(size_t) y];
+        });
+    }
     for (int e = 0; e < kExperts; ++e)
-        for (int l = 0; l < n_eblocks; ++l)
-            if (!seen[(size_t) l * kExperts + e]) order.push_back(l * kExperts + e);
+        for (int l = 0; l < n_eblocks; ++l) {
+            const int id = l * kExperts + (have_bias ? bias_rank[(size_t) l][(size_t) e] : e);
+            if (!seen[(size_t) id]) {
+                order.push_back(id);
+                seen[(size_t) id] = 1;
+            }
+        }
 
     tab_host.assign(total_exp, nullptr);
     resident.assign(total_exp, 0);

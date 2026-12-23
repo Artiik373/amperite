@@ -34,6 +34,14 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
 
 ### Implemented (recent)
 
+- Router-bias initial VRAM placement (per block, slots spread evenly, bias read to host at load): on a 329-window
+  routing trace the fixed initial set drops CPU jobs/window `302 -> 250`; with adaptive swaps, paired 96-token runs on
+  the required flags average `cpu=155.6 -> 140.5` jobs/window, `cpu_w=12.05 -> 10.92 ms`, `cpu_gap=10.69 -> 9.71 ms`,
+  and `verify=24.94 -> 23.83 ms/window` (`run=24.30 -> 23.38 ms`). At 512 tokens: `cpu=68.1 -> 62.6`,
+  `cpu_w=5.66 -> 4.83 ms`, `cpu_gap=4.90 -> 4.02 ms`; GPU phases dominate wall time and background GPU load moves
+  512-token `verify` by ~1 ms between runs (`18.77 -> 18.22` in one pair, `20.09 -> 20.72` in a later pair).
+  The cache swaps stay at baseline budgets (24 warm-up / 16 steady); larger caps lowered CPU jobs further but raised
+  swap traffic and slowed runs. A 14,856-token prefill check stays at 2,256 tok/s (6.58 s, one part).
 - Speculative-depth sweep (96 tokens, `--spec N` on the required flags): `spec 2` `verify 27.2 ms + draft 2.9 ms`
   (`1.58 tok/window`), `spec 3` `34.2 + 6.1` (`1.79`), `spec 4` `38.6 + 8.9` (`1.86`), `spec 5` `48.2 + 12.0`
   (`1.86`), `spec 8` `62.0 + 21.6` (`1.86`). Per-position acceptance was `34/51`, `8/51`, `2/51`, `0/51...`; extra

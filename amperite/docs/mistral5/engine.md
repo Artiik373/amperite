@@ -27,6 +27,9 @@ projection executes in a single GEMV launch; at `n > 1`, Q8_0 uses segmented MMV
   ring slots with prompt-lent cache slots); GPU pair outputs are bf16 `y_ws`, combined by `experts_combine_bf16` or
   `experts_combine_hybrid_bf16_map`, and the part's wide-residual streams live in bf16 (`wide_*_b16`, bit-identical to
   the float stream path).
+- **Initial VRAM placement**: with no `--expert-profile`, each block's experts are ranked by router bias (descending,
+  expert id on ties), interleaved across blocks so slot counts stay spread evenly (the MTP block included); a profile's
+  entries still rank first and bias order fills the rest. Router biases are read back to host memory at load.
 - **Adaptive VRAM cache**: tracks host EMA pick counts and promotes hot offloaded experts into coldest VRAM slots after
   warm-up (warm-up: up to 24 swaps per decode window for the first 64 steps; steady: up to 16 swaps per window unless
   `--adapt-every N` sets the interval). The MTP block gets its own intra-block swap budget first (8 warm-up / 4 steady)
