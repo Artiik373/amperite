@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <utility>
 
 namespace basalt::program {
 
@@ -186,21 +188,93 @@ uint64_t reclaim_of(const std::vector<GpuReclaim>& reclaim, int card) {
 
 namespace {
 
-// "3,1" as numbers, one per card; false when any is not a positive finite number or the count is not `n`.
-bool parse_shares(const std::string& text, size_t n, std::vector<double>& out) {
-    out.clear();
-    for (const std::string& w : split_commas(trim(text))) {
-        char* end = nullptr;
-        const double v = w.empty() ? 0.0 : std::strtod(w.c_str(), &end);
-        if (w.empty() || end != w.c_str() + w.size() || !(v > 0.0) || !std::isfinite(v)) return false;
-        out.push_back(v);
+// Scaling decimal weights to a common unit can exceed 64 bits. Long division keeps every digit, including
+// when two different splits would round to the same float. The empty string represents a zero remainder.
+std::pair<std::string, std::string> divide_digits(const std::string& n, const std::string& divisor) {
+    std::string quotient, rem;
+    for (char digit : n) {
+        if (!rem.empty() || digit != '0') rem += digit;
+        char q = '0';
+        while (rem.size() > divisor.size() || (rem.size() == divisor.size() && rem >= divisor)) {
+            int borrow = 0;
+            for (size_t i = 0; i < divisor.size() || borrow; ++i) {
+                char& d = rem[rem.size() - 1 - i];
+                const int sub = i < divisor.size() ? divisor[divisor.size() - 1 - i] - '0' : 0;
+                const int diff = d - '0' - sub - borrow;
+                borrow = diff < 0;
+                d = (char) ('0' + diff + 10 * borrow);
+            }
+            rem.erase(0, rem.find_first_not_of('0'));
+            ++q;
+        }
+        if (!quotient.empty() || q != '0') quotient += q;
     }
-    return out.size() == n;
+    return {quotient, rem};
 }
 
 std::string arch_name(const GpuCard& c) { return "sm_" + std::to_string(c.cc_major) + std::to_string(c.cc_minor); }
 
 }  // namespace
+
+GpuShares parse_gpu_shares(const std::string& text) {
+    auto weights = split_commas(text);
+    if (weights.size() < 2) return {};
+    // Represent each decimal as an integer times a power of ten. Check the range before expanding exponents.
+    std::vector<int> powers;
+    for (std::string& w : weights) {
+        char* end = nullptr;
+        const double v = std::strtod(w.c_str(), &end);
+        if (end != w.c_str() + w.size() || !(v > 0.0) || !std::isfinite(v)) return {};
+        if (w.front() == '+') w.erase(0, 1);
+        int power = 0;
+        const size_t e = w.find_first_of("eE");
+        if (e != std::string::npos) {
+            power = (int) std::strtol(w.c_str() + e + 1, nullptr, 10);
+            w.erase(e);
+        }
+        const size_t dot = w.find('.');
+        if (dot != std::string::npos) {
+            power -= (int) (w.size() - dot - 1);
+            w.erase(dot, 1);
+        }
+        w.erase(0, w.find_first_not_of('0'));
+        if (w.empty() || w.find_first_not_of("0123456789") != std::string::npos) return {};
+        powers.push_back(power);
+    }
+    const int unit = *std::min_element(powers.begin(), powers.end());
+    std::string gcd;
+    for (size_t i = 0; i < weights.size(); ++i) {
+        std::string& w = weights[i];
+        w.append((size_t) (powers[i] - unit), '0');
+        for (std::string r = w; !r.empty() && gcd != "1";) {
+            std::string next = divide_digits(gcd, r).second;
+            gcd = std::move(r);
+            r = std::move(next);
+        }
+    }
+    // Reduce before converting to double so equivalent spellings land on the same side of a layer cut.
+    GpuShares out;
+    size_t longest = 0;
+    for (std::string& w : weights) {
+        if (gcd != "1") w = divide_digits(w, gcd).first;
+        longest = std::max(longest, w.size());
+        if (!out.ratio.empty()) out.ratio += ',';
+        out.ratio += w;
+    }
+    // A reduced integer can exceed double's range. Scale all weights together to keep their sum finite.
+    constexpr size_t digits = std::numeric_limits<double>::digits10;
+    const std::string scale = longest > digits ? "e-" + std::to_string(longest - digits) : "";
+    double sum = 0;
+    for (const auto& w : weights) {
+        out.fractions.push_back(std::strtod((w + scale).c_str(), nullptr));
+        sum += out.fractions.back();
+    }
+    for (double& v : out.fractions) {
+        v /= sum;
+        if (v == 0) return {};
+    }
+    return out;
+}
 
 // A card of this build's compute capability, or of unknown capability (nothing to check against), runs any role.
 bool gpu_main_supported(const GpuCard& c) { return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor); }
@@ -275,13 +349,11 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         return refuse("gpu " + shown + " names " + std::to_string(count) + " cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
     c.mode = mode;
     if (!trim(share_text).empty()) {
-        std::vector<double> shares;
-        if (!parse_shares(share_text, count, shares))
+        auto shares = parse_gpu_shares(share_text);
+        if (shares.fractions.size() != count)
             return refuse("gpu-share \"" + trim(share_text) + "\": expected one positive number per card of gpu (" +
                           std::to_string(count) + " cards), like 3,1");
-        double sum = 0;
-        for (double v : shares) sum += v;
-        for (double v : shares) c.shares.push_back(v / sum);
+        c.shares = std::move(shares.fractions);
     }
     // the cards after the main one: every mode runs on this build's capability only
     for (size_t idx = 1; known && idx < count; ++idx) {

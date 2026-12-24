@@ -89,3 +89,20 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
 - Tool-call grammar and parser.
 - Running-state checkpoints and conversation cells (`running_state`, `save_cells`).
 - Multi-slot batching and `basalt-bench --kld` quality gate against a release reference.
+
+## Upstream v0.11 merge kernel wins (local merge, not pushed)
+
+- Shared router (`src/kernels/cuda/router.cu`): upstream v11's 3072-wide BF16 early-staging / formatted prompt
+  router kernels, 512-expert top-10 sigmoid selection and xreg stage kept beside Amperite's 8-token prompt path.
+  `router_logits_parity` and `router_geometry_test` pass (bitwise single/multi-token, 102,820 tokens checked).
+- Shared IQ/MXFP4 kernels (`amperite/sm86/kernels/cuda/iq_kernels*.cuh`, `mxfp4_*`): upstream v11's sparse
+  column-major MXFP4 down path, relu2 half-warp fused masks, sparse sector/down kernels and `kGu2MinBlocks`
+  launch bounds merged into the sm86 twins; `native_expert_parity --gateless/--mxfp4/--q8k-quant` and NVFP4
+  synthetic parity pass (bitwise/CPU-GPU parity lines above updated on the merged build).
+- `gdn_prompt` twin ported upstream v11 generation-header support; `iq_kernels`/`i8_gemm` twins follow upstream
+  header API additions (slice `act_scales`; `--q8k` unchanged). CPU pool + native expert merged upstream
+  sector/sparse-down additions beside Amperite MS/FITQ/Q4_U paths; all Mistral5 kernel/geometry/CPU-expert tests pass.
+- Suffix drafter twin ported upstream `propose_series`/`lookup_rows` series verification; `suffix_shadow_burst_test`
+  passes. Blackwell-only block-scaled MMA paths (Muse STQ MXFP8 prompt / MXFP4 dense, sm90+ cluster/TMA paired
+  window gemm, qwen4 tensor TP2) are not active in this sm86 build; Amperite model/kernel forks for qwen4exp and
+  museglimmer stay on their existing sm86 implementations.

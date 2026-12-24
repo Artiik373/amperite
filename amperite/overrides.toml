@@ -965,3 +965,23 @@ ported_from = "cad2bacd"
 path = "src/models/museglimmer/session_forward.cpp"
 kind = "patch"
 ported_from = "cad2bacd"
+
+[[file]]
+path = "include/basalt/platform/memory.hpp"
+kind = "patch"
+ported_from = "14a54d72"
+
+[[file]]
+path = "include/basalt/kernels/cpu/native_expert.hpp"
+kind = "patch"
+ported_from = "14a54d72"
+
+[[file]]
+path = "src/kernels/cuda/router.cu"
+kind = "patch"
+ported_from = "14a54d72"
+
+[[file]]
+path = "include/basalt/kernels/kv_fp4.cuh"
+kind = "patch"
+ported_from = "14a54d72"

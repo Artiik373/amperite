@@ -30,6 +30,10 @@ This build (sm_86) refuses a pack with a `dense_i8` or `hc_fp8` section: their p
 need bulk tensor copies (sm_90+). On Ampere, stop after step 2, or run step 4 with `--head-i8` and `--drafter` only, on
 `BASE.basalt`, and skip steps 3 and 5.
 
+To omit the checkpoint’s embedded MTP drafter, add `--no-checkpoint-mtp` to the standalone conversion in step 2.
+The pack’s `meta.sources` omits a separate draft-only file such as `draft.safetensors` and keeps any model shard
+that also supplies target weights.
+
 Without `--expert-stats` the experts are rounded without calibration data (per 16 values the UE4M3 scale of least squared error);
 `--expert-device cpu` (the default) runs the same rule on the CPU workers, much slower with error feedback. The pack records the
 rule in `meta.checkpoint.experts.repack`.

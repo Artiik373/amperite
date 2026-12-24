@@ -53,7 +53,8 @@ uint64_t Encoder::weights_bytes() const { return d_->enc.weights_bytes(); }
 
 bool Encoder::encode(const uint8_t* data, size_t bytes, const float* brk, const float* end, std::vector<float>& rows,
                      int& n_rows, std::string& err) {
-    return d_->enc.encode(data, bytes, brk, end, rows, n_rows, err);
+    int w = 0, h = 0;
+    return d_->enc.encode(data, bytes, brk, end, rows, n_rows, w, h, err);
 }
 
 }  // namespace basalt::m5image

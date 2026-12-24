@@ -22,6 +22,8 @@ foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
   endif()
 endforeach()
 set(BASALT_CUDA_CC 86)
+# Architecture-specific kernels build for the one supported architecture (sm_86 has no `a` variant).
+set(BASALT_CUDA_ARCH_A ${BASALT_CUDA_CC})
 add_compile_definitions(BASALT_CUDA_CC=${BASALT_CUDA_CC})
 # CMake's finder looks in lib/x64 on Windows (3.31), and CUDA's windows-arm64 packages lay their import libraries in
 # lib/arm64 beside it, so name the directory when the toolkit has one. A caller that named it is left alone.

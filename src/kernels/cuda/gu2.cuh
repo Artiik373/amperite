@@ -423,13 +423,16 @@ template<int TG> inline constexpr bool kGu2 = TG == 16 || TG == 17 || TG == 18 |
 // the grid formats and Q2_0 (the grouped launch and the peer kernel's Q2_0 build)
 template<int TG> inline constexpr bool kGu2Q2 = kGu2<TG> || TG == 42;
 constexpr int GU2_ROWS = 16;   // rows per block: two a warp
-// three blocks an SM at 5120-value rows, where a format's decode fits the 80 registers that leaves (IQ2_S's and
-// IQ3_S's would spill); the 2560-value rows as they were
-template<int TG, int KC> inline constexpr int kGu2MinBlocks = KC == 160 && TG != 21 && TG != 22 ? 3 : 1;
+// At 5120 values, IQ2_XXS fits four blocks per SM at 64 registers
+// without spilling. The other formats need more registers, especially
+// IQ2_S and IQ3_S. Leave the shorter 2560-value rows unchanged.
+template<int TG, int TU, int KC>
+inline constexpr int kGu2MinBlocks = KC != 160 || TG == 21 || TG == 22 ? 1
+                                    : TG == 16 && TU == 16 ? 4 : 3;
 
 // native_gu_multi_kernel's rows, GU2_ROWS a block; the same group stride.  TU: the up rows' type; KC: calls a row.
 template<int TG, int TU = TG, int KC = 80>
-__global__ void __launch_bounds__(256, kGu2MinBlocks<TG, KC>)
+__global__ void __launch_bounds__(256, kGu2MinBlocks<TG, TU, KC>)
 native_gu2_kernel(const unsigned long long* __restrict__ grp_ptr,
                   const int32_t* __restrict__ grp_start,
                   const int32_t* __restrict__ n_groups,
@@ -438,6 +441,7 @@ native_gu2_kernel(const unsigned long long* __restrict__ grp_ptr,
                   NativeExpertLayout L,
                   float* __restrict__ gate,
                   float* __restrict__ up) {
+    pdl_launch_dependents();   // the down kernel may start (it waits for this grid; a no-op on a build below sm_90)
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
     __shared__ alignas(16) uint32_t s_grid_buf[gu2::Fmt2<TG>::kGridWords];
@@ -459,3 +463,51 @@ __host__ __device__ inline bool gu2_usable(const NativeExpertLayout& L, int kc =
 // The layers whose gate and up rows differ in type, as (gate, up) pairs: the kernels are built for these mixes only.
 // UD-IQ1_S: IQ2_S gate with IQ2_XXS up.
 #define GU_MIX(X) X(22, 16)
+
+// ---------------------------------------------------------------- DEC_GU2=2: a programmatic chain
+// The SwiGLU pass and the down kernel launched as programmatic dependents (gate/up -> SwiGLU -> down), each grid
+// letting the next one launch as soon as all its blocks have started: a down block prefetches its weight rows into
+// L2 before it waits for the SwiGLU pass, so the down weights stream while the gate/up rows are still being read.
+// Before its wait a kernel reads only the plan (written before the gate/up kernel) and the weights.
+__device__ __forceinline__ void pdl_trigger() { pdl_launch_dependents(); }   // a no-op on a build below sm_90
+
+__device__ __forceinline__ void prefetch_l2(const uint8_t* p, int bytes, int tid) {
+    for (int o = tid * 128; o < bytes; o += 256 * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+}
+
+// swiglu_q8_1_entries_kernel's body after the wait
+__global__ void __launch_bounds__(256) swiglu_q8_1_entries_pdl_kernel(const float* __restrict__ gate,
+                                                                      const float* __restrict__ up,
+                                                                      const int32_t* __restrict__ grp_start,
+                                                                      const int32_t* __restrict__ n_groups, int n_ff,
+                                                                      block_q8_1* __restrict__ hq) {
+    pdl_trigger();
+    const long long lo = (long long) grp_start[0] * n_ff, hi = (long long) grp_start[*n_groups] * n_ff;
+    pdl_wait();
+    for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
+         i += (long long) gridDim.x * blockDim.x) {
+        const float g = gate[i];
+        const float h = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);
+        q8_1_store(h, hq, i);
+    }
+}
+
+template<unsigned Threads = 256, typename... KArgs, typename... Args>
+void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, size_t smem, cudaStream_t s, Args... args) {
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[0].val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = dim3(Threads);
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = s;
+    cfg.attrs = at;
+    cfg.numAttrs = 1;
+    (void) cudaLaunchKernelEx(&cfg, kernel, args...);   // an error stays for the caller's check
+}
+
+template<typename... KArgs, typename... Args>
+void launch_dependent(void (*kernel)(KArgs...), dim3 grid, cudaStream_t s, Args... args) {
+    launch_dependent_smem(kernel, grid, 0, s, args...);
+}

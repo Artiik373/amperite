@@ -52,7 +52,12 @@ struct NativeFmt {
     bool ms_mix = false;                ///< MS layer whose experts carry their own K (layout v9): each blob is a
                                         ///< kMsMixHead-byte head (byte 0 = K), then the payloads at that K; the other
                                         ///< fields describe the widest K, bytes the slot
+    bool down_sectors = false;          ///< resident MXFP4 down plane, after checked placement
     float relu2_cap = 0.f;              ///< > 0: no gate rows, h = relu(c tanh(u / c))^2 (native_fmt_gateless)
+    /// true: the down rows are MXFP4 in the column-major layout (mxfp4_permute_down_colmajor), for
+    /// mxfp4_512_sparse_down_rows from the FP32 h and not native_down_rows (which reads block rows); set by the owner of
+    /// the blobs after permuting them (AVX-512 only).
+    bool sparse_down = false;
 };
 
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for
