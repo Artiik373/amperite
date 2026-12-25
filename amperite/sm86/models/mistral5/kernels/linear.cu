@@ -1,5 +1,6 @@
-// y[t][n] = sum_k bf16(x[t][k]) * w[n][k] for a BF16 weight w [n_out][n_in]: the batched linear of the prompt path, on the
-// tensor cores with fp32 accumulation (128x128x32 double-buffered cp.async + ldmatrix).
+// y[t][ldy + n] = sum_k bf16(x[t][k]) * w[n][k] for a BF16 weight w [n_out][n_in]: the batched linear of the prompt
+// path, on the tensor cores with fp32 accumulation (128x128x32 double-buffered cp.async + ldmatrix). The strided form
+// writes a segment of a joined output at column offset y; ldy == n_out is the contiguous case.
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include <cuda_bf16.h>
@@ -47,7 +48,7 @@ __device__ __forceinline__ float bf16r_hw(float x) {
 // 128x128x32 tile, 8 warps (2x4 warp grid: each warp computes 64x32 = 4x4 m16n8 tiles), 2-stage double buffer.
 __global__ void __launch_bounds__(kThreads, 2)
 linear_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w, float* __restrict__ y, int n_tokens, int n_in,
-              int n_out, bool round_out) {
+              int n_out, int64_t ldy, bool round_out) {
     __shared__ __align__(16) uint16_t As[2][kBM][kBK + kPad];
     __shared__ __align__(16) uint16_t Bs[2][kBN][kBK + kPad];
 
@@ -136,31 +137,25 @@ linear_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w, float
                 const int n = n0 + wn + j * 8 + 2 * tq + (r & 1);
                 if (t < n_tokens && n < n_out) {
                     const float v = acc[i][j][r];
-                    y[(size_t) t * n_out + n] = round_out ? bf16r_hw(v) : v;
+                    y[(size_t) t * (size_t) ldy + n] = round_out ? bf16r_hw(v) : v;
                 }
             }
 }
 
 }  // namespace
 
-__global__ void __launch_bounds__(256) fp32_to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict__ out, int64_t n) {
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
-        out[i] = __bfloat16_as_ushort(__float2bfloat16_rn(x[i]));
-}
-
-void fp32_to_bf16(const float* x, uint16_t* out, int64_t n, void* stream) {
-    if (n <= 0) return;
-    const int64_t blocks = std::min<int64_t>((n + 255) / 256, 4096);
-    fp32_to_bf16_kernel<<<(unsigned) blocks, 256, 0, as_stream(stream)>>>(x, out, n);
-    finish("fp32_to_bf16", stream);
+void bf16_linear_strided(const float* x, const uint16_t* w, float* y, int n_tokens, int n_in, int n_out, int64_t ldy,
+                         bool round_out, void* stream) {
+    if (n_in % kBK != 0) throw std::runtime_error("mistral5 bf16_linear: n_in must be a multiple of 32");
+    if (ldy < n_out) throw std::runtime_error("mistral5 bf16_linear: ldy must be at least n_out");
+    if (n_tokens <= 0 || n_out <= 0) return;
+    const dim3 grid((n_out + kBN - 1) / kBN, (n_tokens + kBM - 1) / kBM);
+    linear_kernel<<<grid, kThreads, 0, as_stream(stream)>>>(x, w, y, n_tokens, n_in, n_out, ldy, round_out);
+    finish("bf16_linear", stream);
 }
 
 void bf16_linear(const float* x, const uint16_t* w, float* y, int n_tokens, int n_in, int n_out, bool round_out, void* stream) {
-    if (n_in % kBK != 0) throw std::runtime_error("mistral5 bf16_linear: n_in must be a multiple of 32");
-    if (n_tokens <= 0 || n_out <= 0) return;
-    const dim3 grid((n_out + kBN - 1) / kBN, (n_tokens + kBM - 1) / kBM);
-    linear_kernel<<<grid, kThreads, 0, as_stream(stream)>>>(x, w, y, n_tokens, n_in, n_out, round_out);
-    finish("bf16_linear", stream);
+    bf16_linear_strided(x, w, y, n_tokens, n_in, n_out, n_out, round_out, stream);
 }
 
 }  // namespace basalt::models::mistral5

@@ -11,7 +11,7 @@ set_tests_properties(mistral5_kernels_parity PROPERTIES SKIP_RETURN_CODE 77 TIME
 # Mistral 5 native-IQ experts and new kernels parity (pack parity runs when a pack path argument is given).
 add_executable(mistral5_iq_test ${_amp_tests}/models/mistral5/iq_test.cpp)
 target_include_directories(mistral5_iq_test PRIVATE ${AMPERITE_ROOT}/sm86/include ${CMAKE_SOURCE_DIR}/include ${_gpu_include_directories})
-target_link_libraries(mistral5_iq_test PRIVATE mistral5_kernels kernels kernels_cpu ${_gpu_runtime_target})
+target_link_libraries(mistral5_iq_test PRIVATE mistral5_kernels kernels kernels_cpu mmq ${_gpu_runtime_target})
 basalt_gpu_test(NAME mistral5_iq_test COMMAND mistral5_iq_test)
 set_tests_properties(mistral5_iq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 
@@ -19,6 +19,11 @@ set_tests_properties(mistral5_iq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
 add_executable(mistral5_geometry_test ${_amp_tests}/models/mistral5/geometry_test.cpp)
 target_include_directories(mistral5_geometry_test PRIVATE ${AMPERITE_ROOT}/sm86/include)
 basalt_cpu_test(NAME mistral5_geometry_test COMMAND mistral5_geometry_test)
+
+# compact per-expert slot/arena planning
+add_executable(mistral5_compact_memory_test ${_amp_tests}/models/mistral5/compact_memory_test.cpp)
+target_include_directories(mistral5_compact_memory_test PRIVATE ${AMPERITE_ROOT}/sm86/include)
+basalt_cpu_test(NAME mistral5_compact_memory_test COMMAND mistral5_compact_memory_test)
 
 # CPU AVX2 planar MXFP4 expert parity and microbench
 add_executable(mistral5_cpu_experts_test

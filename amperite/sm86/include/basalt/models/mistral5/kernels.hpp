@@ -111,8 +111,9 @@ void index_topk(const IndexDims& d, const uint8_t* q8, const float* wq, const ui
 /// y [T][n_out] = bf16(x [T][n_in]) . w^T for a BF16 weight w [n_out][n_in], fp32 accumulation, y rounded to bf16 when
 /// round_out. For the prompt path; n_in a multiple of 32. One token at a time is bf16_gemv's.
 void bf16_linear(const float* x, const uint16_t* w, float* y, int n_tokens, int n_in, int n_out, bool round_out, void* stream);
-/// Convert n fp32 values to BF16 bits (round-to-nearest-even) on the device.
-void fp32_to_bf16(const float* x, uint16_t* out, int64_t n, void* stream);
+/// bf16_linear writing row t at y + t * ldy (ldy >= n_out), for a segment of a joined dense output.
+void bf16_linear_strided(const float* x, const uint16_t* w, float* y, int n_tokens, int n_in, int n_out, int64_t ldy,
+                         bool round_out, void* stream);
 
 enum class Q8Epilogue : int { Plain = 0, Bf16 = 1, ClampedRelu2 = 2 };
 

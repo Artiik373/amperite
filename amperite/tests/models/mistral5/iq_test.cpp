@@ -1,11 +1,14 @@
-// Parity for Mistral 5's native-IQ expert path and the two new Mistral 5 kernels:
+// Parity for Mistral 5's native-IQ expert and dense paths:
 //   * every unique (up_type, down_type) pair in a native-IQ pack: CPU native expert, GPU native_expert_grouped and a
 //     double float reference over ggml's dequantized rows;
-//   * fp32_to_bf16 and experts_weight_bf16 against host references.
+//   * native dense projection types through iq_mmvq (decode) and MMQ (prompt, including strided output);
+//   * experts_weight_bf16 and bf16_linear_strided against host/contiguous references.
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -27,6 +30,7 @@
 namespace {
 namespace K = basalt::kernels;
 namespace cpu = basalt::kernels::cpu;
+namespace mmq = basalt::prefill::mmq;
 
 constexpr int64_t kH = 768, kFF = 4096;
 constexpr int kTokens = 3;
@@ -103,6 +107,230 @@ bool read_blob(const std::string& path, const Layout& L, int layer, int e, std::
     in.seekg((std::streamoff) (L.experts_off + ly.off + (uint64_t) e * ly.blob));
     in.read((char*) blob.data(), (std::streamsize) blob.size());
     return (size_t) in.gcount() == blob.size();
+}
+
+std::vector<uint8_t> dense_random_rows(int t, int64_t rows, int64_t n, std::mt19937& rng) {
+    auto block_values = [](int ty) {
+        return ty == 8 ? 32 : ty == 42 ? 64 : 256;
+    };
+    const size_t rb = K::iq_row_bytes(t, n);
+    const size_t bs = K::iq_row_bytes(t, block_values(t));
+    std::vector<uint8_t> w((size_t) rows * rb);
+    std::uniform_int_distribution<int> byte(0, 255);
+    for (auto& v : w) v = (uint8_t) byte(rng);
+    for (size_t o = 0; o < w.size(); o += bs) {
+        if (t == 29) {
+            const uint8_t nib = (uint8_t) (((byte(rng) & 1) ? 0x8 : 0x0) | (1 + (byte(rng) & 1)));
+            w[o + 55] = (uint8_t) ((w[o + 55] & 0x0F) | (nib << 4));
+        } else if (t == 14) {
+            const uint16_t h = (uint16_t) (((byte(rng) & 1) << 15) | ((2 + byte(rng) % 4) << 10) | (byte(rng) & 1023));
+            std::memcpy(&w[o + 208], &h, 2);
+        } else {
+            const uint16_t h = (uint16_t) (((byte(rng) & 1) << 15) | ((2 + byte(rng) % 4) << 10) | (byte(rng) & 1023));
+            std::memcpy(&w[o], &h, 2);
+        }
+    }
+    return w;
+}
+
+double rms_rel(const std::vector<float>& got, const std::vector<double>& ref) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (!std::isfinite(got[i])) return 1e9;
+        const double d = (double) got[i] - ref[i];
+        num += d * d;
+        den += ref[i] * ref[i];
+    }
+    return std::sqrt(num / (den > 0.0 ? den : 1.0));
+}
+
+int check_dense_paths(cudaStream_t s) {
+    int failures = 0;
+    const int types[] = {16, 17, 18, 19, 21, 22, 29, 8, 14};
+    const int64_t cols = 3072;
+    const int rows = 128;
+    const int t_dec = 5, t_prompt = 33;
+    std::mt19937 rng(20261225);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (int ty : types) {
+        const auto* tr = ggml_get_type_traits((ggml_type) ty);
+        if (!tr || !tr->to_float || !K::iq_supported(ty)) {
+            std::printf("dense type %d: no reference/kernel\n", ty);
+            ++failures;
+            continue;
+        }
+        const std::vector<uint8_t> w = dense_random_rows(ty, rows, cols, rng);
+        std::vector<float> wf((size_t) rows * cols);
+        const size_t rb = K::iq_row_bytes(ty, cols);
+        for (int r = 0; r < rows; ++r) tr->to_float(w.data() + (size_t) r * rb, wf.data() + (size_t) r * cols, cols);
+
+        std::vector<float> x((size_t) t_prompt * cols);
+        for (float& v : x) v = nd(rng);
+        std::vector<double> ref_dec((size_t) t_dec * rows), ref_prompt((size_t) t_prompt * rows);
+        for (int t = 0; t < t_prompt; ++t)
+            for (int r = 0; r < rows; ++r) {
+                double sum = 0.0;
+                for (int64_t i = 0; i < cols; ++i) sum += (double) wf[(size_t) r * cols + (size_t) i] * x[(size_t) t * cols + (size_t) i];
+                ref_prompt[(size_t) t * rows + r] = sum;
+                if (t < t_dec) ref_dec[(size_t) t * rows + r] = sum;
+            }
+
+        uint8_t* dw = nullptr;
+        float* dx = nullptr;
+        uint8_t* dxq = nullptr;
+        float* dy = nullptr;
+        if (cudaMalloc(&dw, w.size()) != cudaSuccess || cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMalloc(&dx, x.size() * 4) != cudaSuccess || cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            std::printf("dense type %d: allocation failed\n", ty);
+            ++failures;
+            return failures;
+        }
+        // Decode path: q8_1 activation + iq_mmvq (the engine's multi-column decode dispatch).
+        const size_t q8_col = (size_t) (cols / 32) * 36;
+        cudaMalloc(&dxq, (size_t) t_dec * q8_col);
+        cudaMalloc(&dy, (size_t) t_dec * rows * 4);
+        K::quantize_q8_1_rows(dx, t_dec, cols, dxq, s, false);
+        if (ty == 14)
+            K::native_mmvq(ty, dw, dxq, dy, (int) cols, rows, t_dec, s);
+        else
+            K::iq_mmvq(ty, dw, dxq, dy, (int) cols, rows, t_dec, s);
+        if (cudaStreamSynchronize(s) != cudaSuccess) {
+            std::printf("dense type %d: decode launch failed\n", ty);
+            ++failures;
+        } else {
+            std::vector<float> got((size_t) t_dec * rows);
+            cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost);
+            const double e = rms_rel(got, ref_dec);
+            const bool ok = e < 2e-2;
+            std::printf("dense decode type %2d: rms %.2e %s\n", ty, e, ok ? "ok" : "FAIL");
+            failures += !ok;
+        }
+        cudaFree(dxq);
+        cudaFree(dy);
+
+        // Prompt path: MMQ product, including the strided row layout a joined projection part writes into.
+        if (!mmq::built() || !mmq::supported(ty) || !mmq::fits(ty, rows)) {
+            std::printf("dense type %2d: MMQ does not fit %d rows\n", ty, rows);
+            ++failures;
+        } else {
+            const size_t xqbytes = mmq::q8_bytes(t_prompt, cols);
+            uint8_t* mxq = nullptr;
+            int32_t *bounds = nullptr, *ident = nullptr;
+            float *my = nullptr, *my_str = nullptr;
+            const int ld = rows + 9, off = 3;
+            cudaMalloc(&mxq, xqbytes);
+            cudaMalloc(&bounds, 2 * sizeof(int32_t));
+            cudaMalloc(&ident, (size_t) t_prompt * sizeof(int32_t));
+            cudaMalloc(&my, (size_t) t_prompt * rows * 4);
+            cudaMalloc(&my_str, (size_t) t_prompt * ld * 4);
+            const int32_t bhost[2] = {0, t_prompt};
+            std::vector<float> sentinel((size_t) t_prompt * ld, 123.25f);
+            cudaMemcpy(bounds, bhost, sizeof(bhost), cudaMemcpyHostToDevice);
+            mmq::iota(ident, t_prompt, s);
+            mmq::quantize(dx, nullptr, mxq, ty, cols, cols, t_prompt, s);
+            mmq::load(ty, rows, false);
+            mmq::Context ctx;
+            mmq::Product p;
+            p.w = w.empty() ? nullptr : dw;
+            p.type = ty;
+            p.w_rows = rows;
+            p.w_cols = cols;
+            p.expert_bytes = mmq::matrix_bytes(ty, rows, cols);
+            p.n = 1;
+            p.xq = mxq;
+            p.bounds = bounds;
+            p.ids = ident;
+            p.total_rows = t_prompt;
+            p.max_rows = t_prompt;
+            p.opt_rows = t_prompt;
+            p.dst = my;
+            p.ld_dst = rows;
+            ctx.run(p, s);
+            cudaMemcpy(my_str, sentinel.data(), sentinel.size() * 4, cudaMemcpyHostToDevice);
+            p.dst = my_str + off;
+            p.ld_dst = ld;
+            ctx.run(p, s);
+            if (cudaStreamSynchronize(s) != cudaSuccess) {
+                std::printf("dense type %d: prompt launch failed\n", ty);
+                ++failures;
+            } else {
+                std::vector<float> got((size_t) t_prompt * rows), gs((size_t) t_prompt * ld);
+                cudaMemcpy(got.data(), my, got.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(gs.data(), my_str, gs.size() * 4, cudaMemcpyDeviceToHost);
+                const double e = rms_rel(got, ref_prompt);
+                bool stride_ok = true;
+                for (int t = 0; t < t_prompt && stride_ok; ++t) {
+                    for (int r = 0; r < rows; ++r)
+                        if (std::memcmp(&gs[(size_t) t * ld + off + r], &got[(size_t) t * rows + r], 4) != 0) {
+                            stride_ok = false;
+                            break;
+                        }
+                    for (int r = 0; r < off; ++r)
+                        stride_ok = stride_ok && gs[(size_t) t * ld + r] == 123.25f;
+                    for (int r = off + rows; r < ld; ++r)
+                        stride_ok = stride_ok && gs[(size_t) t * ld + r] == 123.25f;
+                }
+                const bool ok = e < 2e-2 && stride_ok;
+                std::printf("dense prompt type %2d: rms %.2e strided %s %s\n", ty, e, stride_ok ? "ok" : "FAIL",
+                            ok ? "ok" : "FAIL");
+                failures += !ok;
+            }
+            cudaFree(mxq);
+            cudaFree(bounds);
+            cudaFree(ident);
+            cudaFree(my);
+            cudaFree(my_str);
+        }
+        cudaFree(dw);
+        cudaFree(dx);
+    }
+    // BF16 strided linear: with a row stride and column offset, every guarded cell stays untouched.
+    {
+        const int T = 17, Kd = 3072, N = 128, ld = N + 11, off = 5;
+        std::vector<uint16_t> wb((size_t) N * Kd);
+        std::uniform_real_distribution<float> u(-0.02f, 0.02f);
+        for (auto& v : wb) {
+            const float f = u(rng);
+            uint32_t bits;
+            std::memcpy(&bits, &f, 4);
+            v = (uint16_t) (bits >> 16);
+        }
+        std::vector<float> x((size_t) T * Kd);
+        for (auto& v : x) v = nd(rng);
+        uint16_t* dwb = nullptr;
+        float *dxp = nullptr, *dy0 = nullptr, *dys = nullptr;
+        cudaMalloc(&dwb, wb.size() * 2);
+        cudaMalloc(&dxp, x.size() * 4);
+        cudaMalloc(&dy0, (size_t) T * N * 4);
+        cudaMalloc(&dys, (size_t) T * ld * 4);
+        cudaMemcpy(dwb, wb.data(), wb.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dxp, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+        const std::vector<float> sentinel((size_t) T * ld, -77.5f);
+        cudaMemcpy(dys, sentinel.data(), sentinel.size() * 4, cudaMemcpyHostToDevice);
+        basalt::models::mistral5::bf16_linear(dxp, dwb, dy0, T, Kd, N, false, s);
+        basalt::models::mistral5::bf16_linear_strided(dxp, dwb, dys + off, T, Kd, N, ld, false, s);
+        cudaStreamSynchronize(s);
+        std::vector<float> y0((size_t) T * N), ys((size_t) T * ld);
+        cudaMemcpy(y0.data(), dy0, y0.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(ys.data(), dys, ys.size() * 4, cudaMemcpyDeviceToHost);
+        bool ok = true;
+        for (int t = 0; t < T && ok; ++t) {
+            for (int r = 0; r < N; ++r)
+                if (std::memcmp(&ys[(size_t) t * ld + off + r], &y0[(size_t) t * N + r], 4) != 0) {
+                    ok = false;
+                    break;
+                }
+            for (int r = 0; r < off; ++r) ok = ok && ys[(size_t) t * ld + r] == -77.5f;
+            for (int r = off + N; r < ld; ++r) ok = ok && ys[(size_t) t * ld + r] == -77.5f;
+        }
+        std::printf("bf16_linear_strided: %s\n", ok ? "ok" : "FAIL");
+        failures += !ok;
+        cudaFree(dwb);
+        cudaFree(dxp);
+        cudaFree(dy0);
+        cudaFree(dys);
+    }
+    return failures;
 }
 
 int check_pair(const std::string& path, const Layout& lay, int layer, const Layout::Layer& ly, cudaStream_t s) {
@@ -224,33 +452,6 @@ int check_pair(const std::string& path, const Layout& lay, int layer, const Layo
 int check_m5_kernels(cudaStream_t s) {
     int failures = 0;
     {
-        const int n = 4097;
-        std::vector<float> x(n);
-        std::mt19937 rng(7);
-        std::normal_distribution<float> nd(0.f, 3.f);
-        for (int i = 0; i < n; ++i) {
-            x[i] = nd(rng);
-            if (i == 0) x[i] = 0.f;
-            if (i == 1) x[i] = 1.f + 1.f / 256.f;  // tie to even
-            if (i == 2) x[i] = 1.f + 3.f / 256.f;  // tie upward
-        }
-        float* dx = nullptr;
-        uint16_t* dout = nullptr;
-        cudaMalloc(&dx, (size_t) n * sizeof(float));
-        cudaMalloc(&dout, (size_t) n * sizeof(uint16_t));
-        cudaMemcpy(dx, x.data(), (size_t) n * sizeof(float), cudaMemcpyHostToDevice);
-        basalt::models::mistral5::fp32_to_bf16(dx, dout, n, s);
-        cudaStreamSynchronize(s);
-        std::vector<uint16_t> got(n);
-        cudaMemcpy(got.data(), dout, (size_t) n * sizeof(uint16_t), cudaMemcpyDeviceToHost);
-        size_t bad = 0;
-        for (int i = 0; i < n; ++i) bad += got[(size_t) i] != __bfloat16_as_ushort(__float2bfloat16_rn(x[(size_t) i]));
-        std::printf("fp32_to_bf16: %zu of %d differ\n", bad, n);
-        failures += bad != 0;
-        cudaFree(dx);
-        cudaFree(dout);
-    }
-    {
         constexpr int np = 5, latent = 6;
         std::vector<float> y((size_t) np * latent), w(np), ref;
         std::vector<uint8_t> mask(np, 1);
@@ -299,6 +500,7 @@ int main(int argc, char** argv) {
         return 77;
     }
     failures += check_m5_kernels(s);
+    failures += check_dense_paths(s);
     if (argc < 2) {
         std::printf("mistral5_iq_test: %d failures (no pack argument; pack parity skipped)\n", failures);
         return failures ? 1 : 0;

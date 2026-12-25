@@ -1,12 +1,15 @@
 // Mistral 5 Nano runtime (see basalt/models/mistral5/engine.hpp).
 //
-// Supports both BF16 and Q8_0 dense trunks/heads/MTP (Q8_0 uses zero-copy q8_planes shared between decode MMVQ and
-// prefill INT8 tensor-core GEMM). Routed MXFP4 experts use a hybrid GPU VRAM + AVX2 CPU execution model: resident
-// experts run on GPU FP16 tensor cores while offloaded experts run on the CPU pool at full host RAM bandwidth
-// overlapped with the shared expert and resident GPU experts; high-multiplicity prompt experts stream via double-buffered
-// pinned DMA. An adaptive cache promotes hot experts into VRAM slots between decode steps.
+// Supports BF16, Q8_0 and raw native IQ/Q8_0/BF16 dense trunks/heads/MTP (pure Q8_0 uses zero-copy q8_planes shared
+// between decode MMVQ and prefill INT8 tensor-core GEMM; native slices use iq_mmvq/native_mmvq decode and MMQ prompts).
+// Routed experts use a hybrid GPU VRAM + AVX2 CPU execution model: resident experts run on GPU tensor cores while
+// offloaded experts run on the CPU pool at full host RAM bandwidth overlapped with the shared expert and resident GPU
+// experts; high-multiplicity prompt experts stream via double-buffered pinned DMA. An adaptive cache promotes hot
+// experts into VRAM slots between decode steps, and every expert slot and RAM arena entry is sized compactly to its own
+// block bytes.
 #include "basalt/models/mistral5/engine.hpp"
 #include "basalt/models/mistral5/image.hpp"
+#include "basalt/models/mistral5/slot_plan.hpp"
 
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/model_file.hpp"
@@ -14,6 +17,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -26,6 +30,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 
 #include <cuda_runtime.h>
@@ -43,6 +48,7 @@
 #include <mutex>
 #include <numeric>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -157,14 +163,37 @@ struct Info {
     uint64_t off = 0, bytes = 0;
 };
 
-/// A dense weight matrix on device, either BF16 or Q8_0 in plane-separated form (codes + row scales + transposed prefill scales).
+bool is_quant_native_type(int t) {
+    switch (t) {
+        case 6: case 7: case 8: case 10: case 11: case 12: case 13: case 14:
+        case 16: case 17: case 18: case 19: case 20: case 21: case 22:
+        case 23: case 29: case 39: case 40: case 42: case 46:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// One raw GGUF source matrix inside a dense weight: BF16, Q8_0 or an i-quant/K-quant, at row offset row0.
+struct MatSeg {
+    const void* w = nullptr;
+    int type = -1;
+    int row0 = 0;
+    int rows = 0;
+};
+
+/// A dense weight matrix on device. BF16-only and Q8_0-only matrices keep their fast single-format forms; a matrix with
+/// native i-quant/K-quant slices (possibly joined with BF16 or Q8_0 slices) keeps every source slice in raw GGUF form.
 struct MatW {
     bool is_q8 = false;
+    bool is_native = false;
     int rows = 0;
     int cols = 0;
     const uint16_t* bf16 = nullptr;
     const void* q8_planes = nullptr;       // int8 codes [rows][cols] + fp16 scales [rows][cols/32]
     const uint16_t* q8_sc_t = nullptr;     // prefill::q8 transposed fp16 scales [cols/32][scale_plane_ld(rows)]
+    int nseg = 0;
+    MatSeg seg[8] = {};
 };
 
 /// A joined group of up to 5 matrices sharing the same input width (e.g. GDP qkv|z|db or Attn q|k|v|iw|ik).
@@ -309,11 +338,26 @@ struct Engine::Impl {
     int n_slots = 0, n_eblocks = 0;
     size_t blob = 0;
     // Per-block expert geometry. Legacy packs have every block_bytes equal (blob); native-IQ packs keep raw GGUF slices
-    // with a type and size per block, while runtime slots use the widest block as their stride.
+    // with a type and size per block.
     bool native_iq = false;
     std::vector<size_t> block_blob, block_off;
+    // Compact expert slots/arena: every slot has its own aligned offset and capacity (its expert's block size), so
+    // the MTP block's larger stride does not pad trunk slots and the RAM arena stores exact expert sizes.
+    std::vector<size_t> slot_off, slot_cap, arena_off;
+    size_t slot_bytes = 0;
     std::vector<basalt::kernels::NativeExpertLayout> native_gpu;
     std::vector<basalt::kernels::cpu::NativeFmt> native_cpu;
+    // Native dense scratch and MMQ prompt products.
+    bool native_dense = false;
+    int native_max_cols = 0;
+    size_t native_stage_rows = 0;
+    void* dense_q8_1 = nullptr;
+    void* dense_mmq_act = nullptr;
+    int32_t* dense_mmq_bounds = nullptr;
+    int32_t* dense_mmq_ident = nullptr;
+    float* dense_native_tmp = nullptr;
+    std::unique_ptr<basalt::prefill::mmq::Context> mmq_ctx;
+    std::set<std::pair<int, int>> mmq_loaded;
     void* native_scratch = nullptr;
     uint64_t* nat_grp_ptr_d = nullptr;
     int32_t *nat_grp_start_d = nullptr, *nat_ent_tok_d = nullptr, *nat_ent_dst_d = nullptr, *nat_ng_d = nullptr;
@@ -704,12 +748,18 @@ struct Engine::Impl {
     bool take_mat(std::initializer_list<std::string> names, int rows, int cols, bool need_prefill, MatW& out, std::string& err);
     bool take_joined(const std::vector<std::vector<std::string>>& part_names, const std::vector<int>& part_rows, int cols,
                      JoinedMatW& out, std::string& err);
-    bool load_quant_bf16(const std::vector<std::string>& names, int cols, int total_rows, uint16_t* dst, std::string& err);
-    bool native_expert_launch(int eb, const ExpertGroup* groups, int ng, const uint8_t* const* ptrs, int n_tokens);
+    bool load_native_mat(const std::vector<std::string>& names, int rows, int cols, MatW& out, std::string& err);
+    void linear_native_range(const MatW& w, int row_lo, int row_hi, const float* in, int n, float* out, int ld_out, int dst_col0);
+    void ensure_mmq(int type, int rows);
     size_t block_size_of(int id) const { return block_blob[(size_t) (id / kExperts)]; }
     size_t block_file_off(int id) const {
         return block_off[(size_t) (id / kExperts)] + (size_t) (id % kExperts) * block_blob[(size_t) (id / kExperts)];
     }
+    uint8_t* slot_ptr(int s) const { return (uint8_t*) slots + slot_off[(size_t) s]; }
+    size_t slot_cap_of(int s) const { return slot_cap[(size_t) s]; }
+    uint8_t* arena_ptr(int a) const { return host_arena.get() + arena_off[(size_t) a]; }
+    size_t arena_cap_of(int a) const { return arena_off[(size_t) a + 1] - arena_off[(size_t) a]; }
+    bool native_expert_launch(int eb, const ExpertGroup* groups, int ng, const uint8_t* const* ptrs, int n_tokens);
     bool load_block(BlockW& b, std::string& err);
     bool load_mtp(std::string& err);
     bool load_experts(std::string& err);
@@ -806,6 +856,7 @@ int Engine::max_ctx() const { return d_->opt.max_ctx; }
 int Engine::chunk_rows() const { return d_->part_cap > 0 ? d_->part_cap : kChunk; }
 bool Engine::mtp_active() const { return d_->mtp_on; }
 int Engine::cached_experts() const { return d_->n_slots; }
+int64_t Engine::cached_expert_bytes() const { return (int64_t) d_->slot_bytes; }
 int Engine::total_experts() const { return d_->n_eblocks * kExperts; }
 void* Engine::cuda_stream() const { return d_->st; }
 void Engine::sync() const { cudaStreamSynchronize(d_->st); }
@@ -916,17 +967,32 @@ const void* Engine::Impl::take(std::initializer_list<std::string> names, bool wi
     return dev;
 }
 
-bool Engine::Impl::load_quant_bf16(const std::vector<std::string>& names, int cols, int total_rows, uint16_t* dst,
+bool Engine::Impl::load_native_mat(const std::vector<std::string>& names, int rows, int cols, MatW& out,
                                    std::string& err) {
-    if (!stage && cudaHostAlloc(&stage, kStage, cudaHostAllocPortable) != cudaSuccess) {
-        err = "cannot allocate the load staging buffer";
+    out = {};
+    out.is_native = true;
+    out.rows = rows;
+    out.cols = cols;
+    if (names.empty() || names.size() > 8) {
+        err = "native dense matrix has an unsupported number of source slices";
         return false;
     }
-    int max_row_bytes = 0;
-    struct Src { const Info* in; int type; size_t row_bytes; int rows; };
+    struct Src {
+        const Info* in = nullptr;
+        int type = -1;
+        size_t row_bytes = 0;
+        int rows = 0;
+        size_t off = 0;
+    };
     std::vector<Src> srcs;
     srcs.reserve(names.size());
     int rows_sum = 0;
+    size_t total = 0;
+    const int64_t nc = cols;
+    if (nc <= 0 || nc % 32 != 0) {
+        err = "native dense matrix has unsupported column count " + std::to_string(cols);
+        return false;
+    }
     for (const std::string& n : names) {
         auto it = tab.find(n);
         if (it == tab.end()) {
@@ -934,89 +1000,79 @@ bool Engine::Impl::load_quant_bf16(const std::vector<std::string>& names, int co
             return false;
         }
         const Info& in = it->second;
+        int type = -1;
+        size_t rb = 0;
         if (is_bf16(in.dtype)) {
-            const size_t rb = (size_t) cols * 2;
-            if (in.bytes % rb) {
-                err = "BF16 matrix " + n + " has " + std::to_string(in.bytes) + " bytes, not whole rows";
+            type = kGgmlBf16;
+            rb = (size_t) cols * 2;
+        } else if (is_q8_0(in.dtype)) {
+            type = 8;
+            rb = K::iq_row_bytes(type, nc);
+        } else {
+            type = ggml_type_of_dtype(in.dtype);
+            if (!is_quant_native_type(type)) {
+                err = "tensor " + n + " has unsupported dense matrix dtype " + in.dtype;
                 return false;
             }
-            const int r = (int) (in.bytes / rb);
-            srcs.push_back({&in, kGgmlBf16, rb, r});
-            rows_sum += r;
-            max_row_bytes = std::max(max_row_bytes, (int) rb);
-            continue;
+            rb = K::iq_row_bytes(type, nc);
         }
-        const int t = ggml_type_of_dtype(in.dtype);
-        if (t < 0 || !K::iq_supported(t)) {
-            err = "tensor " + n + " has unsupported matrix dtype " + in.dtype;
-            return false;
-        }
-        const size_t rb = K::iq_row_bytes(t, cols);
-        if (rb == 0 || in.bytes % rb) {
-            err = "quantized matrix " + n + " (" + in.dtype + ") bytes " + std::to_string(in.bytes) +
+        if (rb == 0 || in.bytes % rb != 0) {
+            err = "native dense matrix " + n + " (" + in.dtype + ") bytes " + std::to_string(in.bytes) +
                   " do not match row width " + std::to_string(cols);
             return false;
         }
         const int r = (int) (in.bytes / rb);
-        srcs.push_back({&in, t, rb, r});
+        if (r <= 0) {
+            err = "native dense matrix " + n + " has no rows";
+            return false;
+        }
+        Src s;
+        s.in = &in;
+        s.type = type;
+        s.row_bytes = rb;
+        s.rows = r;
+        s.off = total;
+        total += (in.bytes + kExpertSlotAlign - 1) & ~(kExpertSlotAlign - 1);
         rows_sum += r;
-        max_row_bytes = std::max(max_row_bytes, (int) rb);
+        srcs.push_back(s);
     }
-    if (rows_sum != total_rows) {
-        err = "matrix starting at " + names.front() + " has " + std::to_string(rows_sum) + " rows, expected " +
-              std::to_string(total_rows);
+    if (rows_sum != rows) {
+        err = "native dense matrix starting at " + names.front() + " has " + std::to_string(rows_sum) + " rows, expected " +
+              std::to_string(rows);
         return false;
     }
-    const int chunk_rows = (int) std::max<size_t>(1, std::min<size_t>((size_t) total_rows, (8ull << 20) / (size_t) cols));
-    uint8_t* tmp_raw = nullptr;
-    float* tmp_f32 = nullptr;
-    if (cudaMalloc((void**) &tmp_raw, (size_t) chunk_rows * (size_t) max_row_bytes) != cudaSuccess ||
-        cudaMalloc((void**) &tmp_f32, (size_t) chunk_rows * (size_t) cols * 4) != cudaSuccess) {
-        if (tmp_raw) cudaFree(tmp_raw);
-        (void) cudaGetLastError();
-        err = "out of VRAM dequantizing matrix " + names.front();
+    if (!stage && cudaHostAlloc(&stage, kStage, cudaHostAllocPortable) != cudaSuccess) {
+        err = "cannot allocate the load staging buffer";
         return false;
     }
-    bool ok = true;
-    int row_at = 0;
+    uint8_t* dev = nullptr;
+    if (cudaMalloc((void**) &dev, total) != cudaSuccess) {
+        err = "out of VRAM loading native dense matrix starting at " + names.front();
+        return false;
+    }
+    allocs.push_back(dev);
     for (const Src& s : srcs) {
         const Info& in = *s.in;
-        for (int r0 = 0; r0 < s.rows && ok; r0 += chunk_rows) {
-            const int nr = std::min(chunk_rows, s.rows - r0);
-            const uint64_t nb = (uint64_t) nr * s.row_bytes;
-            if (!core::read_range_at(mf.range(in.section), in.off + (uint64_t) r0 * s.row_bytes, stage, nb, err)) {
-                ok = false;
-                break;
-            }
-            if (s.type == kGgmlBf16) {
-                if (cudaMemcpyAsync((uint8_t*) dst + ((size_t) (row_at + r0) * (size_t) cols) * 2, stage, nb,
-                                    cudaMemcpyHostToDevice, st) != cudaSuccess ||
-                    cudaStreamSynchronize(st) != cudaSuccess) {
-                    err = "BF16 upload failed for " + names.front();
-                    ok = false;
-                    break;
-                }
-                continue;
-            }
-            if (cudaMemcpyAsync(tmp_raw, stage, nb, cudaMemcpyHostToDevice, st) != cudaSuccess) {
-                err = "quantized upload failed for " + names.front();
-                ok = false;
-                break;
-            }
-            K::iq_dequant_f32(s.type, tmp_raw, (int64_t) nr * cols, tmp_f32, st);
-            fp32_to_bf16(tmp_f32, dst + (size_t) (row_at + r0) * (size_t) cols, (int64_t) nr * cols, st);
-            if (cudaStreamSynchronize(st) != cudaSuccess) {
-                err = "quantized dequant failed for " + names.front();
-                ok = false;
-                break;
+        for (uint64_t done = 0; done < in.bytes; done += kStage) {
+            const uint64_t c = std::min<uint64_t>(kStage, in.bytes - done);
+            if (!core::read_range_at(mf.range(in.section), in.off + done, stage, c, err)) return false;
+            if (cudaMemcpyAsync(dev + s.off + done, stage, c, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                cudaStreamSynchronize(st) != cudaSuccess) {
+                err = "upload of native dense matrix starting at " + names.front() + " failed";
+                return false;
             }
         }
-        if (!ok) break;
-        row_at += s.rows;
     }
-    cudaFree(tmp_raw);
-    cudaFree(tmp_f32);
-    return ok && err.empty();
+    out.nseg = (int) srcs.size();
+    for (int i = 0; i < out.nseg; ++i) {
+        out.seg[i].w = dev + srcs[(size_t) i].off;
+        out.seg[i].type = srcs[(size_t) i].type;
+        out.seg[i].row0 = i == 0 ? 0 : out.seg[i - 1].row0 + out.seg[i - 1].rows;
+        out.seg[i].rows = srcs[(size_t) i].rows;
+    }
+    native_dense = true;
+    native_max_cols = std::max(native_max_cols, cols);
+    return true;
 }
 
 bool Engine::Impl::take_mat(std::initializer_list<std::string> names, int rows, int cols, bool need_prefill, MatW& out,
@@ -1042,18 +1098,8 @@ bool Engine::Impl::take_mat(std::initializer_list<std::string> names, int rows, 
         total += it->second.bytes;
     }
     if (any_quant || (any_q8 && any_bf)) {
-        uint8_t* dev = nullptr;
-        const uint64_t bytes = (uint64_t) rows * cols * 2;
-        if (cudaMalloc((void**) &dev, bytes) != cudaSuccess) {
-            err = "out of VRAM loading matrix starting at " + *names.begin();
-            return false;
-        }
-        allocs.push_back(dev);
         std::vector<std::string> list(names.begin(), names.end());
-        if (!load_quant_bf16(list, cols, rows, reinterpret_cast<uint16_t*>(dev), err)) return false;
-        out.is_q8 = false;
-        out.bf16 = reinterpret_cast<const uint16_t*>(dev);
-        return true;
+        return load_native_mat(list, rows, cols, out, err);
     }
     if (!any_q8) {
         out.is_q8 = false;
@@ -1177,16 +1223,11 @@ bool Engine::Impl::take_joined(const std::vector<std::vector<std::string>>& part
         return false;
     }
     if (any_quant || (any_q8 && any_bf)) {
-        uint8_t* dev = nullptr;
-        const uint64_t bytes = (uint64_t) total_rows * cols * 2;
-        if (cudaMalloc((void**) &dev, bytes) != cudaSuccess) {
-            err = "out of VRAM loading joined matrix starting at " + flat[0];
-            return false;
-        }
-        allocs.push_back(dev);
-        if (!load_quant_bf16(flat, cols, total_rows, reinterpret_cast<uint16_t*>(dev), err)) return false;
-        out.all.is_q8 = false;
-        out.all.bf16 = reinterpret_cast<const uint16_t*>(dev);
+        if (!load_native_mat(flat, total_rows, cols, out.all, err)) return false;
+        out.all.rows = total_rows;
+        out.all.cols = cols;
+        for (int i = 0; i < out.all.nseg; ++i)
+            native_stage_rows = std::max(native_stage_rows, (size_t) out.all.seg[i].rows);
         return true;
     }
     if (!any_q8) {
@@ -1689,14 +1730,6 @@ bool Engine::Impl::load_experts(std::string& err) {
         for (int e = 0; e < n_eblocks; ++e)
             if (!copy_host_block(erange, e, block_off[(size_t) e], block_blob[(size_t) e] * kExperts, err)) return false;
 
-    // VRAM slots sized from remaining free memory.
-    size_t free_b = 0, total_b = 0;
-    CK(cudaMemGetInfo(&free_b, &total_b));
-    const size_t room = free_b > opt.vram_reserve ? free_b - opt.vram_reserve : 0;
-    n_slots = (int) std::min<size_t>((size_t) n_eblocks * kExperts, room / blob);
-    if (n_slots > 0) CK(cudaMalloc(&slots, (size_t) n_slots * blob));
-    lend_n = part_cap > 0 ? std::min(kLendMax, n_slots / 4) : 0;
-
     std::string perr;
     std::string src = opt.profile;
     uint64_t sz = 0;
@@ -1744,6 +1777,22 @@ bool Engine::Impl::load_experts(std::string& err) {
             }
         }
 
+    // VRAM slots sized from remaining free memory. Each chosen expert gets a compact aligned span of its own block size;
+    // the MTP block's larger stride pads neither trunk nor MTP slots.
+    size_t free_b = 0, total_b = 0;
+    CK(cudaMemGetInfo(&free_b, &total_b));
+    const size_t room = free_b > opt.vram_reserve ? free_b - opt.vram_reserve : 0;
+    std::vector<size_t> raw_bytes(total_exp);
+    for (int l = 0; l < n_eblocks; ++l)
+        for (int e = 0; e < kExperts; ++e) raw_bytes[(size_t) l * kExperts + (size_t) e] = block_blob[(size_t) l];
+    const CompactSlots slot_plan = plan_compact_slots(order, raw_bytes, room);
+    n_slots = (int) slot_plan.ids.size();
+    slot_off = slot_plan.off;
+    slot_cap = slot_plan.cap;
+    slot_bytes = slot_plan.total;
+    if (slot_bytes > 0) CK(cudaMalloc(&slots, slot_bytes));
+    lend_n = part_cap > 0 ? std::min(kLendMax, n_slots / 4) : 0;
+
     tab_host.assign(total_exp, nullptr);
     resident.assign(total_exp, 0);
     slot_of_exp.assign(total_exp, -1);
@@ -1760,8 +1809,8 @@ bool Engine::Impl::load_experts(std::string& err) {
     }
 
     for (int s = 0; s < n_slots; ++s) {
-        const int id = order[s];
-        tab_host[(size_t) id] = (uint8_t*) slots + (size_t) s * blob;
+        const int id = slot_plan.ids[(size_t) s];
+        tab_host[(size_t) id] = slot_ptr(s);
         resident[(size_t) id] = 1;
         slot_of_exp[(size_t) id] = s;
         exp_in_slot[s] = id;
@@ -1773,19 +1822,19 @@ bool Engine::Impl::load_experts(std::string& err) {
     for (int s = 0; s < n_slots; s += kStageHalf) {
         const int cnt = std::min(kStageHalf, n_slots - s);
         for (int i = 0; i < cnt; ++i) {
-            const int id = order[s + i];
-            const size_t sz = block_size_of(id);
+            const int id = slot_plan.ids[(size_t) (s + i)];
+            const size_t copy_sz = block_size_of(id);
             uint8_t* to = dma_bounce_h + (size_t) i * blob;
             if (exp_mapped[(size_t) id]) {
-                if (!core::read_range_at(erange, (uint64_t) block_file_off(id), to, sz, err)) return false;
+                if (!core::read_range_at(erange, (uint64_t) block_file_off(id), to, copy_sz, err)) return false;
             } else {
-                std::memcpy(to, exp_src[(size_t) id], sz);
+                std::memcpy(to, exp_src[(size_t) id], copy_sz);
             }
         }
         for (int i = 0; i < cnt; ++i) {
-            const int id = order[s + i];
-            CK(cudaMemcpyAsync((uint8_t*) slots + (size_t) (s + i) * blob, dma_bounce_h + (size_t) i * blob,
-                               block_size_of(id), cudaMemcpyHostToDevice, st));
+            const int id = slot_plan.ids[(size_t) (s + i)];
+            CK(cudaMemcpyAsync(slot_ptr(s + i), dma_bounce_h + (size_t) i * blob, block_size_of(id),
+                               cudaMemcpyHostToDevice, st));
         }
         CK(cudaStreamSynchronize(st));
     }
@@ -1952,6 +2001,32 @@ bool Engine::load(const EngineOptions& o, std::string& err) {
         CK(cudaMalloc(&D.pq8_act, q8_pre));
         D.allocs.push_back(D.pq8_act);
     }
+    if (D.native_dense) {
+        D.mmq_ctx = std::make_unique<basalt::prefill::mmq::Context>();
+        const int max_cols = std::max(1, D.native_max_cols);
+        const size_t q8_bytes = (size_t) kMaxWindow * (size_t) max_cols / 32 * 36;
+        CK(cudaMalloc(&D.dense_q8_1, q8_bytes));
+        D.allocs.push_back(D.dense_q8_1);
+        const size_t mmq_bytes = basalt::prefill::mmq::q8_bytes(R, max_cols);
+        CK(cudaMalloc(&D.dense_mmq_act, mmq_bytes));
+        D.allocs.push_back(D.dense_mmq_act);
+        const size_t stage_rows = std::max<size_t>(1, D.native_stage_rows);
+        CK(cudaMalloc(&D.dense_native_tmp, (size_t) kMaxWindow * stage_rows * sizeof(float)));
+        // A single raw matrix loads only through linear_mat (direct layout); joined parts need the staging buffer.
+        D.allocs.push_back(D.dense_native_tmp);
+        CK(cudaMalloc((void**) &D.dense_mmq_bounds, 2 * (size_t) (R + 1) * sizeof(int32_t)));
+        D.allocs.push_back(D.dense_mmq_bounds);
+        std::vector<int32_t> bounds(2 * (size_t) (R + 1), 0);
+        for (int n = 1; n <= R; ++n) {
+            bounds[(size_t) 2 * n] = 0;
+            bounds[(size_t) 2 * n + 1] = n;
+        }
+        CK(cudaMemcpyAsync(D.dense_mmq_bounds, bounds.data(), bounds.size() * sizeof(int32_t), cudaMemcpyHostToDevice, D.st));
+        CK(cudaMalloc((void**) &D.dense_mmq_ident, (size_t) R * sizeof(int32_t)));
+        D.allocs.push_back(D.dense_mmq_ident);
+        basalt::prefill::mmq::iota(D.dense_mmq_ident, R, D.st);
+        CK(cudaStreamSynchronize(D.st));
+    }
     if (!D.native_iq && !D.alloc_part(err)) return false;
     if (o.vision && !D.load_vision(err)) return false;   // before the slots: an encode's buffers come out of the reserve
     if (!D.load_experts(err)) return false;
@@ -1969,8 +2044,9 @@ bool Engine::load(const EngineOptions& o, std::string& err) {
     CK(cudaHostAlloc((void**) &D.pin_pick, kMaxWindow * sizeof(int32_t), cudaHostAllocPortable));
     D.host_allocs.push_back(D.pin_pick);
     CK(cudaStreamSynchronize(D.st));
-    log::info("mistral5", "trunk %s, experts: %d of %d in VRAM (%.2f GiB), cpu pool %dT, kv %s %.2f GiB, drafter %s",
-              D.head.is_q8 ? "Q8_0" : "BF16", D.n_slots, D.n_eblocks * kExperts, (double) D.n_slots * D.blob / (1 << 30),
+    log::info("mistral5", "trunk %s, experts: %d of %d in VRAM (%.2f GiB, %.0f KiB avg slot), cpu pool %dT, kv %s %.2f GiB, drafter %s",
+              D.head.is_native ? "native" : (D.head.is_q8 ? "Q8_0" : "BF16"), D.n_slots, D.n_eblocks * kExperts,
+              (double) D.slot_bytes / (1 << 30), D.n_slots > 0 ? (double) D.slot_bytes / (double) D.n_slots / 1024.0 : 0.0,
               D.cpu_pool->threads(), o.kv_int8 ? "int8" : "bf16", (double) kv_bytes() / (1 << 30), D.mtp_on ? "on" : "off");
     return true;
 }
@@ -2021,7 +2097,89 @@ void Engine::Impl::gather_embed(const int32_t* tokens, int n, bool to_dev) {
     }
 }
 
+void Engine::Impl::ensure_mmq(int type, int rows) {
+    if (!mmq_ctx) mmq_ctx = std::make_unique<basalt::prefill::mmq::Context>();
+    if (!mmq_loaded.emplace(type, rows).second) return;
+    if (!basalt::prefill::mmq::fits(type, rows))
+        throw std::runtime_error("mistral5: MMQ has no tile for dense type " + std::to_string(type) + " with " +
+                                 std::to_string(rows) + " rows");
+    basalt::prefill::mmq::load(type, rows);
+}
+
+void Engine::Impl::linear_native_range(const MatW& w, int row_lo, int row_hi, const float* in, int n, float* out,
+                                       int ld_out, int dst_col0) {
+    if (!w.is_native || row_hi <= row_lo || n <= 0) return;
+    const bool prompt = n > kMaxWindow;
+    bool q_ready = false;
+    int last_mmq_type = -1;
+    for (int i = 0; i < w.nseg; ++i) {
+        const MatSeg& s = w.seg[i];
+        if (s.row0 + s.rows <= row_lo || s.row0 >= row_hi) continue;
+        if (s.row0 < row_lo || s.row0 + s.rows > row_hi) {
+            throw std::runtime_error("mistral5: native dense segment does not align with a joined part");
+        }
+        const int col = dst_col0 + (s.row0 - row_lo);
+        float* seg_dst = out + col;
+        if (s.type == kGgmlBf16) {
+            if (!prompt)
+                K::bf16_gemv_fp32_mmvf_multi(in, w.cols, (const uint16_t*) s.w, seg_dst, ld_out, w.cols, s.rows, n, st);
+            else
+                bf16_linear_strided(in, (const uint16_t*) s.w, seg_dst, n, w.cols, s.rows, ld_out, false, st);
+            continue;
+        }
+        if (!prompt) {
+            if (!q_ready) {
+                K::quantize_q8_1_rows(in, n, w.cols, dense_q8_1, st, false);
+                q_ready = true;
+            }
+            auto run_quant = [&](float* dst) {
+                if (s.type == 14)
+                    K::native_mmvq(s.type, s.w, dense_q8_1, dst, w.cols, s.rows, n, st);
+                else
+                    K::iq_mmvq(s.type, s.w, dense_q8_1, dst, w.cols, s.rows, n, st);
+            };
+            if (n == 1 || (ld_out == s.rows && col == 0)) {
+                run_quant(seg_dst);
+            } else {
+                run_quant(dense_native_tmp);
+                if (cudaMemcpy2DAsync(seg_dst, (size_t) ld_out * sizeof(float), dense_native_tmp,
+                                      (size_t) s.rows * sizeof(float), (size_t) s.rows * sizeof(float), (size_t) n,
+                                      cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+                    throw std::runtime_error("mistral5: native dense output copy failed");
+                }
+            }
+            continue;
+        }
+        ensure_mmq(s.type, s.rows);
+        if (s.type != last_mmq_type) {
+            basalt::prefill::mmq::quantize(in, nullptr, dense_mmq_act, s.type, w.cols, w.cols, n, st);
+            last_mmq_type = s.type;
+        }
+        basalt::prefill::mmq::Product p;
+        p.w = s.w;
+        p.type = s.type;
+        p.w_rows = s.rows;
+        p.w_cols = w.cols;
+        p.expert_bytes = basalt::prefill::mmq::matrix_bytes(s.type, s.rows, w.cols);
+        p.n = 1;
+        p.xq = dense_mmq_act;
+        p.bounds = dense_mmq_bounds + 2 * n;
+        p.ids = dense_mmq_ident;
+        p.total_rows = n;
+        p.max_rows = n;
+        p.opt_rows = n;
+        p.dst = seg_dst;
+        p.ld_dst = ld_out;
+        mmq_ctx->run(p, st);
+    }
+}
+
 void Engine::Impl::linear_mat(const float* in, const MatW& w, float* out, int n, bool round_out) {
+    if (w.is_native) {
+        linear_native_range(w, 0, w.rows, in, n, out, w.rows, 0);
+        if (round_out) round_bf16(out, (int64_t) n * w.rows, st);
+        return;
+    }
     if (!w.is_q8) {
         if (n <= kMaxWindow) {
             K::bf16_gemv_fp32_mmvf_multi(in, w.cols, w.bf16, out, w.rows, w.cols, w.rows, n, st);
@@ -2047,7 +2205,26 @@ void Engine::Impl::gdp_mixer(BlockW& b, const float* in, int n, bool record) {
     const int C = gd.channels(), DB = gd.heads + gd.heads * gd.hh, Z = gd.out_dim(), H = g.hidden;
     float *qkv_p = qkv, *z_p = z, *db_p = db;
     pmark(P_GDP_PROJ);
-    if (n == 1) {
+    if (b.gdp_in.all.is_native) {
+        if (n == 1) {
+            const int total = b.gdp_in.all.rows;
+            linear_native_range(b.gdp_in.all, 0, total, in, 1, gdp_fuse, total, 0);
+            round_bf16(gdp_fuse, total, st);
+            qkv_p = gdp_fuse;
+            z_p = gdp_fuse + C;
+            db_p = gdp_fuse + C + Z;
+        } else {
+            linear_native_range(b.gdp_in.all, b.gdp_in.part_row0[0], b.gdp_in.part_row0[0] + b.gdp_in.part_rows[0],
+                                in, n, qkv, C, 0);
+            round_bf16(qkv, (int64_t) n * C, st);
+            linear_native_range(b.gdp_in.all, b.gdp_in.part_row0[1], b.gdp_in.part_row0[1] + b.gdp_in.part_rows[1],
+                                in, n, z, Z, 0);
+            round_bf16(z, (int64_t) n * Z, st);
+            linear_native_range(b.gdp_in.all, b.gdp_in.part_row0[2], b.gdp_in.part_row0[2] + b.gdp_in.part_rows[2],
+                                in, n, db, DB, 0);
+            round_bf16(db, (int64_t) n * DB, st);
+        }
+    } else if (n == 1) {
         // Single fused projection for wqkv | wz | wdb (18,528 x 3,072) -> eliminates 2 launches & 2 round_bf16 calls.
         linear_mat(in, b.gdp_in.all, gdp_fuse, 1, true);
         qkv_p = gdp_fuse;
@@ -2109,7 +2286,23 @@ void Engine::Impl::attn_mixer_pre(BlockW& b, const float* in, int n) {
     const int H = g.hidden, QD = g.attn_heads * g.attn_dim;
     float* iw_p = iw;
     pmark(P_ATT_PROJ);
-    if (n == 1) {
+    if (b.attn_in.all.is_native) {
+        const int total = b.attn_in.all.rows;
+        if (n == 1) {
+            linear_native_range(b.attn_in.all, 0, total, in, 1, attn_fuse, total, 0);
+            round_bf16(attn_fuse, total, st);
+            iw_p = attn_fuse + QD + 2 * g.attn_dim;
+        } else {
+            float* const dsts[5] = {q, k, v, iw, ik};
+            const int lds[5] = {QD, g.attn_dim, g.attn_dim, g.index_heads, g.index_dim};
+            for (int i = 0; i < 5; ++i) {
+                const int r0 = b.attn_in.part_row0[i], nr = b.attn_in.part_rows[i];
+                linear_native_range(b.attn_in.all, r0, r0 + nr, in, n, dsts[i], lds[i], 0);
+                round_bf16(dsts[i], (int64_t) n * lds[i], st);
+            }
+            iw_p = iw;
+        }
+    } else if (n == 1) {
         linear_mat(in, b.attn_in.all, attn_fuse, 1, true);
         iw_p = attn_fuse + QD + 2 * g.attn_dim;
     } else if (b.attn_in.all.is_q8) {
@@ -2253,9 +2446,9 @@ bool Engine::Impl::copy_host_block(const core::FileRange& erange, int e, uint64_
     return true;
 }
 
-// --resident-experts: fill a per-expert RAM cache from the budget (skipping experts already in VRAM slots), then map
-// the rest through the file view the RAM guard may give back. The arena is filled in file-offset order so contiguous
-// ranges read once.
+    // --resident-experts: fill a per-expert RAM cache from the budget (skipping experts already in VRAM slots), then map
+    // the rest through the file view the RAM guard may give back. The arena stores each chosen expert at its own aligned
+    // size and is filled in file-offset order so contiguous ranges read once.
 bool Engine::Impl::place_host_experts(const core::FileRange& erange, const std::vector<int>& order,
                                       std::string& err) {
     constexpr uint64_t kLoadMargin = 1ull << 30;
@@ -2264,31 +2457,47 @@ bool Engine::Impl::place_host_experts(const core::FileRange& erange, const std::
     const uint64_t room = !known ? UINT64_MAX : budget > kLoadMargin ? budget - kLoadMargin : 0;
     const size_t total_exp = (size_t) n_eblocks * kExperts;
     arena_slot.assign(total_exp, -1);
-    const size_t max_ram = !known ? total_exp : (size_t) std::min<uint64_t>(total_exp, room / blob);
-    std::vector<int> chosen;
-    chosen.reserve(std::min(max_ram, total_exp));
-    for (int id : order) {
-        if (chosen.size() >= max_ram) break;
-        if (!resident[(size_t) id]) chosen.push_back(id);
-    }
+    std::vector<size_t> raw_bytes(total_exp);
+    for (int l = 0; l < n_eblocks; ++l)
+        for (int e = 0; e < kExperts; ++e) raw_bytes[(size_t) l * kExperts + (size_t) e] = block_blob[(size_t) l];
+    std::vector<int> candidates;
+    candidates.reserve(order.size());
+    for (int id : order)
+        if (!resident[(size_t) id]) candidates.push_back(id);
+    const CompactSlots arena_plan = plan_compact_slots(candidates, raw_bytes, (size_t) std::min<uint64_t>(room, SIZE_MAX));
+    std::vector<int> chosen = arena_plan.ids;
+    size_t arena_used = arena_plan.total;
     // Keep a RAM copy of the VRAM tail a prompt lends, so lending never falls back to the file.
-    if (part_cap > 0 && lend_n > 0)
-        for (int sl = std::max(0, n_slots - lend_n); sl < n_slots && chosen.size() < max_ram; ++sl)
-            chosen.push_back(order[(size_t) sl]);
+    if (part_cap > 0 && lend_n > 0) {
+        for (int sl = std::max(0, n_slots - lend_n); sl < n_slots; ++sl) {
+            const int id = exp_in_slot[(size_t) sl];
+            if (id < 0 || resident[(size_t) id] || arena_slot[(size_t) id] >= 0) continue;
+            if (std::find(chosen.begin(), chosen.end(), id) != chosen.end()) continue;
+            const size_t cap = expert_slot_bytes(raw_bytes[(size_t) id]);
+            if (arena_used > room || cap > room - arena_used) continue;
+            chosen.push_back(id);
+            arena_used += cap;
+        }
+    }
     std::sort(chosen.begin(), chosen.end());
     if (!chosen.empty()) {
-        host_arena_bytes = chosen.size() * blob;
+        arena_off.assign(chosen.size() + 1, 0);
+        for (size_t i = 0; i < chosen.size(); ++i)
+            arena_off[i + 1] = arena_off[i] + expert_slot_bytes(block_size_of(chosen[i]));
+        host_arena_bytes = arena_off.back();
         host_arena.reset(new uint8_t[host_arena_bytes]);
         for (size_t i = 0; i < chosen.size(); ++i) {
             const int id = chosen[i];
             const size_t sz = block_size_of(id);
-            if (!core::read_range_at(erange, (uint64_t) block_file_off(id), host_arena.get() + i * blob, sz, err))
+            if (!core::read_range_at(erange, (uint64_t) block_file_off(id), host_arena.get() + arena_off[i], sz, err))
                 return false;
         }
         for (size_t i = 0; i < chosen.size(); ++i) {
-            exp_src[(size_t) chosen[i]] = host_arena.get() + i * blob;
+            exp_src[(size_t) chosen[i]] = host_arena.get() + arena_off[i];
             arena_slot[(size_t) chosen[i]] = (int) i;
         }
+    } else {
+        arena_off.assign(1, 0);
     }
     bool need_view = false;
     for (size_t id = 0; id < total_exp; ++id)
@@ -2331,7 +2540,7 @@ void Engine::Impl::commit_adapt_if_ready(bool wait) {
         if (!wait && cudaEventQuery(adapt_done_ev) != cudaSuccess) return;
         if (wait) CKT(cudaEventSynchronize(adapt_done_ev));
         for (const PendingSwap& ps : adapt_pending) {
-            uint8_t* dst = (uint8_t*) slots + (size_t) ps.cold_slot * blob;
+            uint8_t* dst = slot_ptr(ps.cold_slot);
             resident[(size_t) ps.hot_id] = 1;
             slot_of_exp[(size_t) ps.hot_id] = ps.cold_slot;
             exp_in_slot[(size_t) ps.cold_slot] = ps.hot_id;
@@ -2342,7 +2551,7 @@ void Engine::Impl::commit_adapt_if_ready(bool wait) {
         bool any_d2h = false;
         for (const PendingSwap& ps : adapt_pending)
             if (ps.transfer_arena) {
-                CKT(cudaMemcpyAsync(host_arena.get() + (size_t) ps.arena_slot * blob,
+                CKT(cudaMemcpyAsync(arena_ptr(ps.arena_slot),
                                     staging + (size_t) ps.stage_slot * blob, block_size_of(ps.cold_id),
                                     cudaMemcpyDeviceToHost, copy_st));
                 any_d2h = true;
@@ -2364,7 +2573,7 @@ void Engine::Impl::commit_adapt_if_ready(bool wait) {
         if (wait) CKT(cudaEventSynchronize(adapt_d2h_ev));
         for (const PendingSwap& ps : adapt_pending) {
             if (!ps.transfer_arena) continue;
-            uint8_t* a = host_arena.get() + (size_t) ps.arena_slot * blob;
+            uint8_t* a = arena_ptr(ps.arena_slot);
             exp_src[(size_t) ps.cold_id] = a;
             exp_mapped[(size_t) ps.cold_id] = 0;
             exp_direct[(size_t) ps.cold_id] = 1;
@@ -2432,9 +2641,16 @@ void Engine::Impl::adapt_vram_slots(bool warmup) {
         const size_t lim = std::min({(size_t) mtp_cap, mtp_hots.size(), mtp_colds.size()});
         for (size_t i = 0; i < lim; ++i) {
             if (mtp_hots[i].first <= mtp_colds[i].first * kAdaptColdRatio + kAdaptColdBias - 0.10f) break;
+            const int hid = mtp_hots[i].second;
             const int cid = mtp_colds[i].second;
-            if (arena_mode && arena_slot[(size_t) cid] < 0 && slot_of_exp[(size_t) cid] >= n_slots - lend_n) continue;
-            swaps.push_back({mtp_hots[i].second, cid, slot_of_exp[(size_t) cid]});
+            const int sl = slot_of_exp[(size_t) cid];
+            if (sl < 0 || slot_cap_of(sl) < block_size_of(hid)) continue;
+            if (arena_mode && arena_slot[(size_t) cid] < 0) {
+                const int ah = arena_slot[(size_t) hid];
+                if (ah < 0 || arena_cap_of(ah) < block_size_of(cid)) continue;
+                if (sl >= n_slots - lend_n) continue;
+            }
+            swaps.push_back({hid, cid, sl});
         }
     }
     const size_t n_mtp_swaps = swaps.size();
@@ -2445,6 +2661,8 @@ void Engine::Impl::adapt_vram_slots(bool warmup) {
         const float hv = hots[hi].first;
         const int hid = hots[hi].second;
         const int hl = hid / kExperts;
+        const int ah = arena_mode ? arena_slot[(size_t) hid] : -1;
+        const size_t hsz = block_size_of(hid);
         int picked = -1;
         for (int ci = c_hint; ci < k_cold; ++ci) {
             if (cold_used[ci]) continue;
@@ -2452,8 +2670,12 @@ void Engine::Impl::adapt_vram_slots(bool warmup) {
             if (hv <= cold_v * kAdaptColdRatio + kAdaptColdBias) break;
             const int cid = colds[ci].second;
             const int cl = cid / kExperts;
+            const int sl = slot_of_exp[(size_t) cid];
+            if (sl < 0 || slot_cap_of(sl) < hsz) continue;
+            if (arena_mode && arena_slot[(size_t) cid] < 0) {
+                if (ah < 0 || arena_cap_of(ah) < block_size_of(cid) || sl >= n_slots - lend_n) continue;
+            }
             if (cl == hl || sim_cnt[cl] > min_per_block) {
-                if (arena_mode && arena_slot[(size_t) cid] < 0 && slot_of_exp[(size_t) cid] >= n_slots - lend_n) continue;
                 picked = ci;
                 break;
             }
@@ -2487,8 +2709,8 @@ void Engine::Impl::adapt_vram_slots(bool warmup) {
             exp_in_slot[(size_t) sl] = -1;
             tab_host[(size_t) cid] = nullptr;
             --block_res_cnt[(size_t) (cid / kExperts)];
-            uint8_t* dst = (uint8_t*) slots + (size_t) sl * blob;
-            const uint8_t* hot_src = host_arena.get() + (size_t) ah * blob;
+            uint8_t* dst = slot_ptr(sl);
+            const uint8_t* hot_src = arena_ptr(ah);
             const size_t hsz = block_size_of(hid), csz = block_size_of(cid);
             if (ac >= 0) {
                 CKT(cudaMemcpyAsync(dst, hot_src, hsz, cudaMemcpyHostToDevice, copy_st));
@@ -2528,7 +2750,7 @@ void Engine::Impl::adapt_vram_slots(bool warmup) {
             exp_in_slot[(size_t) sw.cold_slot] = -1;
             tab_host[(size_t) old_id] = nullptr;
             --block_res_cnt[(size_t) (old_id / kExperts)];
-            uint8_t* dst = (uint8_t*) slots + (size_t) sw.cold_slot * blob;
+            uint8_t* dst = slot_ptr(sw.cold_slot);
             CKT(cudaMemcpyAsync(dst, xfer_src[j], block_size_of(sw.hot_id), cudaMemcpyHostToDevice, copy_st));
             adapt_pending.push_back({sw.hot_id, old_id, sw.cold_slot, -1, -1, false});
         }
@@ -3307,7 +3529,7 @@ void Engine::Impl::lend_slots() {
     ring_ptr.resize(kStreamSlots);
     lent_ids.clear();
     for (int sl = n_slots - lend_n; sl < n_slots; ++sl) {
-        ring_ptr.push_back((uint8_t*) slots + (size_t) sl * blob);
+        ring_ptr.push_back(slot_ptr(sl));
         const int id = exp_in_slot[(size_t) sl];
         if (id >= 0) {
             resident[(size_t) id] = 0;
@@ -3331,17 +3553,19 @@ void Engine::Impl::restore_lent() {
     int nb = 0;
     auto upload_slot = [&](int sl, int id) {
         const int eb = id / kExperts;
-        uint8_t* dst = (uint8_t*) slots + (size_t) sl * blob;
+        const size_t sz = block_size_of(id);
+        if (sz > slot_cap_of(sl)) return;
+        uint8_t* dst = slot_ptr(sl);
         const uint8_t* src = exp_src[(size_t) id];
         if (!exp_direct[(size_t) id]) {
             if (nb == kBounceBlobs) {
                 CKT(cudaStreamSynchronize(st));
                 nb = 0;
             }
-            std::memcpy(dma_bounce_h + (size_t) nb * blob, src, blob);
+            std::memcpy(dma_bounce_h + (size_t) nb * blob, src, sz);
             src = dma_bounce_h + (size_t) nb++ * blob;
         }
-        CKT(cudaMemcpyAsync(dst, src, blob, cudaMemcpyHostToDevice, st));
+        CKT(cudaMemcpyAsync(dst, src, sz, cudaMemcpyHostToDevice, st));
         resident[(size_t) id] = 1;
         slot_of_exp[(size_t) id] = sl;
         exp_in_slot[(size_t) sl] = id;
@@ -3381,12 +3605,14 @@ void Engine::Impl::restore_lent() {
     size_t hi = 0;
     size_t fi = 0;
     for (; fi < free_slots.size() && hi < hots.size(); ++fi, ++hi) {
+        if (block_size_of(hots[hi].second) > slot_cap_of(free_slots[fi])) continue;
         upload_slot(free_slots[fi], hots[hi].second);
     }
     // If prompt heat didn't have enough distinct non-resident hits, put back untouched original lent experts.
     for (int id : lent_ids) {
         if (fi >= free_slots.size()) break;
-        if (!resident[(size_t) id] && slot_of_exp[(size_t) id] < 0) {
+        if (!resident[(size_t) id] && slot_of_exp[(size_t) id] < 0 &&
+            block_size_of(id) <= slot_cap_of(free_slots[fi])) {
             upload_slot(free_slots[fi++], id);
         }
     }
@@ -3415,7 +3641,11 @@ void Engine::Impl::restore_lent() {
             if (cl != hl && block_res_cnt[(size_t) cl] <= min_per_block) continue;
             const int sl = slot_of_exp[(size_t) cid];
             if (sl < 0) continue;
-            if (arena_mode && arena_slot[(size_t) cid] < 0 && sl >= n_slots - lend_n) continue;
+            const size_t hsz = block_size_of(hid), csz = block_size_of(cid);
+            if (slot_cap_of(sl) < hsz) continue;
+            if (arena_mode && arena_slot[(size_t) cid] < 0) {
+                if (arena_cap_of(arena_slot[(size_t) hid]) < csz || sl >= n_slots - lend_n) continue;
+            }
             resident[(size_t) cid] = 0;
             slot_of_exp[(size_t) cid] = -1;
             tab_host[(size_t) cid] = nullptr;
@@ -3425,17 +3655,17 @@ void Engine::Impl::restore_lent() {
             } else {
                 const int ah = arena_slot[(size_t) hid];
                 const int ac = arena_slot[(size_t) cid];
-                uint8_t* dst = (uint8_t*) slots + (size_t) sl * blob;
-                const uint8_t* hot_src = host_arena.get() + (size_t) ah * blob;
+                uint8_t* dst = slot_ptr(sl);
+                const uint8_t* hot_src = arena_ptr(ah);
                 if (ac >= 0) {
-                    CKT(cudaMemcpyAsync(dst, hot_src, blob, cudaMemcpyHostToDevice, copy_st));
+                    CKT(cudaMemcpyAsync(dst, hot_src, hsz, cudaMemcpyHostToDevice, copy_st));
                     swapped_ops.push_back({hid, cid, sl, ah, -1, false});
                 } else {
                     const int stg = stage_idx++ % kStreamSlots;
                     uint8_t* tmp = staging + (size_t) stg * blob;
-                    CKT(cudaMemcpyAsync(tmp, dst, blob, cudaMemcpyDeviceToDevice, copy_st));
-                    CKT(cudaMemcpyAsync(dst, hot_src, blob, cudaMemcpyHostToDevice, copy_st));
-                    CKT(cudaMemcpyAsync(host_arena.get() + (size_t) ah * blob, tmp, blob, cudaMemcpyDeviceToHost, copy_st));
+                    CKT(cudaMemcpyAsync(tmp, dst, csz, cudaMemcpyDeviceToDevice, copy_st));
+                    CKT(cudaMemcpyAsync(dst, hot_src, hsz, cudaMemcpyHostToDevice, copy_st));
+                    CKT(cudaMemcpyAsync(arena_ptr(ah), tmp, csz, cudaMemcpyDeviceToHost, copy_st));
                     swapped_ops.push_back({hid, cid, sl, ah, stg, true});
                 }
                 ++block_res_cnt[(size_t) hl];
@@ -3446,13 +3676,13 @@ void Engine::Impl::restore_lent() {
         if (arena_mode && !swapped_ops.empty()) {
             CKT(cudaStreamSynchronize(copy_st));
             for (const PendingSwap& ps : swapped_ops) {
-                uint8_t* dst = (uint8_t*) slots + (size_t) ps.cold_slot * blob;
+                uint8_t* dst = slot_ptr(ps.cold_slot);
                 resident[(size_t) ps.hot_id] = 1;
                 slot_of_exp[(size_t) ps.hot_id] = ps.cold_slot;
                 exp_in_slot[(size_t) ps.cold_slot] = ps.hot_id;
                 tab_host[(size_t) ps.hot_id] = dst;
                 if (ps.transfer_arena) {
-                    uint8_t* a = host_arena.get() + (size_t) ps.arena_slot * blob;
+                    uint8_t* a = arena_ptr(ps.arena_slot);
                     exp_src[(size_t) ps.cold_id] = a;
                     exp_mapped[(size_t) ps.cold_id] = 0;
                     exp_direct[(size_t) ps.cold_id] = 1;

@@ -7,14 +7,15 @@ Code: `amperite/sm86/models/mistral5/{engine.cpp,adapter.cpp,cpu_experts.cpp}`, 
 
 | Part | Where | How |
 |---|---|---|
-| trunk, head, mtp matrices | VRAM (BF16 or Q8_0 `q8_planes`) | read through a 64 MiB pinned stage; Q8_0 repacked via `q8_planes` + transposed scales for prefill; native-IQ packs dequantise IQ/K/Q8_0 dense slices to BF16 at load (`iq_dequant_f32` + `fp32_to_bf16`) |
+| trunk, head, mtp matrices | VRAM: BF16, Q8_0 `q8_planes`, or raw native slices | read through a 64 MiB pinned stage; BF16 stays raw, pure Q8_0 repacks to `q8_planes` + transposed scales for prefill, and native-IQ/mixed IQ/Q8_0/BF16 slices stay raw GGUF segments (`MatW::seg`). Decode runs raw segments through `iq_mmvq` (Q8_1 activations) for quantized slices and `bf16_gemv` for BF16 slices; prompts (`n > 8`) through `prefill::mmq` for quantized segments and `bf16_linear_strided` for BF16 segments. No dense weight is expanded to BF16 at load: dense runtime is the pack's raw ~2.15 GiB (trunk + MTP) instead of 9.31 GiB |
 | embedding | regular host RAM (BF16 or Q8_0) | gathered on CPU into pinned buffer and copied H2D per step |
 | routed experts | regular host RAM per block + VRAM slots | scalar/AVX2 CPU and shared `native_expert_grouped` GPU kernels for native-IQ raw slices; planar MXFP4 blobs use the existing `experts.cu`/`CpuExpertPool` kernels; `mtp0` skipped when `--spec < 2` |
 | GDP, KV, indexer state | VRAM, sized for `--max-context` | `attn_ws` chunked to 64 rows; `--kv bf16` (default) or `int8` |
 
 Projections sharing the same input are fused at load: GDP `wq|wk|wv|wo_gate|w_decay|w_beta` (`18528 x 3072`), GDP
 `q|k|v` conv (`16896 x 4`), and Attention `wq|wk|wv|weights_proj|wk_idx` (`4740 x 3072`). At `n == 1`, each fused
-projection executes in a single GEMV launch; at `n > 1`, Q8_0 uses segmented MMVQ/GEMM.
+projection executes in one GEMV launch for homogeneous BF16/Q8_0; native mixed segments write each segment directly into
+the fused contiguous output. At `n > 1`, native mixed segments run per joined part into its strided destination.
 
 ## Hybrid expert tier & adaptive cache
 
@@ -26,11 +27,15 @@ projection executes in a single GEMV launch; at `n > 1`, Q8_0 uses segmented MMV
   `shared_expert` and VRAM-resident experts. `experts_combine_hybrid` sums masked GPU outputs with the small `[n, 768]`
   CPU partial sum.
 - **Native-IQ experts**: each block carries per-expert `[up | down]` raw GGUF rows with its own type and byte size
-  (`meta.experts.format = "iq_native"`, `block_bytes`, `up_types`, `down_types`; `experts.layout` v7). Runtime slots
-  use the widest block as stride (`blob`), while mapped/host copies and all swap/upload copies use each block's exact
-  bytes. The prompt-part path is not allocated for native-IQ packs; prompts run the eager 256-row chunk path (`moe_ffn`,
-  including its DMA batches) and decode keeps the CUDA-graph route/pre/post flow with native expert dispatch outside the
-  graphs. Dense IQ/K/Q8_0 slices are dequantised to BF16 once at load; dense BF16 matrices stay raw.
+  (`meta.experts.format = "iq_native"`, `block_bytes`, `up_types`, `down_types`; `experts.layout` v7).
+- **Compact memory**: every VRAM expert slot and every RAM arena entry is a 256-byte-aligned span of its expert's exact
+  block size (`slot_plan.hpp`), so the MTP block's larger size (3,342,336 B) no longer pads trunk slots or the arena;
+  slot capacities are checked before adaptive swaps. On the native pack with the required flags: 11,156 of 14,848
+  experts in VRAM (18.13 GiB, 1,704 KiB average slot), 3,692 in RAM (6.00 GiB, 0 mapped) versus the old uniform-stride
+  `4,136` slots and `10,712` arena copies (`33.34 GiB`). The prompt-part path is not allocated for native-IQ packs;
+  prompts run the eager 256-row chunk path (`moe_ffn`, including its DMA batches) and decode keeps the CUDA-graph
+  route/pre/post flow with native expert dispatch outside the graphs. Dense IQ/Q8_0/BF16 slices stay in raw native form
+  and execute through `iq_mmvq`/MMQ (see Load).
 - **Prefill (`n > 8`)**: the 256-row chunk path sends misses with `>= 4` pairs through the pinned DMA stage and `<= 3`
   pairs to CPU. Prompt parts (`n >= 512`, one part up to 16,384 rows) run resident experts on GPU, misses with `<= 8`
   pairs on a compact CPU token set, and the remaining misses stream once per layer through `copy_st` (up to 384 pinned
@@ -48,9 +53,9 @@ projection executes in a single GEMV launch; at `n > 1`, Q8_0 uses segmented MMV
   non-resident expert stays RAM-backed and prompt-lent tail slots never fall back to the file. `--expert-profile` /
   `--expert-profile-save` seed and export rankings.
 - **`--resident-experts`**: the VRAM slots fill from the file first; the host RAM cache then takes individual
-  expert blobs (skipping experts already in VRAM slots) up to the RAM budget, and keeps a copy of the tail slots a
-  prompt lends. Prompt heat promotes at most 256 experts at part end. The rest is read through a file mapping the RAM
-  guard gives back under pressure. Off: every block is copied, and the load stops when RAM runs out.
+  expert blobs (skipping experts already in VRAM slots) at their exact compact sizes up to the RAM budget, and keeps a
+  copy of the tail slots a prompt lends. Prompt heat promotes at most 256 experts at part end. The rest is read through
+  a file mapping the RAM guard gives back under pressure. Off: every block is copied, and the load stops when RAM runs out.
 - **CPU pool size**: `--pool-workers` / `--pool-affinity` as for the other models; with neither, all hardware threads
   less 2, at most 14.
 
@@ -64,9 +69,10 @@ through initial GDP/dense blocks), per-block `pre` (previous `moe_tail` + any st
 (final `moe_tail` + trailing GDP/dense blocks + `head_rows`). Only `pos`-dependent attention kernels and dynamic MoE
 expert dispatch execute outside the graphs.
 
-Prompts (`n > 8`) execute eagerly: parts up to 16,384 rows run sub-chunks of 256 rows with `PQ8::gemm` (Q8_0) /
-`bf16_linear` (BF16) and one wide grouped expert pass per layer; shorter chunks use the per-chunk path. Decode graphs
-commit finished cache swaps before each MoE layer's dispatch.
+Prompts (`n > 8`) execute eagerly: parts up to 16,384 rows (legacy packs) run sub-chunks of 256 rows with `PQ8::gemm`
+(Q8_0) / `bf16_linear` (BF16) / `prefill::mmq` (raw native IQ/Q8_0 segments) and one wide grouped expert pass per layer;
+shorter chunks and native-IQ packs use the per-chunk path. Decode graphs commit finished cache swaps before each MoE
+layer's dispatch.
 
 ## Images (`--vision`)
 

@@ -47,4 +47,5 @@ Default mode converts K-quant experts and requantises IQ experts to planar MXFP4
 `--attach-from` requires `--native-iq` and a Mistral 5 pack with the same geometry, dense config and MoE labels. For the
 26.2 GiB IQ2_XXS GSQ-RCO checkpoint plus attached MTP/vision the native-IQ pack is 29.5 GiB instead of 57.3 GiB in the
 requantising path (dense stays ~3.6 GiB raw instead of 9.3 GiB BF16, and experts stay ~24.1 GiB raw instead of 46.2 GiB
-MXFP4). The engine dequantises dense slices to BF16 at load and runs the raw experts directly (see `engine.md`).
+MXFP4). The engine keeps dense slices raw and runs them natively (`iq_mmvq` decode, MMQ prompt) and runs the raw experts
+directly; compact per-expert slots/arena remove the uniform MTP-stride padding (see `engine.md`).

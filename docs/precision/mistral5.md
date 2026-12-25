@@ -9,13 +9,14 @@ Design: [amperite/docs/mistral5](../../amperite/docs/mistral5/README.md). Status
 |---|---|---|
 | routed experts (legacy packs) | MXFP4 planar (E2M1, E8M0 per 32) | as stored on GPU TC and AVX2 CPU |
 | routed experts (native-IQ packs) | raw GGUF IQ1/IQ2/IQ3 slices `[up | down]`, type per block | shared native IQ kernels (GPU `q8_1`, CPU `Q8_K` activations), `relu2_cap=16` |
-| trunk, head, `mtp_linear`, MTP projections | BF16 or Q8_0 (release `qscale_weight` unused); native-IQ packs also raw IQ/Q8_0/K-quant slices | BF16 as stored, Q8_0 repacked to `q8_planes`, or IQ/Q8_0/K slices dequantised to BF16 at load (`iq_dequant_f32` -> `fp32_to_bf16`) |
+| trunk, head, `mtp_linear`, MTP projections | BF16 or Q8_0 (release `qscale_weight` unused); native-IQ packs also raw IQ/Q8_0/K-quant slices | BF16 as stored, pure Q8_0 repacked to `q8_planes`, or raw GGUF slices kept as `MatW` segments (`iq_mmvq` decode with Q8_1 activations, `prefill::mmq` prompt, `bf16_linear_strided` for BF16 slices); no dense expansion to BF16 at load |
 | embedding | BF16 or Q8_0 | host RAM, row-gathered and rounded to BF16 per token |
 | norms, biases, router gate, conv, logits | BF16 / F32 | as stored (BF16 norms widened exactly to fp32 where needed) |
 
 The release's reference fake-quantises the "FP8" projections to MXFP8 weights and quantises their activations to MXFP8 on
 the fly. The engine does neither on BF16 packs (activations stay fp32, rounded to bf16 at the reference's points). On Q8_0
-packs (such as `mistral5` MC-MXFP4-Q8_0 GGUFs), dense matrices stay in native Q8_0 without dequantising to BF16.
+packs (such as `mistral5` MC-MXFP4-Q8_0 GGUFs), dense Q8_0 matrices stay in native Q8_0 without dequantising to BF16. On
+native-IQ packs, IQ/Q8_0/BF16 dense slices stay raw (including mixed Q8_0+BF16 joined projections).
 
 ## Activations and accumulation
 
@@ -44,6 +45,13 @@ packs (such as `mistral5` MC-MXFP4-Q8_0 GGUFs), dense matrices stay in native Q8
 - Q8_0 packs: decode windows (`n <= 8`) use `q8_quantize_sm86` + `q8_gemv_sm86` / `q8_gemv_sm86_segments` (in chunks of
   up to 4 tokens); prompts (`n > 8`) use `prefill::q8::gemm` / `gemm_segmented` (INT8 Tensor Core DP4A/IMMA, fp32
   accumulation).
+- Native/mixed dense slices: decode windows (`n <= 8`) quantize activations to Q8_1 (`quantize_q8_1_rows`) and run raw
+  IQ/K/Q8_0 slices through `iq_mmvq` (K-quant/IQ decode-once kernels; Q6_K through `native_mmvq`) and BF16 slices through
+  `bf16_gemv_fp32_mmvf_multi` with strided output into joined part destinations; prompts (`n > 8`) use `prefill::mmq`
+  (quantized segment according to its type, `quantize` + tensor-core `Context::run`) and `bf16_linear_strided` for BF16
+  slices. Against the double over ggml-dequantized rows, `mistral5_iq_test` measures RMS 5.1e-3..5.6e-3 for decode and
+  prompt on IQ1_S/IQ1_M/IQ2_S/IQ2_XXS/IQ2_XS/IQ3_S/IQ3_XXS/Q8_0/Q6_K at 3072 wide × 128 rows; output striding is
+  bit-identical to a contiguous product with guarded cells intact.
 - Trunk MoE blocks follow `shortcut_moe_pos1`: the shortcut read for the router and `routed_expert_down_proj` is taken
   from the block's input wide-residual streams before the mixer updates them. (MTP has no wide streams and reads the
   post-attention residual.)
@@ -75,8 +83,9 @@ Window invariance (one pass of `T` tokens equals narrower passes) is checked bit
 - Prompt parts keep every non-resident expert RAM-backed: adaptive cache eviction copies the cold blob from its VRAM slot
   to the promoted expert's host arena slot through a staging slot, so the CPU path never reads the file mapping after
   warm-up (the `resident experts:` line counts 0 mapped). Initial VRAM slots are filled by descending router bias per
-  block (unless `--expert-profile` ranks them); because resident (GPU) and offloaded (CPU) experts differ in summation
-  order, a different initial placement can flip a rare greedy tie as the adaptive cache can.
+  block (unless `--expert-profile` ranks them); VRAM slots and RAM arena entries are compact per-expert aligned spans
+  (the MTP block keeps its own larger size), and swaps check slot/arena capacity before committing, so placement changes
+  can flip a rare greedy tie as the adaptive cache can.
 
 ## Packs from a GGUF
 
@@ -91,11 +100,12 @@ Window invariance (one pass of `T` tokens equals narrower passes) is checked bit
   - `--native-iq`: dense matrices keep raw source bytes/dtype (only GDP `(update,head)` row reorder copied losslessly
     and F32 vectors converted to BF16/F32 release values), experts keep raw `[up|down]` GGUF slices with per-block
     types/sizes, and `--attach-from PACK` copies MTP/vision sections (old planar MXFP4 `mtp0` blobs losslessly repacked
-    to GGML MXFP4 type 39). The engine dequantises dense IQ/Q8_0 slices to BF16 at load; experts are not double
+    to GGML MXFP4 type 39). The engine keeps dense slices raw and executes them natively; experts are not double
     quantized. For the 26.2 GiB IQ2_XXS source this gives a 29.5 GiB pack versus 57.3 GiB in the requantising path.
 
 ## Quality gate
 
 Not yet scored with `basalt-bench --kld` against a BF16/release reference. `--kv int8` against `--kv bf16` is not yet
 scored either; its error against the bf16 cache is checked in `kernels_parity.cpp` (`sparse_mqa_int8 vs bf16 cache`). Greedy decode parity between `--spec 0`,
-`--spec 2`, and `--spec 4` and batched prefill coherence have been verified on the packed MC-MXFP4-Q8_0 model on RTX 3090.
+`--spec 2`, and `--spec 4` and batched prefill coherence have been verified on the packed MC-MXFP4-Q8_0 model and the
+native-IQ pack (`--spec 0` and `--spec 2` agree on 12 greedy tokens after a 20-token prompt) on RTX 3090.

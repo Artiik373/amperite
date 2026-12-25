@@ -2,9 +2,10 @@
 
 ## Verified (RTX 3090 sm_86 @ 290.5 W, Windows x64, CUDA 13.5)
 
-All tests pass: `mistral5_geometry_test`, `mistral5_kernels_parity`, `mistral5_cpu_experts_test`, `mistral5_iq_test`
-(pack and kernel cases), `test_mistral5_tekken.py`, `test_mistral5_gguf_pack.py`. Platform-boundary and stderr-logging
-checks pass with 0 hits.
+All tests pass: `mistral5_geometry_test`, `mistral5_compact_memory_test`, `mistral5_kernels_parity`,
+`mistral5_cpu_experts_test`, `mistral5_iq_test` (pack and kernel cases), `test_mistral5_tekken.py`,
+`test_mistral5_gguf_pack.py`, `test_checkpoint_mistral5.py`. Platform-boundary and stderr-logging checks pass with 0
+hits.
 
 ### Kernel microbenches (RTX 3090 @ 290.5 W)
 
@@ -103,15 +104,25 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
   inverse of the old planar MXFP4 blob; all pack sections verify. Engine loader validates native `block_bytes` against
   `NativeExpertLayout`/`NativeFmt` (768->4096->768, `relu2_cap=16`).
 - Parity (`mistral5_iq_test`): 12 unique `(up_type,down_type)` pairs at real geometry vs double dequantized reference:
-  CPU relative 9.1e-3 to 1.33e-2, GPU 5.7e-3 to 8.40e-3, CPU-GPU 1.0e-2 to 1.46e-2 (activation quantization only);
-  `fp32_to_bf16` 0/4097 differ, `experts_weight_bf16` bitwise. Existing `mistral5_kernels_parity` and
+  CPU relative 9.1e-3 to 1.33e-2, GPU 5.7e-3 to 8.40e-3, CPU-GPU 1.0e-2 to 1.46e-2 (activation quantization only).
+  Native dense projection paths for types 16/17/18/19/21/22/29/8/14: decode (`iq_mmvq`, Q6_K via `native_mmvq`) RMS
+  5.1e-3 to 5.6e-3, prompt (MMQ) RMS 5.2e-3 to 5.5e-3, strided output bit-equal with untouched guards;
+  `bf16_linear_strided` bit-equal to `bf16_linear`; `experts_weight_bf16` bitwise.
+  `mistral5_compact_memory_test` passes. Existing `mistral5_kernels_parity`, `mistral5_geometry_test` and
   `mistral5_cpu_experts_test` remain PASS.
-- Engine smoke (RTX 3090 @ 290.5 W, required flags `--vram-reserve-mib 1600 --ram-reserve-mib 4096 --resident-experts
-  --kv int8`): spec2 20-token prompt prefill 264 ms, 8 tokens 169 ms (3/4 draft windows accepted); 299-token prompt
-  prefill 673 ms; 20-token greedy decode 548 ms with adaptive swaps; CPU-only (`--vram-reserve-mib 30000`, no slots)
-  3-token prompt 827 ms / 1 token; `--vision` stages image encoder 3.11 GiB; spec0 and spec2 greedy tokens agree.
-  Dense stays BF16 at runtime (IQ/Q8_0 dense dequantised once at load); native experts run from raw slices with the
-  shared IQ kernels; prompt parts fall back to chunked eager prefill for native packs.
+- Runtime memory (compact slots/arena, dense raw): on the required flags the native pack places **11,156 of 14,848**
+  experts in VRAM (**18.13 GiB**, 1,704 KiB average slot; MTP slots own their 3,342,336 B size instead of padding trunk
+  slots) and **3,692** in a page-locked RAM arena (**6.00 GiB**, 0 mapped), versus the earlier `4,136` uniform-stride
+  slots (`12.87 GiB` allocated for roughly 6.9 GiB of expert data) and `10,712` arena copies (`33.34 GiB`). Dense weights
+  stay raw (trunk + MTP ~2.15 GiB instead of 9.31 GiB BF16); CPU-only (`--vram-reserve-mib 30000`, spec0) puts all 14,336
+  non-MTP experts in the compact RAM arena at **22.54 GiB**. `--vision` still stages the 3.11 GiB encoder (10,631 slots,
+  17.28 GiB).
+- Engine smoke (RTX 3090 @ 290.5 W, required flags `--vram-reserve-mib 1600 --ram-reserve-mib 4096
+  --resident-experts --kv int8`): spec2 20-token prompt prefill 160 ms (19 tokens), 12 tokens 150 ms (4/7 drafts
+  accepted); spec0 same 12 greedy tokens agree; 299-token prompt prefill 564 ms; 3-token prompt CPU-only 205 ms;
+  legacy planar-MXFP4 Q8_0 pack spec2 still runs (MTP drafts, same flags). Native dense stays in raw IQ/Q8_0/BF16
+  segments (`iq_mmvq` decode, `prefill::mmq` prompt, `bf16_linear_strided` for BF16 slices); native experts run from
+  raw slices with the shared IQ kernels; prompt parts remain disabled for native packs (eager 256-row chunks).
 
 ## Upstream v0.11 merge kernel wins (local merge, not pushed)
 

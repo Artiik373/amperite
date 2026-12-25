@@ -232,7 +232,7 @@ public:
 
     std::vector<CardExperts> experts_by_card() const override {
         const int64_t slots = eng_.cached_experts();
-        return {{0, slots, (uint64_t) slots * expert_blob_bytes(ExpertDims{})}};
+        return {{0, slots, (uint64_t) eng_.cached_expert_bytes()}};
     }
 
     std::vector<CardKv> kv_by_card() const override { return {{0, (uint64_t) eng_.kv_bytes()}}; }

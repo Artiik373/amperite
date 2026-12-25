@@ -66,6 +66,7 @@ public:
     bool mtp_active() const;
     bool vision_active() const;
     int cached_experts() const;
+    int64_t cached_expert_bytes() const;
     int total_experts() const;
     int64_t kv_bytes() const;
     void expert_stats(uint64_t& lookups, uint64_t& host) const;
