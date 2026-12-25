@@ -29,6 +29,7 @@ python3 amperite/drift.py --bump                    # only after every drifted f
 ```
 
 Post-merge traps to check:
+- Community runs under `docs/community/runs` are upstream's hardware, not Amperite's: delete every run file that came from upstream (`upstream != us`; a conflicted run is removed with `git rm`). Only runs from sm_86/Ampere cards stay; `sync.sh` does this on a clean merge and notes it in the report.
 - `src/models/qwen4exp/kernels/dec_moe_prelude.cuh` directly `#include`s `src/kernels/cuda/iq_kernels.cu` (bypassing `twins.cmake`), so `src/kernels/cuda/iq_kernels{,_launch}` must remain Ampere-clean.
 - When a twin changes a shared buffer layout or format (for example, BF16 vs NVFP4 `a4_rows()` in `museglimmer`), check peer/split callers and `include/` headers in the same pass.
 - Do not leave converter twins (`amperite/sm86/tools/convert/`) behind `tools/convert/` — new model `--checkpoint`/`--drafter`/`--verify` flags route through the twin.

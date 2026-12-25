@@ -33,6 +33,14 @@ if conflicts=$(git merge-tree --write-tree --name-only "origin/$base" upstream/m
   echo clean > "$out/status"
   git checkout -q -B sync/upstream "origin/$base"
   git merge -q --no-ff --no-edit -m "merge: upstream basalt $tip ($count commits)" upstream/main
+  # Community runs are upstream hardware, not Amperite's: delete every run file the merge took from upstream (upstream != us).
+  upstream_runs=$(git diff --name-only --diff-filter=AM "origin/$base" HEAD -- docs/community/runs || true)
+  if [ -n "$upstream_runs" ]; then
+    printf '%s\n' "$upstream_runs" | while IFS= read -r run; do
+      git rm -q -- "$run"
+    done
+    git commit -q -m "community: drop upstream runs from sync"
+  fi
   {
     echo "The merge is clean. Amperite's own changes to Basalt files are listed in \`amperite/overrides.toml\`; those whose"
     echo "upstream copy changed need a look (\`python3 amperite/drift.py --diff\` shows what to port):"
@@ -40,6 +48,12 @@ if conflicts=$(git merge-tree --write-tree --name-only "origin/$base" upstream/m
     echo '```'
     python3 amperite/drift.py --upstream upstream/main || true
     echo '```'
+    echo
+    if [ -n "$upstream_runs" ]; then
+      echo "Community runs (upstream != us): deleted $(printf '%s\n' "$upstream_runs" | wc -l | tr -d ' ') upstream run file(s); only Amperite's sm_86/Ampere runs stay."
+    else
+      echo "Community runs (upstream != us): none from upstream."
+    fi
   } >> "$out/report.md"
 else
   echo conflict > "$out/status"
@@ -55,5 +69,12 @@ else
     echo '```'
     printf '%s\n' "$conflicts" | sed -n '2,$p' | grep -vE '^(CONFLICT|Auto-merging)' | sort -u | head -80
     echo '```'
+    case "$conflicts" in
+      *docs/community/runs/*)
+        echo
+        echo "Community runs (upstream != us): delete every conflicted run under \`docs/community/runs/\` (\`git rm\`);"
+        echo "only Amperite's own sm_86/Ampere runs stay."
+        ;;
+    esac
   } >> "$out/report.md"
 fi
