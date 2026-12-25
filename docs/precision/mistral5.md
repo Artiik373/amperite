@@ -7,8 +7,9 @@ Design: [amperite/docs/mistral5](../../amperite/docs/mistral5/README.md). Status
 
 | Tensor | Stored | Engine reads |
 |---|---|---|
-| routed experts | MXFP4 planar (E2M1, E8M0 per 32) | as stored on GPU TC and AVX2 CPU |
-| trunk, head, `mtp_linear`, MTP projections | BF16 or Q8_0 (release `qscale_weight` unused) | BF16 as stored, or Q8_0 repacked to `q8_planes` at load |
+| routed experts (legacy packs) | MXFP4 planar (E2M1, E8M0 per 32) | as stored on GPU TC and AVX2 CPU |
+| routed experts (native-IQ packs) | raw GGUF IQ1/IQ2/IQ3 slices `[up | down]`, type per block | shared native IQ kernels (GPU `q8_1`, CPU `Q8_K` activations), `relu2_cap=16` |
+| trunk, head, `mtp_linear`, MTP projections | BF16 or Q8_0 (release `qscale_weight` unused); native-IQ packs also raw IQ/Q8_0/K-quant slices | BF16 as stored, Q8_0 repacked to `q8_planes`, or IQ/Q8_0/K slices dequantised to BF16 at load (`iq_dequant_f32` -> `fp32_to_bf16`) |
 | embedding | BF16 or Q8_0 | host RAM, row-gathered and rounded to BF16 per token |
 | norms, biases, router gate, conv, logits | BF16 / F32 | as stored (BF16 norms widened exactly to fp32 where needed) |
 
@@ -65,6 +66,12 @@ Window invariance (one pass of `T` tokens equals narrower passes) is checked bit
   clamped at `4.97f`) and the same bf16 rounding points as GPU experts. Prompt parts route low-multiplicity misses
   (`<= 8` pairs) through the same CPU path and combine their compact partial sums in the GPU combine kernel; as in
   decode, a resident-vs-CPU placement change can flip a greedy tie through the two kernels' small order difference.
+- GPU routed experts for native-IQ packs (`native_expert_grouped`, shared IQ kernels): weights stay in their GGUF IQ
+  blocks; activations are `q8_1` (32-value blocks) and weights are decoded once per group; `relu2_cap = 16` fused
+  half-warp kernel (types 16/17/18/19/22/29/39). Against the double over ggml-dequantised rows, GPU relative error is
+  `5.7e-3` to `8.4e-3` and CPU (`Q8_K` activations) `9.1e-3` to `1.33e-2`; CPU-vs-GPU differs by `1.0e-2` to `1.46e-2`.
+  CPU and GPU both process tokens without cross-token reduction dependence; placement on CPU vs GPU can therefore flip a
+  rare greedy tie.
 - Prompt parts keep every non-resident expert RAM-backed: adaptive cache eviction copies the cold blob from its VRAM slot
   to the promoted expert's host arena slot through a staging slot, so the CPU path never reads the file mapping after
   warm-up (the `resident experts:` line counts 0 mapped). Initial VRAM slots are filled by descending router bias per
@@ -78,8 +85,14 @@ Window invariance (one pass of `T` tokens equals narrower passes) is checked bit
 - `mistral5` (e.g. MC-MXFP4-Q8_0): native GGML MXFP4 experts are repacked bit-losslessly to planar MXFP4 (no
   dequant/requant); Q8_0 dense matrices, head, embedding, and MTP weights are carried directly as Q8_0; F32 norms, gates,
   convs, and wide-residual logits are BF16-exact and carried directly; `router_biases` stays F32.
-- `nemochonk` (llama.cpp K-quant): dense weights are dequantised to BF16, experts are requantised to MXFP4 (relative RMSE
-  ~0.07), and wide-residual/`A_log` transforms are inverted. No MTP section.
+- `nemochonk` (llama.cpp K-quant/IQ):
+  - Default: dense weights dequantised to BF16, experts requantised to planar MXFP4 (relative RMSE ~0.07, a second
+    quantization for IQ sources), wide-residual/`A_log` transforms inverted. No MTP section.
+  - `--native-iq`: dense matrices keep raw source bytes/dtype (only GDP `(update,head)` row reorder copied losslessly
+    and F32 vectors converted to BF16/F32 release values), experts keep raw `[up|down]` GGUF slices with per-block
+    types/sizes, and `--attach-from PACK` copies MTP/vision sections (old planar MXFP4 `mtp0` blobs losslessly repacked
+    to GGML MXFP4 type 39). The engine dequantises dense IQ/Q8_0 slices to BF16 at load; experts are not double
+    quantized. For the 26.2 GiB IQ2_XXS source this gives a 29.5 GiB pack versus 57.3 GiB in the requantising path.
 
 ## Quality gate
 

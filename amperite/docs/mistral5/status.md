@@ -2,8 +2,9 @@
 
 ## Verified (RTX 3090 sm_86 @ 290.5 W, Windows x64, CUDA 13.5)
 
-All tests pass: `mistral5_geometry_test`, `mistral5_kernels_parity`, `mistral5_cpu_experts_test`,
-`test_mistral5_tekken.py`, `test_mistral5_gguf_pack.py`. Platform-boundary and stderr-logging checks pass with 0 hits.
+All tests pass: `mistral5_geometry_test`, `mistral5_kernels_parity`, `mistral5_cpu_experts_test`, `mistral5_iq_test`
+(pack and kernel cases), `test_mistral5_tekken.py`, `test_mistral5_gguf_pack.py`. Platform-boundary and stderr-logging
+checks pass with 0 hits.
 
 ### Kernel microbenches (RTX 3090 @ 290.5 W)
 
@@ -89,6 +90,28 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
 - Tool-call grammar and parser.
 - Running-state checkpoints and conversation cells (`running_state`, `save_cells`).
 - Multi-slot batching and `basalt-bench --kld` quality gate against a release reference.
+
+## Native-IQ GGUF pack (option 3)
+
+- Converter path: `mistral5_gguf_pack.py --native-iq [--attach-from PACK]` for legacy `nemochonk` IQ/Q8_0 GGUFs.
+  `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf` (28,141,301,344 B = 26.19 GiB; experts 22.54 GiB, dense 3.66
+  GiB) becomes `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS-native.basalt` at **31,646,157,329 B = 29.47 GiB**:
+  raw IQ dense trunk 3.57 GiB, raw native-IQ expert slices 24.13 GiB (28 MoE blocks plus copied GGML MXFP4 `mtp0`
+  1.59 GiB), copied vision 1.67 GiB, MTP 0.08 GiB, tokenizer/meta ~0.01 GiB. The old requantising path wrote 57.3 GiB
+  for the same source because it expanded experts to planar MXFP4 (46.22 GiB) and dense to BF16 (9.31 GiB).
+- Data checks: every MoE block/expert 0 and 511 slice byte-identical to the source GGUF; `mtp0` expert 0/511 lossless
+  inverse of the old planar MXFP4 blob; all pack sections verify. Engine loader validates native `block_bytes` against
+  `NativeExpertLayout`/`NativeFmt` (768->4096->768, `relu2_cap=16`).
+- Parity (`mistral5_iq_test`): 12 unique `(up_type,down_type)` pairs at real geometry vs double dequantized reference:
+  CPU relative 9.1e-3 to 1.33e-2, GPU 5.7e-3 to 8.40e-3, CPU-GPU 1.0e-2 to 1.46e-2 (activation quantization only);
+  `fp32_to_bf16` 0/4097 differ, `experts_weight_bf16` bitwise. Existing `mistral5_kernels_parity` and
+  `mistral5_cpu_experts_test` remain PASS.
+- Engine smoke (RTX 3090 @ 290.5 W, required flags `--vram-reserve-mib 1600 --ram-reserve-mib 4096 --resident-experts
+  --kv int8`): spec2 20-token prompt prefill 264 ms, 8 tokens 169 ms (3/4 draft windows accepted); 299-token prompt
+  prefill 673 ms; 20-token greedy decode 548 ms with adaptive swaps; CPU-only (`--vram-reserve-mib 30000`, no slots)
+  3-token prompt 827 ms / 1 token; `--vision` stages image encoder 3.11 GiB; spec0 and spec2 greedy tokens agree.
+  Dense stays BF16 at runtime (IQ/Q8_0 dense dequantised once at load); native experts run from raw slices with the
+  shared IQ kernels; prompt parts fall back to chunked eager prefill for native packs.
 
 ## Upstream v0.11 merge kernel wins (local merge, not pushed)
 

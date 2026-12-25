@@ -111,6 +111,8 @@ void index_topk(const IndexDims& d, const uint8_t* q8, const float* wq, const ui
 /// y [T][n_out] = bf16(x [T][n_in]) . w^T for a BF16 weight w [n_out][n_in], fp32 accumulation, y rounded to bf16 when
 /// round_out. For the prompt path; n_in a multiple of 32. One token at a time is bf16_gemv's.
 void bf16_linear(const float* x, const uint16_t* w, float* y, int n_tokens, int n_in, int n_out, bool round_out, void* stream);
+/// Convert n fp32 values to BF16 bits (round-to-nearest-even) on the device.
+void fp32_to_bf16(const float* x, uint16_t* out, int64_t n, void* stream);
 
 enum class Q8Epilogue : int { Plain = 0, Bf16 = 1, ClampedRelu2 = 2 };
 
@@ -202,6 +204,11 @@ void experts_forward(const ExpertDims& d, const uint8_t* const* blobs, const Exp
 void experts_groups(const ExpertDims& d, const uint8_t* const* blobs, const ExpertGroup* groups, const int32_t* n_groups,
                     const float* x, const float* weights, int n_tokens, uint16_t* h_ws, float* y_ws, int first, int end,
                     void* stream, bool h_by_group = false);
+
+/// Apply the router weights and BF16 rounding to native-IQ expert outputs: y_ws[p][:] = bf16(y_ws[p][:] * weights[p])
+/// for pairs p whose gpu_mask[p] is nonzero (gpu_mask may be null: every pair).
+void experts_weight_bf16(const ExpertDims& d, float* y_ws, const float* weights, const uint8_t* gpu_mask, int n_pairs,
+                         void* stream);
 
 constexpr int kExpertGroupRowsW = 32;  ///< pairs of one expert handled together on the wide prompt path
 

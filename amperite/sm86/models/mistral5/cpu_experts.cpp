@@ -265,6 +265,12 @@ struct CpuExpertPool::Impl {
     int n_jobs = 0;
     int n_tokens = 0;
     float* out_accum = nullptr;
+    bool native = false;
+    kernels::cpu::NativeFmt nfmt;
+    std::vector<uint8_t> n_act;      // [n_tokens][nfmt.act_bytes]
+    std::vector<uint8_t> n_hq;       // [total_pairs][nfmt.h_bytes]
+    std::vector<float> n_h;          // [total_pairs][nfmt.n_ff]
+    std::vector<int> n_pair_off;     // [n_jobs + 1]
 
     // Active parallel copy_blobs description (mode == 1).
     uint8_t* const* copy_dsts = nullptr;
@@ -392,6 +398,45 @@ struct CpuExpertPool::Impl {
         }
     }
 
+    void run_w1_chunk_native(int j, int ch) {
+        const CpuExpertJob& job = jobs[j];
+        const int r0 = ch * kW1RowsPerTask;
+        const int r1 = std::min((int) nfmt.n_ff, r0 + kW1RowsPerTask);
+        const int base = n_pair_off[(size_t) j];
+        const void* actp[kExpertGroupRows];
+        float* ffp[kExpertGroupRows];
+        for (int rr = 0; rr < job.n; ++rr) {
+            actp[rr] = n_act.data() + (size_t) job.tok[rr] * nfmt.act_bytes;
+            ffp[rr] = n_h.data() + (size_t) (base + rr) * (size_t) nfmt.n_ff;
+        }
+        kernels::cpu::native_gu_rows(nfmt, job.blob, actp, job.n, ffp, r0, r1);
+    }
+
+    void prepare_native_hq(int j) {
+        const CpuExpertJob& job = jobs[j];
+        const int base = n_pair_off[(size_t) j];
+        for (int rr = 0; rr < job.n; ++rr) {
+            const float* hp = n_h.data() + (size_t) (base + rr) * (size_t) nfmt.n_ff;
+            void* hqp = n_hq.data() + (size_t) (base + rr) * nfmt.h_bytes;
+            kernels::cpu::native_quant_h(nfmt, hp, hqp);
+        }
+    }
+
+    void run_w2_chunk_native(int j, int ch) {
+        const CpuExpertJob& job = jobs[j];
+        const int r0 = ch * kW2RowsPerTask;
+        const int r1 = std::min((int) nfmt.n_embd, r0 + kW2RowsPerTask);
+        const int base = n_pair_off[(size_t) j];
+        const int latent = (int) nfmt.n_embd;
+        const void* hqp[kExpertGroupRows];
+        float* outp[kExpertGroupRows];
+        for (int rr = 0; rr < job.n; ++rr) {
+            hqp[rr] = n_hq.data() + (size_t) (base + rr) * nfmt.h_bytes;
+            outp[rr] = y_job.data() + ((size_t) j * kExpertGroupRows + (size_t) rr) * (size_t) latent;
+        }
+        kernels::cpu::native_down_rows(nfmt, job.blob, hqp, job.n, outp, r0, r1);
+    }
+
     void run_w2_chunk(int j, int ch) {
         const CpuExpertJob& job = jobs[j];
         const int r0 = ch * kW2RowsPerTask;
@@ -478,8 +523,10 @@ struct CpuExpertPool::Impl {
                 if (w1_id < w1_tot) {
                     const int j = w1_id / w1c;
                     const int ch = w1_id % w1c;
-                    run_w1_chunk(j, ch);
+                    if (native) run_w1_chunk_native(j, ch);
+                    else run_w1_chunk(j, ch);
                     if (w1_rem[j].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        if (native) prepare_native_hq(j);
                         const int ridx = s.ready_alloc.fetch_add(1, std::memory_order_relaxed);
                         ready_jobs[ridx].store(j, std::memory_order_release);
                     }
@@ -493,7 +540,8 @@ struct CpuExpertPool::Impl {
                     if (j < 0) continue;
                     const int ch = w2_next[j].fetch_add(1, std::memory_order_relaxed);
                     if (ch < w2c) {
-                        run_w2_chunk(j, ch);
+                        if (native) run_w2_chunk_native(j, ch);
+                        else run_w2_chunk(j, ch);
                         s.done_tasks.fetch_add(1, std::memory_order_release);
                         did_w2 = true;
                         break;
@@ -580,6 +628,7 @@ int CpuExpertPool::threads() const { return d_->n_threads; }
 void CpuExpertPool::start(const ExpertDims& d, const CpuExpertJob* jobs, int n_jobs, const float* x_lat, int n_tokens,
                           float* out_accum) {
     Impl& I = *d_;
+    I.native = false;
     I.dims = d;
     I.jobs = jobs;
     I.n_jobs = n_jobs;
@@ -623,6 +672,61 @@ void CpuExpertPool::start(const ExpertDims& d, const CpuExpertJob* jobs, int n_j
     I.active_ep = I.launch_batch(0, w1_tot, tot);
 }
 
+void CpuExpertPool::start_native(const kernels::cpu::NativeFmt& fmt, const CpuExpertJob* jobs, int n_jobs,
+                                 const float* x_lat, int n_tokens, float* out_accum) {
+    Impl& I = *d_;
+    I.native = true;
+    I.nfmt = fmt;
+    ExpertDims d{};
+    d.latent = (int) fmt.n_embd;
+    d.ffn = (int) fmt.n_ff;
+    d.top_k = 10;
+    d.n_expert = 512;
+    I.dims = d;
+    I.jobs = jobs;
+    I.n_jobs = n_jobs;
+    I.n_tokens = n_tokens;
+    I.out_accum = out_accum;
+    std::memset(out_accum, 0, (size_t) n_tokens * d.latent * sizeof(float));
+    if (n_jobs <= 0 || n_tokens <= 0) {
+        I.active.store(false, std::memory_order_relaxed);
+        return;
+    }
+    const size_t act_bytes = fmt.act_bytes ? fmt.act_bytes : 1;
+    const size_t h_bytes = fmt.h_bytes ? fmt.h_bytes : 1;
+    I.n_act.resize((size_t) n_tokens * act_bytes);
+    for (int t = 0; t < n_tokens; ++t)
+        kernels::cpu::native_quant_act(fmt, x_lat + (size_t) t * d.latent, I.n_act.data() + (size_t) t * act_bytes);
+    I.n_pair_off.assign((size_t) n_jobs + 1, 0);
+    int total_pairs = 0;
+    for (int j = 0; j < n_jobs; ++j) {
+        if (jobs[j].n < 1 || jobs[j].n > kExpertGroupRows) {
+            I.active.store(false, std::memory_order_relaxed);
+            return;
+        }
+        I.n_pair_off[(size_t) j] = total_pairs;
+        total_pairs += jobs[j].n;
+    }
+    I.n_pair_off[(size_t) n_jobs] = total_pairs;
+    I.n_h.resize((size_t) total_pairs * (size_t) d.ffn);
+    I.n_hq.resize((size_t) total_pairs * h_bytes);
+    const size_t y_need = (size_t) n_jobs * kExpertGroupRows * d.latent;
+    if (I.y_job.size() < y_need) I.y_job.resize(y_need);
+
+    I.ensure_job_cap(n_jobs);
+    I.w1_chunks = ((int) d.ffn + kW1RowsPerTask - 1) / kW1RowsPerTask;
+    I.w2_chunks = ((int) d.latent + kW2RowsPerTask - 1) / kW2RowsPerTask;
+    for (int j = 0; j < n_jobs; ++j) {
+        I.w1_rem[j].store(I.w1_chunks, std::memory_order_relaxed);
+        I.w2_next[j].store(0, std::memory_order_relaxed);
+        I.ready_jobs[j].store(-1, std::memory_order_relaxed);
+    }
+    I.active.store(true, std::memory_order_relaxed);
+    const int w1_tot = n_jobs * I.w1_chunks;
+    const int tot = w1_tot + n_jobs * I.w2_chunks;
+    I.active_ep = I.launch_batch(0, w1_tot, tot);
+}
+
 void CpuExpertPool::copy_blobs(uint8_t* const* dsts, const uint8_t* const* srcs, int count, size_t bytes) {
     if (count <= 0 || bytes == 0) return;
     Impl& I = *d_;
@@ -638,13 +742,26 @@ void CpuExpertPool::wait() {
     if (!I.active.load(std::memory_order_relaxed)) return;
     I.finish_slot(I.ring[I.active_ep & Impl::kRingMask], I.active_ep);
     const int latent = I.dims.latent;
-    for (int j = 0; j < I.n_jobs; ++j) {
-        const CpuExpertJob& job = I.jobs[j];
-        const size_t y_base = (size_t) j * kExpertGroupRows * latent;
-        for (int rr = 0; rr < job.n; ++rr) {
-            const float* src = I.y_job.data() + y_base + (size_t) rr * latent;
-            float* dst = I.out_accum + (size_t) job.tok[rr] * latent;
-            for (int i = 0; i < latent; ++i) dst[i] += src[i];
+    if (I.native) {
+        for (int j = 0; j < I.n_jobs; ++j) {
+            const CpuExpertJob& job = I.jobs[j];
+            const size_t y_base = (size_t) j * kExpertGroupRows * latent;
+            for (int rr = 0; rr < job.n; ++rr) {
+                const float* src = I.y_job.data() + y_base + (size_t) rr * latent;
+                float* dst = I.out_accum + (size_t) job.tok[rr] * latent;
+                const float w = job.weight[rr];
+                for (int i = 0; i < latent; ++i) dst[i] += bf16r(src[i] * w);
+            }
+        }
+    } else {
+        for (int j = 0; j < I.n_jobs; ++j) {
+            const CpuExpertJob& job = I.jobs[j];
+            const size_t y_base = (size_t) j * kExpertGroupRows * latent;
+            for (int rr = 0; rr < job.n; ++rr) {
+                const float* src = I.y_job.data() + y_base + (size_t) rr * latent;
+                float* dst = I.out_accum + (size_t) job.tok[rr] * latent;
+                for (int i = 0; i < latent; ++i) dst[i] += src[i];
+            }
         }
     }
     I.active.store(false, std::memory_order_relaxed);

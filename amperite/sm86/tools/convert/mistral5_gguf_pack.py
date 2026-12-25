@@ -4,8 +4,10 @@
     python amperite/sm86/tools/convert/mistral5_gguf_pack.py --src X.gguf --out models/Mistral5-Nano-gguf.basalt [--dry-run] [--jobs N]
 
 Supports two GGUF layouts:
-  nemochonk   llama.cpp K-quant build: dequantises dense matrices to BF16, requantises experts to MXFP4,
-              inverts stored wide-residual and A_log transforms, and restores (head, update) row order.
+  nemochonk   llama.cpp K-quant/IQ build: default dequantises dense matrices to BF16, requantises experts to MXFP4,
+              inverts stored wide-residual and A_log transforms, and restores (head, update) row order; --native-iq
+              keeps dense and expert GGUF slices raw (with optional --attach-from for vision/MTP) for the native-IQ
+              engine loader.
   mistral5    native MXFP4 + Q8_0 build (with optional MTP drafter): carries Q8_0 matrices losslessly,
               repacks GGML MXFP4 experts losslessly to planar MXFP4, carries BF16-exact F32 norms/logits/gates
               directly, and writes the MTP section and mtp0 experts when present.
@@ -29,8 +31,10 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(HERE))
 
 import ggufq  # noqa: E402
-from gguf_reader import GGUFFile, TensorInfo  # noqa: E402
-from mistral5_tekken import CONTROL, NORMAL, _byte_alphabet  # noqa: E402
+from gguf_reader import BLOCK_GEOMETRY, GGML_TYPES, GGUFFile, TensorInfo  # noqa: E402
+from mistral5_tokenizer import tokenizer_files  # noqa: E402
+from mistral5_native_iq import (PRESERVE_DENSE, PackError, native_attach_info, native_expert_plan,  # noqa: E402
+                              native_expert_stream, native_layout_text, planar_to_ggml_mxfp4, update_row_perm)
 
 ARCH = "mistral5"
 N_EXPERT = 512
@@ -49,9 +53,6 @@ E2M1_MID = np.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=np.float32)
 # the nearest E2M1 code of a value in quarter steps: every midpoint is a multiple of 0.25, so a bin never straddles one
 _E2M1_BIN = np.searchsorted(E2M1_MID, (np.arange(25) + 0.5) / 4).astype(np.uint8)
 
-
-class PackError(Exception):
-    pass
 
 
 # ----------------------------------------------------------------------------------------------------------- numerics
@@ -499,7 +500,7 @@ def _plan_native_mistral5(g: Gguf, plan: list[dict], consumed: set[str]) -> tupl
     return trunk, mtp
 
 
-def plan_trunk(g: Gguf, plan: list[dict], consumed: set[str]) -> tuple[list[Out], list[Out]]:
+def plan_trunk(g: Gguf, plan: list[dict], consumed: set[str], native_iq: bool = False) -> tuple[list[Out], list[Out]]:
     if is_native_mistral5(g):
         return _plan_native_mistral5(g, plan, consumed)
 
@@ -511,13 +512,36 @@ def plan_trunk(g: Gguf, plan: list[dict], consumed: set[str]) -> tuple[list[Out]
         consumed.add(name)
         return g.t[name]
 
-    def dense(dst: str, src: str, fn=None):
-        """A matrix as BF16: dequantised rows, in chunks; `fn` reorders the whole tensor."""
+    def dense(dst: str, src: str, fn=None, reorder: bool = False):
+        """A matrix as BF16 (or its raw quantized rows with native_iq): dequantised rows, in chunks; `fn` reorders the whole tensor."""
         t = get(src)
         shape = Gguf.shape(t)
-        if fn is None:
-            def make(t=t, shape=shape):
+        if native_iq and fn is None and t.type_name in PRESERVE_DENSE:
+            raw = g.raw(t)
+            row_bytes = raw.size // shape[0]
+            if row_bytes * shape[0] != raw.size:
+                raise PackError(f"{t.name}: raw size {raw.size} is not {shape[0]} rows")
+            if reorder:
+                rows = shape[0]
+                perm = update_row_perm(rows)
+                def make(raw=raw, rows=rows, row_bytes=row_bytes, perm=perm):
+                    arr = np.asarray(raw).reshape(rows, row_bytes)[perm]
+                    yield np.ascontiguousarray(arr).tobytes()
+            else:
+                def make(raw=raw):
+                    chunk = 64 << 20
+                    for off in range(0, raw.size, chunk):
+                        yield bytes(raw[off:off + chunk])
+            outs.append(Out(dst, t.type_name, shape, make, nbytes=raw.size))
+            return
+        if fn is None or reorder:
+            perm = update_row_perm(shape[0]) if (reorder and fn is None) else None
+            def make(t=t, shape=shape, fn=fn, perm=perm):
                 n = shape[0]
+                if perm is not None:
+                    rows = g.rows(t, 0, n)
+                    yield to_bf16(rows[perm]).tobytes()
+                    return
                 for lo in range(0, n, ROW_CHUNK):
                     yield to_bf16(g.rows(t, lo, min(n, lo + ROW_CHUNK))).tobytes()
         else:
@@ -561,12 +585,12 @@ def plan_trunk(g: Gguf, plan: list[dict], consumed: set[str]) -> tuple[list[Out]
         if b["mixer"] == "M":
             back = lambda w: reorder_updates(w, to_release=True)      # noqa: E731
             dense(at + "wq.weight", s + "attn_q.weight")
-            dense(at + "wk.weight", s + "attn_k.weight", back)
-            dense(at + "wv.weight", s + "attn_v.weight", back)
+            dense(at + "wk.weight", s + "attn_k.weight", reorder=True)
+            dense(at + "wv.weight", s + "attn_v.weight", reorder=True)
             dense(at + "wo_gate.weight", s + "attn_gate.weight")
             dense(at + "wo.weight", s + "attn_output.weight")
             dense(at + "w_decay.weight", s + "ssm_alpha.weight")
-            dense(at + "w_beta.weight", s + "ssm_beta.weight", back)
+            dense(at + "w_beta.weight", s + "ssm_beta.weight", reorder=True)
             vector(at + "decay.A_log", s + "ssm_a.weight", a_log)
             vector(at + "decay.dt_bias", s + "ssm_dt.bias")
             vector(at + "o_norm.weight", s + "ssm_norm.weight")
@@ -611,8 +635,12 @@ def plan_trunk(g: Gguf, plan: list[dict], consumed: set[str]) -> tuple[list[Out]
 
 
 def _mat_bytes(rows: int, cols: int, dtype: str) -> int:
-    if dtype == "Q8_0":
-        return rows * (cols // 32) * 34
+    geom = BLOCK_GEOMETRY.get(dtype)
+    if geom is not None:
+        block, size = geom
+        if cols % block:
+            raise PackError(f"{dtype}: width {cols} is not a multiple of its block {block}")
+        return rows * cols // block * size
     return rows * cols * 2
 
 
@@ -742,7 +770,8 @@ def expert_sources(g: Gguf, plan: list[dict]) -> list[tuple[str, str, str]]:
 
 
 def check_experts(g: Gguf, sources: list[tuple[str, str, str]]) -> None:
-    allowed = ("MXFP4", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0")
+    allowed = ("MXFP4", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0",
+               "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS")
     for _, up_name, dn_name in sources:
         for name, ne in ((up_name, [LATENT, FFN, N_EXPERT]), (dn_name, [FFN, LATENT, N_EXPERT])):
             t = g.t.get(name)
@@ -752,52 +781,9 @@ def check_experts(g: Gguf, sources: list[tuple[str, str, str]]) -> None:
 
 # ----------------------------------------------------------------------------------------------------------- tokenizer
 
-def _reconstruct_tekken_merges(toks: list[str], n_special: int) -> list[str]:
-    """Reconstruct rank-ordered GPT-2 BPE merges from a Tekken token table."""
-    alpha = _byte_alphabet()
-    inv = {ch: b for b, ch in enumerate(alpha)}
-    rank_of: dict[bytes, int] = {}
-    for idx in range(n_special, len(toks)):
-        try:
-            b = bytes(inv[ch] for ch in toks[idx])
-        except KeyError as exc:
-            raise PackError(f"token {idx} ({toks[idx]!r}) is outside the GPT-2 byte alphabet") from exc
-        rank_of[b] = idx - n_special
-    merges = []
-    for b, r in rank_of.items():
-        for i in range(1, len(b)):
-            left = rank_of.get(b[:i])
-            right = rank_of.get(b[i:])
-            if left is not None and right is not None:
-                merges.append((r, left, i, b))
-    merges.sort()
-    spell = lambda b: "".join(alpha[x] for x in b)  # noqa: E731
-    return [spell(b[:i]) + " " + spell(b[i:]) for _, _, i, b in merges]
-
-
-def tokenizer_files(g: Gguf) -> tuple[str, str, str]:
-    toks = g.meta("tokenizer.ggml.tokens")
-    merges = g.meta("tokenizer.ggml.merges")
-    types = g.meta("tokenizer.ggml.token_type")
-    pre = g.meta("tokenizer.ggml.pre")
-    if g.meta("tokenizer.ggml.model") != "gpt2" or pre not in ("tekken-num3", "tekken"):
-        raise PackError(f"tokenizer {g.meta('tokenizer.ggml.model')}/{pre}, expected gpt2/tekken")
-    if not toks or len(toks) != 262144 or len(set(toks)) != len(toks):
-        raise PackError("the GGUF vocabulary is not 262144 distinct tokens")
-    n_special = int(g.meta("tokenizer.ggml.tekken_special_count") or 1000)
-    if types is None:
-        types = [CONTROL] * n_special + [NORMAL] * (len(toks) - n_special)
-    elif len(types) != len(toks):
-        raise PackError("tokenizer.ggml.token_type length does not match tokens")
-    if not merges:
-        merges = _reconstruct_tekken_merges(toks, n_special)
-    vocab = json.dumps({t: i for i, t in enumerate(toks)}, ensure_ascii=False, separators=(",", ":"))
-    return vocab, "\n".join(merges), json.dumps(list(types), separators=(",", ":"))
-
-
 # ----------------------------------------------------------------------------------------------------------- main
 
-def build_plan(g: Gguf):
+def build_plan(g: Gguf, native_iq: bool = False):
     check_metadata(g)
     plan = block_plan(g)
     pattern = pattern_of(plan)
@@ -807,7 +793,7 @@ def build_plan(g: Gguf):
     esrcs = expert_sources(g, plan)
     check_experts(g, esrcs)
     consumed: set[str] = set()
-    trunk_outs, mtp_outs = plan_trunk(g, plan, consumed)
+    trunk_outs, mtp_outs = plan_trunk(g, plan, consumed, native_iq=native_iq)
     for _, up_name, dn_name in esrcs:
         consumed.update({up_name, dn_name})
     left = sorted(set(g.t) - consumed)
@@ -844,17 +830,105 @@ def expert_stream(esrcs: list[tuple[str, str, str]], jobs: int, path: str, nativ
         yield from pool.imap(expert_blob, work, chunksize=4)
 
 
+def pack_native_iq(g: Gguf, src: Path, out: Path, name: str | None, attach: str | None,
+                   force: bool, dry_run: bool) -> int:
+    plan, pattern, trunk_outs, mtp_outs, esrcs = build_plan(g, native_iq=True)
+    if mtp_outs:
+        raise PackError("native IQ mode expects the source GGUF to have no MTP")
+    vocab, merges, types = tokenizer_files(g)
+    labels = [lab for lab, _, _ in esrcs]
+    block_bytes, up_types, down_types, experts_total = native_expert_plan(g, esrcs)
+    params = params_json(g, pattern)
+    old = old_meta = None
+    old_path = None
+    if attach:
+        old, old_meta = native_attach_info(Path(attach), params, labels)
+        old_path = Path(attach)
+        block_bytes += [BLOB_BYTES]
+        up_types += [39]
+        down_types += [39]
+        labels += ["mtp0"]
+        experts_total += BLOB_BYTES * N_EXPERT
+    print(f"arch {g.meta('general.architecture')}, pattern {pattern}")
+    print(f"native IQ experts: {len(esrcs)} blocks + {1 if attach else 0} MTP x {N_EXPERT}, "
+          f"{experts_total / 2**30:.2f} GiB (raw GGUF slices)")
+    print(f"trunk: {len(trunk_outs)} tensors, {sum(o.nbytes for o in trunk_outs) / 2**30:.2f} GiB "
+          f"(dtypes {sorted({o.dtype for o in trunk_outs})})")
+    if attach:
+        print(f"copied from {old_path}: mtp {old.sections['mtp'][1] / 2**30:.2f} GiB, "
+              f"vision {old.sections['vision'][1] / 2**30:.2f} GiB")
+    if dry_run:
+        return 0
+    if out.exists() and not force:
+        print(f"mistral5_gguf_pack: {out} exists (use --force)", file=sys.stderr)
+        return 1
+    from model_file import ModelWriter, Stream  # noqa: E402
+
+    w = ModelWriter(str(out))
+    w.add_bytes("params.json", json.dumps(params, indent=1).encode("utf-8"))
+    w.add_bytes("tokenizer/vocab.json", vocab.encode("utf-8"))
+    w.add_bytes("tokenizer/merges.txt", merges.encode("utf-8"))
+    w.add_bytes("tokenizer/token_type.json", types.encode("utf-8"))
+    w.add_bytes("tokenizer/tokenizer.json", json.dumps({"pre": "tekken"}).encode("utf-8"))
+    print("writing experts ...", flush=True)
+    mtp_source = (old, [lab for lab, _, _ in esrcs]) if old is not None else None
+    w.add_chunks("experts", native_expert_stream(g, esrcs, mtp_source))
+    w.add_bytes("experts.layout", native_layout_text(labels, block_bytes, up_types, down_types))
+    print("writing trunk ...", flush=True)
+    trunk_offsets = w.add_parts("trunk", [Stream(o.nbytes, o.make()) for o in trunk_outs])
+    tensors_index = {
+        "trunk": {o.name: {"dtype": o.dtype, "shape": o.shape, "offset": off, "bytes": o.nbytes}
+                  for o, off in zip(trunk_outs, trunk_offsets)}
+    }
+    if old is not None:
+        assert old_path is not None and old_meta is not None
+        print("copying mtp ...", flush=True)
+        pth, off, size = old.at("mtp")
+        w.add_file("mtp", pth, off, size)
+        print("copying vision ...", flush=True)
+        pth, off, size = old.at("vision")
+        w.add_file("vision", pth, off, size)
+        tensors_index["mtp"] = old_meta["tensors"]["mtp"]
+        tensors_index["vision"] = old_meta["tensors"]["vision"]
+    default_name = g.meta("general.name") or f"Mistral 5 Nano ({src.stem})"
+    note = ("legacy nemochonk weights carried in their source GGUF quantization where possible; "
+            "native IQ experts and dense dequantised by the loader"
+            + (f"; MTP and vision copied from {old_path.name}" if old_path is not None else ""))
+    config = dict(params)
+    if old is not None:
+        assert old_meta is not None
+        config["vision_encoder"] = old_meta["config"]["vision_encoder"]
+    meta = {"arch": ARCH, "name": name or default_name, "config": config,
+            "experts": {"blocks": labels, "n_expert": N_EXPERT, "latent": LATENT, "ffn": FFN,
+                        "format": "iq_native", "block_bytes": block_bytes,
+                        "up_types": up_types, "down_types": down_types},
+            "source": {"format": "gguf", "file": src.name, "file_type": g.meta("general.file_type"), "note": note},
+            "tensors": tensors_index}
+    w.add_bytes("meta", json.dumps(meta, separators=(",", ":")).encode("utf-8"))
+    w.close()
+    print(f"wrote {out}")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--src", required=True, help="the nemochonk or mistral5 GGUF")
     ap.add_argument("--out", required=True)
     ap.add_argument("--name", default=None)
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 8) - 4), help="worker processes for K-quant experts")
+    ap.add_argument("--native-iq", action="store_true", help="keep IQ/K-quant dense and expert slices raw (native IQ loader)")
+    ap.add_argument("--attach-from", default=None, help="with --native-iq: copy vision and MTP from another mistral5 pack")
     ap.add_argument("--dry-run", action="store_true", help="check the GGUF header against the engine's loader, write nothing")
     ap.add_argument("--force", action="store_true")
     a = ap.parse_args(argv)
     try:
         g = Gguf(Path(a.src))
+        if a.native_iq:
+            if is_native_mistral5(g):
+                raise PackError("--native-iq is for legacy nemochonk GGUFs")
+            return pack_native_iq(g, Path(a.src), Path(a.out), a.name, a.attach_from, a.force, a.dry_run)
+        if a.attach_from:
+            raise PackError("--attach-from needs --native-iq")
         plan, pattern, trunk_outs, mtp_outs, esrcs = build_plan(g)
         vocab, merges, types = tokenizer_files(g)
     except (PackError, KeyError, OSError, ValueError) as err:

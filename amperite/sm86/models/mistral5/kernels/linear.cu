@@ -4,6 +4,8 @@
 
 #include <cuda_bf16.h>
 
+#include <algorithm>
+
 #include "common.cuh"
 
 namespace basalt::models::mistral5 {
@@ -140,6 +142,18 @@ linear_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w, float
 }
 
 }  // namespace
+
+__global__ void __launch_bounds__(256) fp32_to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict__ out, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        out[i] = __bfloat16_as_ushort(__float2bfloat16_rn(x[i]));
+}
+
+void fp32_to_bf16(const float* x, uint16_t* out, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const int64_t blocks = std::min<int64_t>((n + 255) / 256, 4096);
+    fp32_to_bf16_kernel<<<(unsigned) blocks, 256, 0, as_stream(stream)>>>(x, out, n);
+    finish("fp32_to_bf16", stream);
+}
 
 void bf16_linear(const float* x, const uint16_t* w, float* y, int n_tokens, int n_in, int n_out, bool round_out, void* stream) {
     if (n_in % kBK != 0) throw std::runtime_error("mistral5 bf16_linear: n_in must be a multiple of 32");

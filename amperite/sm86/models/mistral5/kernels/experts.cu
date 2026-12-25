@@ -714,6 +714,23 @@ void experts_groups_wide(const ExpertDims& d, const uint8_t* const* blobs, const
     finish("experts_groups_wide", stream);
 }
 
+__global__ void __launch_bounds__(256) weight_bf16_kernel(float* __restrict__ y_ws, const float* __restrict__ weights,
+                                                           const uint8_t* __restrict__ gpu_mask, int latent, int n_pairs) {
+    const int p = blockIdx.x;
+    if (p >= n_pairs) return;
+    if (gpu_mask && gpu_mask[p] == 0) return;
+    const float w = weights[p];
+    float* row = y_ws + (size_t) p * latent;
+    for (int i = threadIdx.x; i < latent; i += blockDim.x) row[i] = bf16r_hw(row[i] * w);
+}
+
+void experts_weight_bf16(const ExpertDims& d, float* y_ws, const float* weights, const uint8_t* gpu_mask, int n_pairs,
+                         void* stream) {
+    if (n_pairs <= 0) return;
+    weight_bf16_kernel<<<n_pairs, 256, 0, as_stream(stream)>>>(y_ws, weights, gpu_mask, d.latent, n_pairs);
+    finish("experts_weight_bf16", stream);
+}
+
 void experts_combine(const ExpertDims& d, const float* y_ws, float* out, int n_tokens, void* stream) {
     if (n_tokens <= 0) return;
     combine_kernel<<<n_tokens, 256, 0, as_stream(stream)>>>(y_ws, out, d.top_k, d.latent);

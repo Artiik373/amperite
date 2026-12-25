@@ -84,6 +84,25 @@ class Numerics(unittest.TestCase):
         got = -P.logit(np.clip((1 - np.diag(m)) / P.MAX_FORGET, 1e-7, 1 - 1e-7))
         np.testing.assert_allclose(got, x, atol=1e-6)
 
+    def test_planar_to_ggml_mxfp4_roundtrip(self):
+        rng = np.random.default_rng(4)
+        rows, cols = 3, 96
+        codes = rng.integers(0, 16, size=(rows, cols), dtype=np.uint8)
+        sc = rng.integers(0, 256, size=(rows, cols // 32), dtype=np.uint8)
+        qs = (codes[:, 0::2] | (codes[:, 1::2] << 4)).astype(np.uint8)
+        planar = qs.tobytes() + sc.tobytes()
+        raw = np.frombuffer(P.planar_to_ggml_mxfp4(planar, rows, cols), dtype=np.uint8)
+        self.assertEqual(raw.size, rows * (cols // 32) * 17)
+        back_qs, back_sc = P.ggml_mxfp4_to_planar(raw, rows, cols)
+        np.testing.assert_array_equal(back_qs, qs)
+        np.testing.assert_array_equal(back_sc, sc)
+
+    def test_update_row_perm_matches_reorder_updates(self):
+        rows = P.HOUSEHOLDER * P.HEADS * 5
+        w = np.arange(rows * 2, dtype=np.float32).reshape(rows, 2)
+        got = P.reorder_updates(w, to_release=True)
+        np.testing.assert_array_equal(w[P.update_row_perm(rows)], got)
+
 
 class Plan(unittest.TestCase):
     def test_sublayer_numbers(self):

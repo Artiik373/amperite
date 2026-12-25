@@ -7,9 +7,9 @@ Code: `amperite/sm86/models/mistral5/{engine.cpp,adapter.cpp,cpu_experts.cpp}`, 
 
 | Part | Where | How |
 |---|---|---|
-| trunk, head, mtp matrices | VRAM (BF16 or Q8_0 `q8_planes`) | read through a 64 MiB pinned stage; Q8_0 repacked via `q8_planes` + transposed scales for prefill |
+| trunk, head, mtp matrices | VRAM (BF16 or Q8_0 `q8_planes`) | read through a 64 MiB pinned stage; Q8_0 repacked via `q8_planes` + transposed scales for prefill; native-IQ packs dequantise IQ/K/Q8_0 dense slices to BF16 at load (`iq_dequant_f32` + `fp32_to_bf16`) |
 | embedding | regular host RAM (BF16 or Q8_0) | gathered on CPU into pinned buffer and copied H2D per step |
-| routed experts | regular host RAM per block + VRAM slots | no 50 GiB pinned RAM lock; VRAM slots sized after all buffers/KV/MTP are allocated; `mtp0` skipped when `--spec < 2` |
+| routed experts | regular host RAM per block + VRAM slots | scalar/AVX2 CPU and shared `native_expert_grouped` GPU kernels for native-IQ raw slices; planar MXFP4 blobs use the existing `experts.cu`/`CpuExpertPool` kernels; `mtp0` skipped when `--spec < 2` |
 | GDP, KV, indexer state | VRAM, sized for `--max-context` | `attn_ws` chunked to 64 rows; `--kv bf16` (default) or `int8` |
 
 Projections sharing the same input are fused at load: GDP `wq|wk|wv|wo_gate|w_decay|w_beta` (`18528 x 3072`), GDP
@@ -18,9 +18,19 @@ projection executes in a single GEMV launch; at `n > 1`, Q8_0 uses segmented MMV
 
 ## Hybrid expert tier & adaptive cache
 
-- **VRAM-resident experts** run on GPU FP16 Tensor Cores (`experts_groups`).
-- **Offloaded experts** run on `CpuExpertPool` (AVX2+FMA) at full host RAM bandwidth overlapped with GPU `shared_expert`
-  and VRAM-resident experts. `experts_combine_hybrid` sums masked GPU outputs with the small `[n, 768]` CPU partial sum.
+- **VRAM-resident experts** run on GPU FP16 Tensor Cores (`experts_groups`) for planar MXFP4 packs; native-IQ packs
+  run the raw GGUF slices through `basalt::kernels::native_expert_grouped` with `relu2_cap = 16` (`q8_1` input
+  activations, `experts_weight_bf16` applies routing weights and BF16 rounding before `experts_combine*`).
+- **Offloaded experts** run on `CpuExpertPool` (AVX2+FMA planar MXFP4 for legacy packs, or `native_gu_rows` /
+  `native_quant_h` / `native_down_rows` for native-IQ raw slices) at full host RAM bandwidth overlapped with GPU
+  `shared_expert` and VRAM-resident experts. `experts_combine_hybrid` sums masked GPU outputs with the small `[n, 768]`
+  CPU partial sum.
+- **Native-IQ experts**: each block carries per-expert `[up | down]` raw GGUF rows with its own type and byte size
+  (`meta.experts.format = "iq_native"`, `block_bytes`, `up_types`, `down_types`; `experts.layout` v7). Runtime slots
+  use the widest block as stride (`blob`), while mapped/host copies and all swap/upload copies use each block's exact
+  bytes. The prompt-part path is not allocated for native-IQ packs; prompts run the eager 256-row chunk path (`moe_ffn`,
+  including its DMA batches) and decode keeps the CUDA-graph route/pre/post flow with native expert dispatch outside the
+  graphs. Dense IQ/K/Q8_0 slices are dequantised to BF16 once at load; dense BF16 matrices stay raw.
 - **Prefill (`n > 8`)**: the 256-row chunk path sends misses with `>= 4` pairs through the pinned DMA stage and `<= 3`
   pairs to CPU. Prompt parts (`n >= 512`, one part up to 16,384 rows) run resident experts on GPU, misses with `<= 8`
   pairs on a compact CPU token set, and the remaining misses stream once per layer through `copy_st` (up to 384 pinned

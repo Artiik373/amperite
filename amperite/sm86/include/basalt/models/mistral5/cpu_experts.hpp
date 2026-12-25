@@ -6,6 +6,8 @@
 
 #include "basalt/models/mistral5/kernels.hpp"
 
+#include "basalt/kernels/cpu/native_expert.hpp"
+
 #include <cstdint>
 #include <memory>
 
@@ -37,6 +39,9 @@ public:
     /// All input pointers and `jobs` must stay valid until wait() returns.
     void start(const ExpertDims& d, const CpuExpertJob* jobs, int n_jobs, const float* x_lat, int n_tokens, float* out_accum);
 
+    /// Start evaluating `n_jobs` native-IQ jobs (GGUF raw slices, gateless squared-ReLU) asynchronously on the pool.
+    void start_native(const kernels::cpu::NativeFmt& fmt, const CpuExpertJob* jobs, int n_jobs, const float* x_lat,
+                      int n_tokens, float* out_accum);
     /// Wait for the in-flight batch (joining the drain on the calling thread too) and return once out_accum is ready.
     void wait();
 
