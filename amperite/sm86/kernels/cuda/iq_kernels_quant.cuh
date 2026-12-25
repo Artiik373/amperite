@@ -38,6 +38,12 @@ __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restric
     if (iqs == 0) y[ib].ds = q8_1_ds(d, sum);
 }
 
+// The squared clamped ReLU used by gateless experts (shared by the scalar and fused-dot kernels).
+__device__ __forceinline__ float relu2_clamped_square(float u, float cap) {
+    const float r = u <= 0.0f ? 0.0f : fmaxf(cap * tanhf(u / cap), 0.0f);
+    return __fmul_rn(r, r);
+}
+
 // q8_1_store that also returns the value's code (the same arithmetic, so the same block bits)
 __device__ __forceinline__ int8_t q8_1_store_code(const float xi, block_q8_1* __restrict__ y, const long long i) {
     float amax = fabsf(xi), sum = xi;

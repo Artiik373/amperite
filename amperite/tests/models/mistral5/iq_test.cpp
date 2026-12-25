@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <random>
 #include <sstream>
@@ -204,6 +205,31 @@ int check_dense_paths(cudaStream_t s) {
             const bool ok = e < 2e-2;
             std::printf("dense decode type %2d: rms %.2e %s\n", ty, e, ok ? "ok" : "FAIL");
             failures += !ok;
+            if (ty != 14) {   // the decode-once Split kernels must be bitwise the old per-column dot
+                K::iq_set_old_kernels(true);
+                cudaMemset(dy, 0, (size_t) t_dec * rows * 4);
+                K::iq_mmvq(ty, dw, dxq, dy, (int) cols, rows, t_dec, s);
+                cudaStreamSynchronize(s);
+                std::vector<float> oldv((size_t) t_dec * rows);
+                cudaMemcpy(oldv.data(), dy, oldv.size() * 4, cudaMemcpyDeviceToHost);
+                K::iq_set_old_kernels(false);
+                const bool bits = std::memcmp(got.data(), oldv.data(), got.size() * 4) == 0;
+                if (!bits) {
+                    std::printf("dense decode type %2d: old kernels differ\n", ty);
+                    ++failures;
+                }
+                for (int nc : {1, 2, 4}) {
+                    cudaMemset(dy, 0, (size_t) t_dec * rows * 4);
+                    K::iq_mmvq(ty, dw, dxq, dy, (int) cols, rows, nc, s);
+                    cudaStreamSynchronize(s);
+                    std::vector<float> col((size_t) nc * rows);
+                    cudaMemcpy(col.data(), dy, col.size() * 4, cudaMemcpyDeviceToHost);
+                    if (std::memcmp(col.data(), got.data(), col.size() * 4) != 0) {
+                        std::printf("dense decode type %2d: ncols=%d differs from %d\n", ty, nc, t_dec);
+                        ++failures;
+                    }
+                }
+            }
         }
         cudaFree(dxq);
         cudaFree(dy);
@@ -490,6 +516,282 @@ int check_m5_kernels(cudaStream_t s) {
     }
     return failures;
 }
+
+template <typename Fn>
+double time_us(Fn&& fn, cudaStream_t s, int iters = 20) {
+    for (int i = 0; i < 3; ++i) fn();
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    const int rounds = iters >= 10 ? 5 : 3;
+    double best = 1e30;
+    for (int r = 0; r < rounds; ++r) {
+        cudaEventRecord(a, s);
+        for (int i = 0; i < iters; ++i) fn();
+        cudaEventRecord(b, s);
+        cudaEventSynchronize(b);
+        float ms = 0;
+        cudaEventElapsedTime(&ms, a, b);
+        best = std::min(best, ms * 1000.0 / iters);
+    }
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    return best;
+}
+
+double time_batch(const std::function<void()>& fn, cudaStream_t s, int iters, double& best) {
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    cudaEventRecord(a, s);
+    for (int i = 0; i < iters; ++i) fn();
+    cudaEventRecord(b, s);
+    cudaEventSynchronize(b);
+    float ms = 0;
+    cudaEventElapsedTime(&ms, a, b);
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    const double us = ms * 1000.0 / iters;
+    best = std::min(best, us);
+    return us;
+}
+
+void bench_dense(cudaStream_t s) {
+    K::iq_set_mmvq_mma(true);
+    const long mma0 = K::iq_mmvq_mma_launches();
+    struct Shape { int ty, rows, cols; const char* tag; };
+    const Shape shapes[] = {
+        {16, 3072, 3072, "gdp_wq"}, {17, 3072, 3072, "gdp_wq"}, {18, 9216, 3072, "gdp_wk"},
+        {21, 4608, 3072, "gdp_wv"}, {21, 1536, 3072, "gdp_wog"}, {21, 3072, 1536, "gdp_wo"},
+        {21, 4096, 3072, "sh_w1"}, {18, 3072, 4096, "sh_w2"}, {16, 4096, 3072, "sh_w1"},
+        {21, 262144, 3072, "head"}, {8, 4096, 3072, "att_wq_q8"}, {8, 3072, 4096, "att_wo_q8"},
+        {8, 12288, 3072, "dense_w1_q8"}, {8, 3072, 12288, "dense_w2_q8"},
+        {19, 3072, 3072, "gdp_wq"}, {22, 9216, 3072, "gdp_wk"}, {29, 3072, 3072, "gdp_wq"},
+        {29, 9216, 3072, "gdp_wk"},
+    };
+    std::mt19937 rng(1234);
+    for (const Shape& sh : shapes) {
+        const int ty = sh.ty, rows = sh.rows, cols = sh.cols;
+        if (!K::iq_supported(ty)) continue;
+        const std::vector<uint8_t> w = dense_random_rows(ty, rows, cols, rng);
+        std::vector<float> x((size_t) 2 * cols, 0.25f);
+        void *dw = nullptr, *dxq = nullptr;
+        float *dx = nullptr, *dy = nullptr;
+        cudaMalloc(&dw, w.size());
+        cudaMalloc(&dx, x.size() * 4);
+        cudaMalloc(&dxq, (size_t) 2 * (cols / 32) * 36);
+        cudaMalloc(&dy, (size_t) 2 * rows * 4);
+        cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+        K::quantize_q8_1_rows(dx, 2, cols, dxq, s, false);
+        for (int nc : {1, 2}) {
+            const double us = time_us([&] { K::iq_mmvq(ty, dw, dxq, dy, cols, rows, nc, s); }, s, 20);
+            std::printf("bench dense-dec ty=%2d %-11s N=%d K=%d->%d %8.2f us %6.1f GB/s\n", ty, sh.tag, nc, cols, rows, us,
+                        w.size() / (us * 1e-6) / 1e9);
+        }
+        for (int nt : {9, 19}) {
+            uint8_t* mxq = nullptr;
+            float* my = nullptr;
+            std::vector<float> xm((size_t) nt * cols, 0.25f);
+            cudaMalloc(&mxq, (size_t) nt * (cols / 32) * 36);
+            cudaMalloc(&my, (size_t) nt * rows * 4);
+            float* dxm = nullptr;
+            cudaMalloc(&dxm, xm.size() * 4);
+            cudaMemcpy(dxm, xm.data(), xm.size() * 4, cudaMemcpyHostToDevice);
+            K::quantize_q8_1_rows(dxm, nt, cols, mxq, s, false);
+            const double usm = time_us([&] { K::iq_mmvq(ty, dw, mxq, my, cols, rows, nt, s); }, s, 10);
+            std::printf("bench dense-dec-multi ty=%2d %-11s N=%d K=%d->%d %8.2f us %6.1f GB/s\n", ty, sh.tag, nt, cols,
+                        rows, usm, w.size() / (usm * 1e-6) / 1e9);
+            cudaFree(dxm); cudaFree(mxq); cudaFree(my);
+        }
+
+        // Prompt MMQ at 19 and 149 rows.
+        for (int nt : {19, 149}) {
+            if (ty == 8 || !mmq::built() || !mmq::supported(ty) || !mmq::fits(ty, rows)) continue;
+            const size_t xqb = mmq::q8_bytes(nt, cols);
+            void* mxq = nullptr;
+            int32_t *bounds = nullptr, *ident = nullptr;
+            float* my = nullptr;
+            cudaMalloc(&mxq, xqb);
+            cudaMalloc(&bounds, 2 * sizeof(int32_t));
+            cudaMalloc(&ident, (size_t) nt * sizeof(int32_t));
+            cudaMalloc(&my, (size_t) nt * rows * 4);
+            std::vector<float> xp((size_t) nt * cols, 0.125f);
+            float* dxp = nullptr;
+            cudaMalloc(&dxp, xp.size() * 4);
+            cudaMemcpy(dxp, xp.data(), xp.size() * 4, cudaMemcpyHostToDevice);
+            const int32_t bh[2] = {0, nt};
+            cudaMemcpy(bounds, bh, sizeof(bh), cudaMemcpyHostToDevice);
+            mmq::iota(ident, nt, s);
+            mmq::load(ty, rows, false);
+            mmq::Context ctx;
+            mmq::Product p;
+            p.w = dw; p.type = ty; p.w_rows = rows; p.w_cols = cols;
+            p.expert_bytes = mmq::matrix_bytes(ty, rows, cols);
+            p.n = 1; p.xq = mxq; p.bounds = bounds; p.ids = ident;
+            p.total_rows = nt; p.max_rows = nt; p.opt_rows = nt;
+            p.dst = my; p.ld_dst = rows;
+            const double usq = time_us([&] { mmq::quantize(dxp, nullptr, mxq, ty, cols, cols, nt, s); }, s, 10);
+            const double usm = time_us([&] { ctx.run(p, s); }, s, 10);
+            std::printf("bench dense-prm ty=%2d %-11s N=%3d K=%d->%d q %7.2f us mmq %8.2f us %6.1f GB/s\n", ty, sh.tag,
+                        nt, cols, rows, usq, usm, w.size() / (usm * 1e-6) / 1e9);
+            cudaFree(dxp); cudaFree(mxq); cudaFree(bounds); cudaFree(ident); cudaFree(my);
+        }
+        cudaFree(dw); cudaFree(dx); cudaFree(dxq); cudaFree(dy);
+    }
+    std::printf("bench dense-dec mma launches: %ld\n", K::iq_mmvq_mma_launches() - mma0);
+    K::iq_set_mmvq_mma(false);
+}
+
+int check_fused_scratch() {
+    int failures = 0;
+    const int pairs[2][2] = {{16, 16}, {39, 39}};
+    const int64_t cap = 64;
+    for (const auto& p : pairs) {
+        K::NativeExpertLayout L = K::native_expert_layout(p[0], p[1], kH, kFF);
+        K::native_expert_gateless(L, 16.f);
+        const size_t full = K::native_expert_scratch_bytes(L, cap);
+        const bool iq = p[0] != 39;
+        const bool prev = iq ? K::native_grouped_set_iq_sub8(true) : K::native_grouped_set_relu2_fused(true);
+        const size_t fused = K::native_expert_fused_scratch_bytes(L, cap);
+        if (!(fused < full)) {
+            std::printf("fused scratch (%d/%d): %zu is not below the full %zu\n", p[0], p[1], fused, full);
+            ++failures;
+        }
+        if (iq) K::native_grouped_set_iq_sub8(false);
+        else K::native_grouped_set_relu2_fused(false);
+        const size_t fallback = K::native_expert_fused_scratch_bytes(L, cap);
+        if (fallback != full) {
+            std::printf("fused scratch (%d/%d): a disabled fused kernel needs %zu, got %zu\n", p[0], p[1], full, fallback);
+            ++failures;
+        }
+        if (iq) K::native_grouped_set_iq_sub8(prev);
+        else K::native_grouped_set_relu2_fused(prev);
+        K::NativeExpertLayout L0 = L;
+        L0.relu2_cap = 0.0f;
+        if (K::native_expert_fused_scratch_bytes(L0, cap) != K::native_expert_scratch_bytes(L0, cap)) {
+            std::printf("fused scratch (%d/%d): a plain layout needs the full scratch\n", p[0], p[1]);
+            ++failures;
+        }
+    }
+    return failures;
+}
+
+int bench_experts(cudaStream_t s) {
+    int failures = 0;
+    struct Pair { int up, dn; };
+    const Pair pairs[] = {{16, 16}, {17, 16}, {17, 29}, {18, 16}, {18, 29}, {22, 17}, {29, 19}, {39, 39}};
+    const int G = 24, Tmax = 8;
+    std::mt19937 rng(99);
+    for (const Pair& pr : pairs) {
+        cpu::NativeFmt f;
+        std::string err;
+        if (!cpu::native_fmt(pr.up, pr.dn, kH, kFF, f, err)) continue;
+        if (!K::native_expert_supported(pr.up, pr.dn, kH, kFF)) continue;
+        K::NativeExpertLayout L = K::native_expert_layout(pr.up, pr.dn, kH, kFF);
+        K::native_expert_gateless(L, 16.f);
+        std::vector<uint8_t> blob;
+        {
+            const std::vector<uint8_t> up = dense_random_rows(pr.up, (int) kFF, kH, rng);
+            const std::vector<uint8_t> dn = dense_random_rows(pr.dn, (int) kH, kFF, rng);
+            blob.resize(up.size() + dn.size());
+            std::memcpy(blob.data(), up.data(), up.size());
+            std::memcpy(blob.data() + up.size(), dn.data(), dn.size());
+        }
+        if (blob.size() != L.bytes) {
+            std::printf("bench experts (%d/%d): blob %zu layout %zu SKIP\n", pr.up, pr.dn, blob.size(), L.bytes);
+            continue;
+        }
+        std::vector<uint8_t> big((size_t) G * blob.size());
+        for (int g = 0; g < G; ++g) std::memcpy(big.data() + (size_t) g * blob.size(), blob.data(), blob.size());
+        std::vector<float> x((size_t) Tmax * kH, 0.25f);
+        uint8_t *dbig = nullptr, *dxq = nullptr, *dscr = nullptr;
+        float *dx = nullptr, *dout = nullptr;
+        unsigned long long* dptr = nullptr;
+        int32_t *dstart = nullptr, *dng = nullptr, *ddst = nullptr, *dtok = nullptr;
+        const int NE = G * Tmax;
+        cudaMalloc(&dbig, big.size());
+        cudaMemcpy(dbig, big.data(), big.size(), cudaMemcpyHostToDevice);
+        cudaMalloc(&dx, x.size() * 4);
+        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+        cudaMalloc(&dxq, (size_t) Tmax * (kH / 32) * 36);
+        cudaMalloc(&dscr, K::native_expert_scratch_bytes(L, NE));
+        cudaMalloc(&dout, (size_t) NE * kH * 4);
+        cudaMalloc(&dptr, (size_t) G * 8);
+        cudaMalloc(&dstart, (size_t) (G + 1) * 4);
+        cudaMalloc(&dng, 4);
+        cudaMalloc(&ddst, (size_t) NE * 4);
+        cudaMalloc(&dtok, (size_t) NE * 4);
+        std::vector<unsigned long long> ptr(G);
+        std::vector<int32_t> gs(G + 1);
+        for (int g = 0; g < G; ++g) ptr[g] = (unsigned long long) (dbig + (size_t) g * blob.size());
+        cudaMemcpy(dptr, ptr.data(), ptr.size() * 8, cudaMemcpyHostToDevice);
+        const int32_t ng = G;
+        cudaMemcpy(dng, &ng, 4, cudaMemcpyHostToDevice);
+        K::quantize_q8_1_rows(dx, Tmax, kH, dxq, s, false);
+        std::vector<float> ref_T[9];
+        for (int T : {1, 2, 4, 8}) {
+            std::vector<int32_t> dst(NE), tok(NE);
+            for (int g = 0; g <= G; ++g) gs[(size_t) g] = g * T;
+            for (int g = 0; g < G; ++g)
+                for (int t = 0; t < T; ++t) {
+                    dst[(size_t) g * T + t] = g * T + t;
+                    tok[(size_t) g * T + t] = t;
+                }
+            cudaMemcpy(dstart, gs.data(), gs.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(ddst, dst.data(), dst.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dtok, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice);
+            auto run_once = [&] {
+                K::native_expert_grouped(L, dptr, dstart, dng, ddst, dtok, G, G * T, dxq, dscr, dout, s, 0);
+            };
+            K::native_expert_set_mode(-1, 0);
+            K::native_grouped_set_iq_sub8(true);
+            cudaMemsetAsync(dout, 0xff, (size_t) NE * kH * 4, s);
+            run_once();
+            cudaStreamSynchronize(s);
+            std::vector<float> got((size_t) NE * kH);
+            cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost);
+            K::native_grouped_set_iq_sub8(false);
+            cudaMemsetAsync(dout, 0xff, (size_t) NE * kH * 4, s);
+            run_once();
+            cudaStreamSynchronize(s);
+            std::vector<float> ref((size_t) NE * kH);
+            cudaMemcpy(ref.data(), dout, ref.size() * 4, cudaMemcpyDeviceToHost);
+            size_t ndiff = 0;
+            for (size_t i = 0; i < got.size(); ++i)
+                if (std::memcmp(&got[i], &ref[i], 4) != 0) ++ndiff;
+            ref_T[T] = got;
+            double best_new = 1e30, best_old = 1e30;
+            for (int r = 0; r < 8; ++r) {
+                K::native_grouped_set_iq_sub8(true);
+                time_batch(run_once, s, 5, best_new);
+                K::native_grouped_set_iq_sub8(false);
+                time_batch(run_once, s, 5, best_old);
+            }
+            K::native_grouped_set_iq_sub8(true);
+            std::printf("bench experts (%2d/%2d) G=%d T=%d blob=%zu: sub8 %8.2f us %6.1f GB/s | base %8.2f us %6.1f GB/s | %.2fx %s\n",
+                        pr.up, pr.dn, G, T, blob.size(), best_new,
+                        (double) G * blob.size() / (best_new * 1e-6) / 1e9, best_old,
+                        (double) G * blob.size() / (best_old * 1e-6) / 1e9, best_old / best_new,
+                        ndiff ? "DIFF" : "bitwise");
+        }
+        for (int T : {2, 4, 8}) {
+            size_t wdiff = 0;
+            for (int g = 0; g < G; ++g)
+                for (int t = 0; t < T; ++t)
+                    for (int r = 0; r < kH; ++r)
+                        if (std::memcmp(&ref_T[T][((size_t) g * T + t) * kH + r], &ref_T[1][(size_t) g * kH + r], 4) != 0)
+                            ++wdiff;
+            if (wdiff) {
+                std::printf("FAIL experts (%d/%d): window T=%d differs from T=1 in %zu values\n", pr.up, pr.dn, T, wdiff);
+                ++failures;
+            }
+        }
+        cudaFree(dbig); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout);
+        cudaFree(dptr); cudaFree(dstart); cudaFree(dng); cudaFree(ddst); cudaFree(dtok);
+    }
+    return failures;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -501,6 +803,9 @@ int main(int argc, char** argv) {
     }
     failures += check_m5_kernels(s);
     failures += check_dense_paths(s);
+    failures += check_fused_scratch();
+    bench_dense(s);
+    failures += bench_experts(s);
     if (argc < 2) {
         std::printf("mistral5_iq_test: %d failures (no pack argument; pack parity skipped)\n", failures);
         return failures ? 1 : 0;

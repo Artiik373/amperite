@@ -32,7 +32,7 @@ struct EngineOptions {
     float adapt_decay = -1.f;              ///< factor on the routing counts each round (-1: default)
     bool resident_experts = false;         ///< RAM copy of the blocks that fit, the rest read through a file view
     bool kv_int8 = false;                  ///< K/V as int8 codes with an fp16 scale per 64 channels (default bf16)
-    int prefill_rows = 0;                  ///< rows of one prompt part (0: auto; under 512: 256-row chunks only)
+    int prefill_rows = 0;                  ///< rows of one prompt part (0: auto; under 512: 320-row chunks only)
     bool vision = false;                   ///< stage the image encoder (the pack's `vision` section)
 };
 

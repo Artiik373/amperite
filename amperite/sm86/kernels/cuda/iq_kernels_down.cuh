@@ -358,10 +358,135 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
     }
 }
 
+// Staged q8_1 blocks for the IQ sub-warp kernels: a block is stored as [8 activation words][d float][3 pad words]
+// (48 bytes, 16-byte aligned) so a column's activation is two 128-bit shared loads and a float scale.
+constexpr int kStageBlockBytes = 48;
+__device__ __forceinline__ void stage_q81_row(const block_q8_1* __restrict__ src, uint8_t* __restrict__ dst,
+                                              int nblocks) {
+    const uint32_t* s = reinterpret_cast<const uint32_t*>(src);
+    const int nwords = nblocks * 9;
+    for (int i = threadIdx.x; i < nwords; i += (int) blockDim.x) {
+        const uint32_t v = s[i];
+        const int blk = i / 9, w = i - blk * 9;
+        uint8_t* d = dst + (size_t) blk * kStageBlockBytes;
+        if (w == 0)
+            *reinterpret_cast<float*>(d + 32) = __half2float(__ushort_as_half((unsigned short) (v & 0xFFFFu)));
+        else
+            reinterpret_cast<uint32_t*>(d)[w - 1] = v;
+    }
+}
+template<typename S>
+__device__ __forceinline__ float apply_staged(const typename S::W& w, const uint8_t* p) {
+    return S::apply_u8(w, load_act8(p));
+}
+
+// The row dot of row_dot_sub8 with the row's activations staged (XB blocks per entry, 48 bytes each) in shared
+// memory by the block.  The same calls, weight decode, activation values and sum order, so the same bits.
+template<int TY, int NC, bool EXACT_N = false, int KC = 0, int XB = 24, bool STAGE_GRID = false>
+__device__ __forceinline__ void row_dot_sub8_staged(const uint8_t* row, const uint8_t* sx, int n, int t,
+                                                    float (&s)[NC], const uint32_t* __restrict__ s_grid = nullptr) {
+    using F = Fmt<TY>;
+    using S = Split<TY>;
+    float a[4][NC];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) a[i][c] = 0.0f;
+        const auto call = [&](int k) {
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (EXACT_N || c < n)
+                    a[i][c] += apply_staged<S>(w, sx + ((size_t) c * XB + k) * kStageBlockBytes);
+        };
+        if constexpr (KC > 0) {
+#pragma unroll
+            for (int k = t + 8 * i; k < KC; k += 32) call(k);
+        } else {
+            static_assert(KC > 0, "the staged row dot takes a call count");
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (EXACT_N || c < n) {
+            s[c] = __fadd_rn(__fadd_rn(a[0][c], a[2][c]), __fadd_rn(a[1][c], a[3][c]));
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+        }
+    }
+}
+
+// Down row over K == 128 calls in four tiles of 32 staged blocks (six entries at most, 32 * 48 bytes each): the tile
+// loop keeps the accumulators' addition order row_dot_sub8's while the shared buffer stays small enough for occupancy.
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
+__device__ __forceinline__ void row_dot_sub8_staged_tile(const uint8_t* row, const block_q8_1* hq, int e, int hb,
+                                                         uint8_t* sx, int n, int t, float (&s)[NC],
+                                                         const uint32_t* __restrict__ s_grid = nullptr) {
+    using F = Fmt<TY>;
+    using S = Split<TY>;
+    constexpr int kTileBlocks = 32, kBufBytes = GRP_NC * kTileBlocks * kStageBlockBytes;
+    const int tid = threadIdx.x;
+    const int b0 = tid / 9, w0 = tid - b0 * 9;
+    const int i1 = tid + 256;
+    const int b1 = i1 / 9, w1 = i1 - b1 * 9;
+    const uint32_t* hq32 = reinterpret_cast<const uint32_t*>(hq);
+    float a[4][NC];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) a[i][c] = 0.0f;
+#pragma unroll 1
+    for (int m = 0; m < 4; ++m) {
+        uint8_t* sb = sx + (m & 1) * kBufBytes;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (EXACT_N || c < n) {
+                const uint32_t* src = hq32 + ((size_t) (e + c) * hb + (size_t) m * kTileBlocks) * 9;
+                const uint32_t v0 = src[tid];
+                uint8_t* d0 = sb + ((size_t) c * kTileBlocks + b0) * kStageBlockBytes;
+                if (w0 == 0)
+                    *reinterpret_cast<float*>(d0 + 32) =
+                        __half2float(__ushort_as_half((unsigned short) (v0 & 0xFFFFu)));
+                else
+                    reinterpret_cast<uint32_t*>(d0)[w0 - 1] = v0;
+                if (tid < 32) {
+                    const uint32_t v1 = src[i1];
+                    uint8_t* d1 = sb + ((size_t) c * kTileBlocks + b1) * kStageBlockBytes;
+                    if (w1 == 0)
+                        *reinterpret_cast<float*>(d1 + 32) =
+                            __half2float(__ushort_as_half((unsigned short) (v1 & 0xFFFFu)));
+                    else
+                        reinterpret_cast<uint32_t*>(d1)[w1 - 1] = v1;
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int k = m * kTileBlocks + t + 8 * i;
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            const typename S::W w = S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (EXACT_N || c < n)
+                    a[i][c] += apply_staged<S>(w, sb + ((size_t) c * kTileBlocks + t + 8 * i) * kStageBlockBytes);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (EXACT_N || c < n) {
+            s[c] = __fadd_rn(__fadd_rn(a[0][c], a[2][c]), __fadd_rn(a[1][c], a[3][c]));
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+        }
+    }
+}
+
 // native_down_multi_kernel's generic path with four rows a warp (32 a block) through row_dot_sub8, for a down row of
 // kDownSub8Calls calls (n_ff 2304 of 256-value blocks) or of KC calls: the same bits.  DEP: launched as a programmatic
 // dependent, the block's first group's rows are prefetched into L2 before the wait.  KC > 0: the row is KC calls,
-// unrolled (NVFP4: 72 at n_ff 1152, 32 at n_ff 512; Q8_0 / MXFP8: 144 at n_ff 1152).
+// unrolled (NVFP4: 72 at n_ff 1152, 32 at n_ff 512; Q8_0 / MXFP8: 144 at n_ff 1152; IQ: 128 at n_ff 4096, staged).
 constexpr int kDownSub8Calls = 72;
 constexpr int kDownSub8Rows = 32;
 template<int TD, bool DEP = false, int KC = TD == 40 ? kDownSub8Calls : (TD == 8 || TD == 46) ? 144 : 0>
@@ -381,7 +506,43 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
         pdl_wait();
         pdl_launch_dependents();
     }
-    const int r = blockIdx.x * kDownSub8Rows + (threadIdx.x >> 3), t = threadIdx.x & 7;
+    const int r_raw = blockIdx.x * kDownSub8Rows + (threadIdx.x >> 3), t = threadIdx.x & 7;
+    if constexpr (kDownSub8Iq<TD> && KC == 128) {
+        __shared__ alignas(16) uint8_t s_x[2 * GRP_NC * 32 * kStageBlockBytes];
+        constexpr bool kStageGrid = kStageIqGrid<TD>;
+        __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TD, kStageGrid>::value];
+        const uint32_t* s_grid = stage_iq_grid<TD, kStageGrid>(s_grid_buf, (int) threadIdx.x, 256);
+        const bool row_ok = r_raw < L.n_embd;
+        const int r = row_ok ? r_raw : 0;
+        const int hb = (int) (down_k(TD, L.n_ff) / 32);
+        const size_t w_off = L.down_off + (size_t) r * L.d_row;
+        for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+            const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
+            for (int e = e0; e < e1; e += GRP_NC) {
+                const int n = min(GRP_NC, e1 - e);
+                auto run = [&]<int N>() {
+                    float s[N];
+                    row_dot_sub8_staged_tile<TD, N, true, kStageGrid>(wr, hq, e, hb, s_x, N, t, s, s_grid);
+                    tail_scale<TD>(s, sc);
+#pragma unroll
+                    for (int c = 0; c < N; ++c)
+                        if (t == c && row_ok) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+                };
+                switch (n) {
+                    case 1: run.template operator()<1>(); break;
+                    case 2: run.template operator()<2>(); break;
+                    case 3: run.template operator()<3>(); break;
+                    case 4: run.template operator()<4>(); break;
+                    case 5: run.template operator()<5>(); break;
+                    default: run.template operator()<6>(); break;
+                }
+            }
+        }
+        return;
+    }
+    const int r = r_raw;
     if (r >= L.n_embd) return;   // whole 8-lane groups leave together: the shuffles stay within the group
     const int K = (int) (down_k(TD, L.n_ff) / Fmt<TD>::qk) * Fmt<TD>::ipb, hb = (int) (down_k(TD, L.n_ff) / 32);
     constexpr int kSub8Kc = KC;

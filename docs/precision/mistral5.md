@@ -49,7 +49,8 @@ native-IQ packs, IQ/Q8_0/BF16 dense slices stay raw (including mixed Q8_0+BF16 j
   IQ/K/Q8_0 slices through `iq_mmvq` (K-quant/IQ decode-once kernels; Q6_K through `native_mmvq`) and BF16 slices through
   `bf16_gemv_fp32_mmvf_multi` with strided output into joined part destinations; prompts (`n > 8`) use `prefill::mmq`
   (quantized segment according to its type, `quantize` + tensor-core `Context::run`) and `bf16_linear_strided` for BF16
-  slices. Against the double over ggml-dequantized rows, `mistral5_iq_test` measures RMS 5.1e-3..5.6e-3 for decode and
+  slices. Adjacent same-format slices are contiguous rows and issue as one product (the per-row sum order is the same as
+  separate products). Against the double over ggml-dequantized rows, `mistral5_iq_test` measures RMS 5.1e-3..5.6e-3 for decode and
   prompt on IQ1_S/IQ1_M/IQ2_S/IQ2_XXS/IQ2_XS/IQ3_S/IQ3_XXS/Q8_0/Q6_K at 3072 wide × 128 rows; output striding is
   bit-identical to a contiguous product with guarded cells intact.
 - Trunk MoE blocks follow `shortcut_moe_pos1`: the shortcut read for the router and `routed_expert_down_proj` is taken
@@ -75,11 +76,14 @@ Window invariance (one pass of `T` tokens equals narrower passes) is checked bit
   (`<= 8` pairs) through the same CPU path and combine their compact partial sums in the GPU combine kernel; as in
   decode, a resident-vs-CPU placement change can flip a greedy tie through the two kernels' small order difference.
 - GPU routed experts for native-IQ packs (`native_expert_grouped`, shared IQ kernels): weights stay in their GGUF IQ
-  blocks; activations are `q8_1` (32-value blocks) and weights are decoded once per group; `relu2_cap = 16` fused
-  half-warp kernel (types 16/17/18/19/22/29/39). Against the double over ggml-dequantised rows, GPU relative error is
+  blocks; activations are `q8_1` (32-value blocks) and weights are decoded once per group; the gateless sub-warp
+  kernels fuse up + squared clamped ReLU + `q8_1` (IQ types 16/17/18/19/21/22/29), stage the `q8_1` inputs and
+  codebook tables in shared memory, and stage the tiled down path's activations; MXFP4 type 39 takes the fused
+  half-warp kernel. The sub-warp kernels are bitwise equal to the generic kernels. Against the double over ggml-dequantised rows, GPU relative error is
   `5.7e-3` to `8.4e-3` and CPU (`Q8_K` activations) `9.1e-3` to `1.33e-2`; CPU-vs-GPU differs by `1.0e-2` to `1.46e-2`.
   CPU and GPU both process tokens without cross-token reduction dependence; placement on CPU vs GPU can therefore flip a
-  rare greedy tie.
+  rare greedy tie. Non-draft MTP feeds store the same K/V and indexer-key cache bytes as the full attention block, so
+  speculative verification does not change main-model logits.
 - Prompt parts keep every non-resident expert RAM-backed: adaptive cache eviction copies the cold blob from its VRAM slot
   to the promoted expert's host arena slot through a staging slot, so the CPU path never reads the file mapping after
   warm-up (the `resident experts:` line counts 0 mapped). Initial VRAM slots are filled by descending router bias per
@@ -108,4 +112,6 @@ Window invariance (one pass of `T` tokens equals narrower passes) is checked bit
 Not yet scored with `basalt-bench --kld` against a BF16/release reference. `--kv int8` against `--kv bf16` is not yet
 scored either; its error against the bf16 cache is checked in `kernels_parity.cpp` (`sparse_mqa_int8 vs bf16 cache`). Greedy decode parity between `--spec 0`,
 `--spec 2`, and `--spec 4` and batched prefill coherence have been verified on the packed MC-MXFP4-Q8_0 model and the
-native-IQ pack (`--spec 0` and `--spec 2` agree on 12 greedy tokens after a 20-token prompt) on RTX 3090.
+native-IQ pack (`--spec 0` and `--spec 2` agree on 16 greedy tokens for a repeated-token prompt on RTX 3090; the two
+speculative window plans slot experts differently, which can flip a rare tie on arbitrary token ids, as the placement
+note above says).

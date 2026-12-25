@@ -378,7 +378,7 @@ public:
             basalt::log::error("basalt mistral5", "--drafter %s: mistral5 drafts with mtp only", value.text);
             code = 2;
             return true;
-        case model::Flag::prefill: {   // rows of one prompt part: auto or a count (under 512: 256-row chunks)
+        case model::Flag::prefill: {   // rows of one prompt part: auto or a count (under 512: 320-row chunks)
             const std::string v = args.next(row.name);
             if (v == "auto") return true;
             char* end = nullptr;

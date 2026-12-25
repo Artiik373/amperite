@@ -7,7 +7,7 @@ Code: `amperite/sm86/models/mistral5/{engine.cpp,adapter.cpp,cpu_experts.cpp}`, 
 
 | Part | Where | How |
 |---|---|---|
-| trunk, head, mtp matrices | VRAM: BF16, Q8_0 `q8_planes`, or raw native slices | read through a 64 MiB pinned stage; BF16 stays raw, pure Q8_0 repacks to `q8_planes` + transposed scales for prefill, and native-IQ/mixed IQ/Q8_0/BF16 slices stay raw GGUF segments (`MatW::seg`). Decode runs raw segments through `iq_mmvq` (Q8_1 activations) for quantized slices and `bf16_gemv` for BF16 slices; prompts (`n > 8`) through `prefill::mmq` for quantized segments and `bf16_linear_strided` for BF16 segments. No dense weight is expanded to BF16 at load: dense runtime is the pack's raw ~2.15 GiB (trunk + MTP) instead of 9.31 GiB |
+| trunk, head, mtp matrices | VRAM: BF16, Q8_0 `q8_planes`, or raw native slices | read through a 64 MiB pinned stage; BF16 stays raw, pure Q8_0 repacks to `q8_planes` + transposed scales for prefill, and native-IQ/mixed IQ/Q8_0/BF16 slices stay raw GGUF segments (`MatW::seg`). Decode runs raw segments through `iq_mmvq` (Q8_1 activations) for quantized slices and `bf16_gemv` for BF16 slices; prompts (`n > 8`) through `prefill::mmq` for quantized segments and `bf16_linear_strided` for BF16 segments. Adjacent same-format slices are contiguous rows and issue as one product. No dense weight is expanded to BF16 at load: dense runtime is the pack's raw ~2.15 GiB (trunk + MTP) instead of 9.31 GiB |
 | embedding | regular host RAM (BF16 or Q8_0) | gathered on CPU into pinned buffer and copied H2D per step |
 | routed experts | regular host RAM per block + VRAM slots | scalar/AVX2 CPU and shared `native_expert_grouped` GPU kernels for native-IQ raw slices; planar MXFP4 blobs use the existing `experts.cu`/`CpuExpertPool` kernels; `mtp0` skipped when `--spec < 2` |
 | GDP, KV, indexer state | VRAM, sized for `--max-context` | `attn_ws` chunked to 64 rows; `--kv bf16` (default) or `int8` |
@@ -30,13 +30,14 @@ the fused contiguous output. At `n > 1`, native mixed segments run per joined pa
   (`meta.experts.format = "iq_native"`, `block_bytes`, `up_types`, `down_types`; `experts.layout` v7).
 - **Compact memory**: every VRAM expert slot and every RAM arena entry is a 256-byte-aligned span of its expert's exact
   block size (`slot_plan.hpp`), so the MTP block's larger size (3,342,336 B) no longer pads trunk slots or the arena;
-  slot capacities are checked before adaptive swaps. On the native pack with the required flags: 11,156 of 14,848
-  experts in VRAM (18.13 GiB, 1,704 KiB average slot), 3,692 in RAM (6.00 GiB, 0 mapped) versus the old uniform-stride
-  `4,136` slots and `10,712` arena copies (`33.34 GiB`). The prompt-part path is not allocated for native-IQ packs;
-  prompts run the eager 256-row chunk path (`moe_ffn`, including its DMA batches) and decode keeps the CUDA-graph
-  route/pre/post flow with native expert dispatch outside the graphs. Dense IQ/Q8_0/BF16 slices stay in raw native form
-  and execute through `iq_mmvq`/MMQ (see Load).
-- **Prefill (`n > 8`)**: the 256-row chunk path sends misses with `>= 4` pairs through the pinned DMA stage and `<= 3`
+  slot capacities are checked before adaptive swaps. On the native pack with the required flags: 11,203 of 14,848
+  experts in VRAM (18.20 GiB, 1,704 KiB average slot), 3,645 in RAM (5.92 GiB, 0 mapped) versus the old uniform-stride
+  `4,136` slots and `10,712` arena copies (`33.34 GiB`); without the MTP block (`--spec 0`) it is 11,682 of 14,336
+  (18.36 GiB, 1,648 KiB average). The prompt-part path is not allocated for native-IQ packs;
+  prompts run the eager 320-row chunk path (`moe_ffn`, including its DMA batches), so a 300-token prompt is one chunk,
+  and decode keeps the CUDA-graph route/pre/post flow with native expert dispatch outside the graphs. Dense
+  IQ/Q8_0/BF16 slices stay in raw native form and execute through `iq_mmvq`/MMQ (see Load).
+- **Prefill (`n > 8`)**: the 320-row chunk path sends misses with `>= 4` pairs through the pinned DMA stage and `<= 3`
   pairs to CPU. Prompt parts (`n >= 512`, one part up to 16,384 rows) run resident experts on GPU, misses with `<= 8`
   pairs on a compact CPU token set, and the remaining misses stream once per layer through `copy_st` (up to 384 pinned
   ring slots with prompt-lent cache slots); GPU pair outputs are bf16 `y_ws`, combined by `experts_combine_bf16` or
@@ -59,7 +60,7 @@ the fused contiguous output. At `n > 1`, native mixed segments run per joined pa
 - **CPU pool size**: `--pool-workers` / `--pool-affinity` as for the other models; with neither, all hardware threads
   less 2, at most 14.
 
-`--drafter` takes `mtp` only and `--prefill` takes `auto` only (fixed 256-row chunks).
+`--drafter` takes `mtp` only; `--prefill` takes `auto` or a row count (native-IQ packs run fixed 320-row chunks).
 
 ## Forward & CUDA graphs
 
@@ -69,10 +70,12 @@ through initial GDP/dense blocks), per-block `pre` (previous `moe_tail` + any st
 (final `moe_tail` + trailing GDP/dense blocks + `head_rows`). Only `pos`-dependent attention kernels and dynamic MoE
 expert dispatch execute outside the graphs.
 
-Prompts (`n > 8`) execute eagerly: parts up to 16,384 rows (legacy packs) run sub-chunks of 256 rows with `PQ8::gemm`
+Prompts (`n > 8`) execute eagerly: parts up to 16,384 rows (legacy packs) run sub-chunks of 320 rows with `PQ8::gemm`
 (Q8_0) / `bf16_linear` (BF16) / `prefill::mmq` (raw native IQ/Q8_0 segments) and one wide grouped expert pass per layer;
-shorter chunks and native-IQ packs use the per-chunk path. Decode graphs commit finished cache swaps before each MoE
-layer's dispatch.
+shorter chunks and native-IQ packs use the per-chunk path (a 300-token prompt is one 320-row chunk). Decode graphs for
+`n = 1` and the active speculative window (and the drafter's catch-up graphs) are captured during load, and the dense
+formats' `prefill::mmq` tiles are loaded there too, so the first prompt and verify window do not pay that cost. Decode
+graphs commit finished cache swaps before each MoE layer's dispatch.
 
 ## Images (`--vision`)
 
@@ -96,9 +99,14 @@ KV. The MTP layer's cache follows the same format. The load line names the forma
 
 MTP activates when `mtp_linear.weight` and `mtp0` exist and `--spec >= 2` (default `--spec 2` for hybrid VRAM+RAM
 throughput; `--spec 4` uses full depth 3). The final `wide_write_read` writes both `out_norm`-normalized `xo` (for the
-head) and un-normed wide readout `extra` (for MTP `mtp_norm_h`). Every draft is verified by the main model.
+head) and un-normed wide readout `extra` (for MTP `mtp_norm_h`). Every draft is verified by the main model. Non-draft MTP
+feeds (prompt prefill and accepted-row catch-up) update only the drafter's K/V and indexer-key caches, skipping its
+query projections, top-k, MQA and output projection.
 
 ## Tokenizer, dialect & registration
 
-`pretok_tekken` matches Mistral's Tekken split; server dialect is in `amperite/serve_models/mistral5.py`. Registration
-patches are listed in `amperite/overrides.toml`.
+`pretok_tekken` matches Mistral's Tekken split; server dialect is in `amperite/serve_models/mistral5.py` and
+`serve/models/mistral5.py`. Its default chat template is `serve/models/mistral5_chat_template.jinja`: BOS, the first system
+prompt, `[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]` (low/high/max, any other value renders high), then
+`[AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS]` when tools are passed, then the turns (`[INST]`, `[THINK]`, `[TOOL_CALLS]`,
+`</s>`, `[TOOL_RESULTS]`). Registration patches are listed in `amperite/overrides.toml`.

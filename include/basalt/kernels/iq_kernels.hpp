@@ -99,6 +99,10 @@ uint64_t native_expert_stride(int type, uint64_t blob);
 size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff);
 /// The same for a layer's layout (the EXL3 types need more than the q8_1 formats).
 size_t native_expert_scratch_bytes(const NativeExpertLayout& L, int64_t cap_entries);
+/// Bytes of the q8_1 staging region alone (`hq`) when `native_expert_grouped` at this layout takes only its fused
+/// gateless Relu2 gate/up and down kernels: the float gate/up/h regions the generic path reserves are skipped.
+/// Returns `native_expert_scratch_bytes(L, cap)` for layouts or kernel modes with a fallback path.
+size_t native_expert_fused_scratch_bytes(const NativeExpertLayout& L, int64_t cap_entries);
 /// Bytes of one token's activation as `native_expert_grouped` reads it for this layer: q8_1 blocks, or the token's
 /// floats for the EXL3 types (`f.gu_act == cpu::kNativeActF32`), which transform them per expert.
 size_t native_expert_act_bytes(const cpu::NativeFmt& f);
@@ -149,6 +153,9 @@ bool native_grouped_set_dependents(bool on);   // returns the previous value, fo
 /// kernel while on (the default) and as the gate/up kernel then the squared ReLU while off; the bits are the same. For
 /// tests that compare the two.
 bool native_grouped_set_relu2_fused(bool on);   // returns the previous value, for save/restore
+/// This thread's gateless IQ calls at n_embd 768 / n_ff 4096 take the sub-warp fused up+ReLU^2+q8_1 / down kernels
+/// (the same bits); returns the previous value.
+bool native_grouped_set_iq_sub8(bool on);
 
 /// The bench only: the kernel layout (EXP_MODE values; -1 = the environment's) and the phase
 /// (0 all, 1 gate/up + SwiGLU + quantize, 2 down).

@@ -61,9 +61,11 @@ constexpr bool g_gu_stage = false;
 int g_gu2 = 2;
 // This thread's grouped calls may launch SwiGLU/down as programmatic dependents (see native_grouped_set_dependents)
 inline thread_local bool t_dependents = true;
-// the most block rows a grouped call launches when its caller leaves grid_groups to it (more groups take the stride;
+// The most block rows a grouped call launches when its caller leaves grid_groups to it (more groups take the stride;
 // the same bits)
 constexpr int g_dec_gy = 24;
+// This thread's gateless Mistral 5 IQ calls use the sub-warp fused up+ReLU^2+q8_1 and down kernels (tests: A/B)
+inline thread_local bool t_iq_sub8 = true;
 // Whether the current device and the stream kernel's compiled image both support sm_90+ programmatic dependent
 // launches and TMA/mbarrier stream stages; an sm_89 (-DPEER_ADA=ON) or sm_86/sm_80 (-DPEER_AMPERE=ON) peer card
 // takes plain launches and the tile kernels.
@@ -264,14 +266,17 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
     } else native_gu_multi_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
 }
 
-// The rows native_down_sub8_kernel takes: kDownSub8Calls calls of a split format that native_down_multi_kernel runs
-// through its generic path (not the n_ff 640 paths): n_ff 2304 of 256-value blocks, or NVFP4 at n_ff 1152 or 512.
+// The IQ formats at the Mistral 5 Nano geometry (n_ff 4096: 128 calls) take it too.
 template<int TD>
 bool down_sub8(const NativeExpertLayout& L) {
     if constexpr (TD == 40) return L.n_ff == 1152 || L.n_ff == 512;
     else if constexpr (TD == 8 || TD == 46) return (TD == 8 && L.n_ff == 512) || (L.n_ff == 1152 && L.n_embd == 2304);
     else if constexpr (kDown40<TD> || TD == 42) return false;
-    else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
+    else if (L.n_ff % Fmt<TD>::qk != 0) return false;
+    else {
+        const int64_t calls = (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb;
+        return calls == kDownSub8Calls || (kDownSub8Iq<TD> && calls == 128);
+    }
 }
 
 template<int TD>
@@ -282,6 +287,13 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
     else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (!g_grouped_v1 && down_sub8<TD>(L)) {
         const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
+        if constexpr (kDownSub8Iq<TD>) {
+            if (L.n_ff == 4096) {
+                if (prefetch_weights) native_down_sub8_kernel<TD, true, 128><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else native_down_sub8_kernel<TD, false, 128><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                return;
+            }
+        }
         if constexpr (TD == 8) {
             if (L.n_ff == 512) {
                 if (prefetch_weights) native_down_sub8_kernel<TD, true, 64><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
@@ -326,6 +338,81 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
     }
     else if (prefetch_weights) native_down_multi_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else native_down_multi_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+}
+
+// Gateless IQ experts at n_embd 768, n_ff 4096: 8 lanes per output row (4 rows per warp, 8 warps = 32 rows a block),
+// the up dot and the squared clamped ReLU + q8_1 quantization in one kernel. The dot sums are row_dot_multi's bits.
+template<int TG> inline constexpr bool kGuSub8 = TG == 16 || TG == 17 || TG == 18 || TG == 19 || TG == 21 ||
+                                                TG == 22 || TG == 29;
+
+template<int TG>
+__global__ void __launch_bounds__(256)
+native_gu_relu2_iq_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
+                               const int32_t* __restrict__ grp_start,
+                               const int32_t* __restrict__ n_groups,
+                               const int32_t* __restrict__ ent_tok,
+                               const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                               block_q8_1* __restrict__ hq, float cap) {
+    const int ng = *n_groups;
+    if ((int) blockIdx.y >= ng) return;
+    __shared__ alignas(16) uint8_t s_x[6 * 24 * kStageBlockBytes];
+    __shared__ float s_val[2][6][32];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    constexpr bool kStageGrid = kStageIqGrid<TG>;
+    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TG, kStageGrid>::value];
+    const uint32_t* s_grid = stage_iq_grid<TG, kStageGrid>(s_grid_buf, tid, 256);
+    const int row_in_block = warp * 4 + (lane >> 3);
+    const int t = lane & 7;
+    const int xb = 24;   // L.n_embd == 768
+    const int n_ff = (int) L.n_ff;
+    const int row_global = (int) blockIdx.x * 32 + row_in_block;
+    const bool row_ok = row_global < n_ff;
+    const int st_blk = tid / 9, st_w = tid - st_blk * 9;
+    int pb = 0;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1; e += 6) {
+            const int n = e1 - e < 6 ? e1 - e : 6;
+            if (tid < 216) {
+                for (int c = 0; c < n; ++c) {
+                    const uint32_t* src = reinterpret_cast<const uint32_t*>(xq + (size_t) ent_tok[e + c] * xb);
+                    const uint32_t v = src[tid];
+                    uint32_t* d = reinterpret_cast<uint32_t*>(s_x + ((size_t) c * 24 + st_blk) * kStageBlockBytes);
+                    if (st_w == 0)
+                        *reinterpret_cast<float*>(d + 8) =
+                            __half2float(__ushort_as_half((unsigned short) (v & 0xFFFFu)));
+                    else
+                        d[st_w - 1] = v;
+                }
+            }
+            __syncthreads();
+            const uint8_t* wr = blob + L.up_off + (size_t) (row_ok ? row_global : 0) * L.up_row;
+            auto run = [&]<int N>() {
+                float s[N];
+                row_dot_sub8_staged<TG, N, true, 24, 24, kStageGrid>(wr, s_x, N, t, s, s_grid);
+                if (t == 0 && row_ok) {
+#pragma unroll
+                    for (int c = 0; c < N; ++c) s_val[pb][c][row_in_block] = s[c];
+                }
+            };
+            switch (n) {
+                case 1: run.template operator()<1>(); break;
+                case 2: run.template operator()<2>(); break;
+                case 3: run.template operator()<3>(); break;
+                case 4: run.template operator()<4>(); break;
+                case 5: run.template operator()<5>(); break;
+                default: run.template operator()<6>(); break;
+            }
+            __syncthreads();
+            if (warp < n) {
+                const float u = s_val[pb][warp][lane];
+                const long long i = (long long) (e + warp) * n_ff + (long long) blockIdx.x * 32 + lane;
+                q8_1_store(relu2_clamped_square(u, cap), hq, i);
+            }
+            pb ^= 1;
+        }
+    }
 }
 
 }  // namespace

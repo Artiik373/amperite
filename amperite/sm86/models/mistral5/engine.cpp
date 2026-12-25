@@ -58,7 +58,7 @@ namespace {
 
 namespace K = basalt::kernels;
 namespace PQ8 = basalt::prefill::q8;
-constexpr int kChunk = 256;       ///< rows of one forward call
+constexpr int kChunk = 320;       ///< rows of one forward call (300-token prompts fit one chunk)
 constexpr int kAttnChunk = 64;    ///< sparse_mqa workspace chunk for prefill
 constexpr int kExperts = 512;
 constexpr int kStageHalf = 16;          ///< experts per DMA half on prefill
@@ -351,6 +351,7 @@ struct Engine::Impl {
     bool native_dense = false;
     int native_max_cols = 0;
     size_t native_stage_rows = 0;
+    std::set<int> native_dense_types;
     void* dense_q8_1 = nullptr;
     void* dense_mmq_act = nullptr;
     int32_t* dense_mmq_bounds = nullptr;
@@ -749,7 +750,8 @@ struct Engine::Impl {
     bool take_joined(const std::vector<std::vector<std::string>>& part_names, const std::vector<int>& part_rows, int cols,
                      JoinedMatW& out, std::string& err);
     bool load_native_mat(const std::vector<std::string>& names, int rows, int cols, MatW& out, std::string& err);
-    void linear_native_range(const MatW& w, int row_lo, int row_hi, const float* in, int n, float* out, int ld_out, int dst_col0);
+    void linear_native_range(const MatW& w, int row_lo, int row_hi, const float* in, int n, float* out, int ld_out,
+                             int dst_col0, bool* q8_ready = nullptr);
     void ensure_mmq(int type, int rows);
     size_t block_size_of(int id) const { return block_blob[(size_t) (id / kExperts)]; }
     size_t block_file_off(int id) const {
@@ -774,6 +776,7 @@ struct Engine::Impl {
     void attn_mixer_pos(BlockW& b, int n, int64_t pos);
     void attn_mixer_post(BlockW& b, int n);
     void attn_mixer(BlockW& b, const float* in, int n, int64_t pos);
+    void mtp_kv_update(BlockW& b, const float* in, int n, int64_t pos);
     void dense_ffn(BlockW& b, const float* in, int n);
     void moe_router_down_d2h(BlockW& b, const float* shortcut, int n);
     void moe_shared(BlockW& b, const float* in, int n);
@@ -1008,6 +1011,7 @@ bool Engine::Impl::load_native_mat(const std::vector<std::string>& names, int ro
         } else if (is_q8_0(in.dtype)) {
             type = 8;
             rb = K::iq_row_bytes(type, nc);
+            native_dense_types.insert(type);
         } else {
             type = ggml_type_of_dtype(in.dtype);
             if (!is_quant_native_type(type)) {
@@ -1015,6 +1019,7 @@ bool Engine::Impl::load_native_mat(const std::vector<std::string>& names, int ro
                 return false;
             }
             rb = K::iq_row_bytes(type, nc);
+            native_dense_types.insert(type);
         }
         if (rb == 0 || in.bytes % rb != 0) {
             err = "native dense matrix " + n + " (" + in.dtype + ") bytes " + std::to_string(in.bytes) +
@@ -1226,8 +1231,8 @@ bool Engine::Impl::take_joined(const std::vector<std::vector<std::string>>& part
         if (!load_native_mat(flat, total_rows, cols, out.all, err)) return false;
         out.all.rows = total_rows;
         out.all.cols = cols;
-        for (int i = 0; i < out.all.nseg; ++i)
-            native_stage_rows = std::max(native_stage_rows, (size_t) out.all.seg[i].rows);
+        // A merged same-format run can cover every row of the joined matrix.
+        native_stage_rows = std::max(native_stage_rows, (size_t) total_rows);
         return true;
     }
     if (!any_q8) {
@@ -1651,7 +1656,7 @@ bool Engine::Impl::load_experts(std::string& err) {
         const size_t max_pairs = (size_t) kChunk * (size_t) g.top_k;
         size_t scratch = 0;
         for (int l = 0; l < n_eblocks; ++l)
-            scratch = std::max(scratch, K::native_expert_scratch_bytes(native_gpu[(size_t) l], (int64_t) max_pairs));
+            scratch = std::max(scratch, K::native_expert_fused_scratch_bytes(native_gpu[(size_t) l], (int64_t) max_pairs));
         if (cudaMalloc(&native_scratch, std::max<size_t>(scratch, 1)) != cudaSuccess) {
             err = "out of VRAM allocating native expert scratch";
             return false;
@@ -2044,6 +2049,28 @@ bool Engine::load(const EngineOptions& o, std::string& err) {
     CK(cudaHostAlloc((void**) &D.pin_pick, kMaxWindow * sizeof(int32_t), cudaHostAllocPortable));
     D.host_allocs.push_back(D.pin_pick);
     CK(cudaStreamSynchronize(D.st));
+    // Capture the decode windows the active speculative depth uses, so a first verify window runs its graphs directly,
+    // and load the prompt MMQ tiles of the dense formats this pack carries.
+    try {
+        if (D.mtp_on) {
+            const int top = std::min(o.spec, kMaxWindow);
+            D.build_decode_graphs(1, false);
+            if (top > 1) D.build_decode_graphs(top, true);
+            for (int n = 1; n <= top; ++n) D.build_mtp_graphs(n, false);
+            D.build_mtp_graphs(1, true);
+        } else {
+            D.build_decode_graphs(1, false);
+        }
+        if (basalt::prefill::mmq::built())
+            for (int ty : D.native_dense_types)
+                if (basalt::prefill::mmq::supported(ty)) {
+                    basalt::prefill::mmq::load(ty, 128);
+                    basalt::prefill::mmq::load(ty, 1);
+                }
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
     log::info("mistral5", "trunk %s, experts: %d of %d in VRAM (%.2f GiB, %.0f KiB avg slot), cpu pool %dT, kv %s %.2f GiB, drafter %s",
               D.head.is_native ? "native" : (D.head.is_q8 ? "Q8_0" : "BF16"), D.n_slots, D.n_eblocks * kExperts,
               (double) D.slot_bytes / (1 << 30), D.n_slots > 0 ? (double) D.slot_bytes / (double) D.n_slots / 1024.0 : 0.0,
@@ -2107,50 +2134,70 @@ void Engine::Impl::ensure_mmq(int type, int rows) {
 }
 
 void Engine::Impl::linear_native_range(const MatW& w, int row_lo, int row_hi, const float* in, int n, float* out,
-                                       int ld_out, int dst_col0) {
+                                       int ld_out, int dst_col0, bool* q8_ready) {
     if (!w.is_native || row_hi <= row_lo || n <= 0) return;
     const bool prompt = n > kMaxWindow;
-    bool q_ready = false;
+    bool q_ready = q8_ready && *q8_ready;
     int last_mmq_type = -1;
-    for (int i = 0; i < w.nseg; ++i) {
+    for (int i = 0; i < w.nseg;) {
         const MatSeg& s = w.seg[i];
-        if (s.row0 + s.rows <= row_lo || s.row0 >= row_hi) continue;
+        if (s.row0 + s.rows <= row_lo || s.row0 >= row_hi) {
+            ++i;
+            continue;
+        }
         if (s.row0 < row_lo || s.row0 + s.rows > row_hi) {
             throw std::runtime_error("mistral5: native dense segment does not align with a joined part");
+        }
+        // Adjacent same-format slices are contiguous rows (every loaded slice is 256-byte aligned): one product.
+        int nrows = s.rows, j = i + 1;
+        const size_t rb = s.type == kGgmlBf16 ? (size_t) w.cols * 2 : K::iq_row_bytes(s.type, w.cols);
+        while (j < w.nseg) {
+            const MatSeg& t = w.seg[j];
+            if (t.type != s.type || t.row0 != s.row0 + nrows || t.row0 + t.rows > row_hi) break;
+            if ((const uint8_t*) t.w != (const uint8_t*) s.w + (size_t) nrows * rb) break;
+            if (prompt && s.type != kGgmlBf16 &&
+                (!basalt::prefill::mmq::built() || !basalt::prefill::mmq::supported(s.type) ||
+                 !basalt::prefill::mmq::fits(s.type, nrows + t.rows)))
+                break;
+            nrows += t.rows;
+            ++j;
         }
         const int col = dst_col0 + (s.row0 - row_lo);
         float* seg_dst = out + col;
         if (s.type == kGgmlBf16) {
             if (!prompt)
-                K::bf16_gemv_fp32_mmvf_multi(in, w.cols, (const uint16_t*) s.w, seg_dst, ld_out, w.cols, s.rows, n, st);
+                K::bf16_gemv_fp32_mmvf_multi(in, w.cols, (const uint16_t*) s.w, seg_dst, ld_out, w.cols, nrows, n, st);
             else
-                bf16_linear_strided(in, (const uint16_t*) s.w, seg_dst, n, w.cols, s.rows, ld_out, false, st);
+                bf16_linear_strided(in, (const uint16_t*) s.w, seg_dst, n, w.cols, nrows, ld_out, false, st);
+            i = j;
             continue;
         }
         if (!prompt) {
             if (!q_ready) {
                 K::quantize_q8_1_rows(in, n, w.cols, dense_q8_1, st, false);
                 q_ready = true;
+                if (q8_ready) *q8_ready = true;
             }
             auto run_quant = [&](float* dst) {
                 if (s.type == 14)
-                    K::native_mmvq(s.type, s.w, dense_q8_1, dst, w.cols, s.rows, n, st);
+                    K::native_mmvq(s.type, s.w, dense_q8_1, dst, w.cols, nrows, n, st);
                 else
-                    K::iq_mmvq(s.type, s.w, dense_q8_1, dst, w.cols, s.rows, n, st);
+                    K::iq_mmvq(s.type, s.w, dense_q8_1, dst, w.cols, nrows, n, st);
             };
-            if (n == 1 || (ld_out == s.rows && col == 0)) {
+            if (n == 1 || (ld_out == nrows && col == 0)) {
                 run_quant(seg_dst);
             } else {
                 run_quant(dense_native_tmp);
                 if (cudaMemcpy2DAsync(seg_dst, (size_t) ld_out * sizeof(float), dense_native_tmp,
-                                      (size_t) s.rows * sizeof(float), (size_t) s.rows * sizeof(float), (size_t) n,
+                                      (size_t) nrows * sizeof(float), (size_t) nrows * sizeof(float), (size_t) n,
                                       cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
                     throw std::runtime_error("mistral5: native dense output copy failed");
                 }
             }
+            i = j;
             continue;
         }
-        ensure_mmq(s.type, s.rows);
+        ensure_mmq(s.type, nrows);
         if (s.type != last_mmq_type) {
             basalt::prefill::mmq::quantize(in, nullptr, dense_mmq_act, s.type, w.cols, w.cols, n, st);
             last_mmq_type = s.type;
@@ -2158,9 +2205,9 @@ void Engine::Impl::linear_native_range(const MatW& w, int row_lo, int row_hi, co
         basalt::prefill::mmq::Product p;
         p.w = s.w;
         p.type = s.type;
-        p.w_rows = s.rows;
+        p.w_rows = nrows;
         p.w_cols = w.cols;
-        p.expert_bytes = basalt::prefill::mmq::matrix_bytes(s.type, s.rows, w.cols);
+        p.expert_bytes = basalt::prefill::mmq::matrix_bytes(s.type, nrows, w.cols);
         p.n = 1;
         p.xq = dense_mmq_act;
         p.bounds = dense_mmq_bounds + 2 * n;
@@ -2171,6 +2218,7 @@ void Engine::Impl::linear_native_range(const MatW& w, int row_lo, int row_hi, co
         p.dst = seg_dst;
         p.ld_dst = ld_out;
         mmq_ctx->run(p, st);
+        i = j;
     }
 }
 
@@ -2214,14 +2262,15 @@ void Engine::Impl::gdp_mixer(BlockW& b, const float* in, int n, bool record) {
             z_p = gdp_fuse + C;
             db_p = gdp_fuse + C + Z;
         } else {
+            bool q8_done = false;
             linear_native_range(b.gdp_in.all, b.gdp_in.part_row0[0], b.gdp_in.part_row0[0] + b.gdp_in.part_rows[0],
-                                in, n, qkv, C, 0);
+                                in, n, qkv, C, 0, &q8_done);
             round_bf16(qkv, (int64_t) n * C, st);
             linear_native_range(b.gdp_in.all, b.gdp_in.part_row0[1], b.gdp_in.part_row0[1] + b.gdp_in.part_rows[1],
-                                in, n, z, Z, 0);
+                                in, n, z, Z, 0, &q8_done);
             round_bf16(z, (int64_t) n * Z, st);
             linear_native_range(b.gdp_in.all, b.gdp_in.part_row0[2], b.gdp_in.part_row0[2] + b.gdp_in.part_rows[2],
-                                in, n, db, DB, 0);
+                                in, n, db, DB, 0, &q8_done);
             round_bf16(db, (int64_t) n * DB, st);
         }
     } else if (n == 1) {
@@ -2295,9 +2344,10 @@ void Engine::Impl::attn_mixer_pre(BlockW& b, const float* in, int n) {
         } else {
             float* const dsts[5] = {q, k, v, iw, ik};
             const int lds[5] = {QD, g.attn_dim, g.attn_dim, g.index_heads, g.index_dim};
+            bool q8_done = false;
             for (int i = 0; i < 5; ++i) {
                 const int r0 = b.attn_in.part_row0[i], nr = b.attn_in.part_rows[i];
-                linear_native_range(b.attn_in.all, r0, r0 + nr, in, n, dsts[i], lds[i], 0);
+                linear_native_range(b.attn_in.all, r0, r0 + nr, in, n, dsts[i], lds[i], 0, &q8_done);
                 round_bf16(dsts[i], (int64_t) n * lds[i], st);
             }
             iw_p = iw;
@@ -2404,6 +2454,69 @@ void Engine::Impl::attn_mixer(BlockW& b, const float* in, int n, int64_t pos) {
     attn_mixer_pre(b, in, n);
     attn_mixer_pos(b, n, pos);
     attn_mixer_post(b, n);
+}
+
+// MTP cache catch-up: the drafter's K/V and indexer-key entries only, without the attention query, top-k, MQA or output
+// projection the block itself would discard. The per-part projections and the stores are the attention block's.
+void Engine::Impl::mtp_kv_update(BlockW& b, const float* in, int n, int64_t pos) {
+    const int H = g.hidden, QD = g.attn_heads * g.attn_dim, D = g.attn_dim;
+    if (b.attn_in.all.is_native) {
+        bool q8_done = false;
+        const int parts[3] = {1, 2, 4};
+        float* dsts[3] = {k, v, ik};
+        const int lds[3] = {D, D, g.index_dim};
+        for (int i = 0; i < 3; ++i) {
+            const int r0 = b.attn_in.part_row0[parts[i]], nr = b.attn_in.part_rows[parts[i]];
+            linear_native_range(b.attn_in.all, r0, r0 + nr, in, n, dsts[i], lds[i], 0, &q8_done);
+            round_bf16(dsts[i], (int64_t) n * lds[i], st);
+        }
+    } else if (b.attn_in.all.is_q8) {
+        const int8_t* codes = static_cast<const int8_t*>(b.attn_in.all.q8_planes);
+        if (n <= kMaxWindow) {
+            q8_quantize_sm86(in, x_q8_1, H, n, st);
+            Q8Seg5 seg;
+            seg.n = 3;
+            const int parts[3] = {1, 2, 4};
+            float* dsts[3] = {k, v, ik};
+            for (int i = 0; i < 3; ++i) {
+                seg.row0[i] = b.attn_in.part_row0[parts[i]];
+                seg.n_out[i] = b.attn_in.part_rows[parts[i]];
+                seg.y[i] = dsts[i];
+            }
+            q8_gemv_sm86_segments(b.attn_in.all.q8_planes, b.attn_in.all.rows, seg, x_q8_1, H, n,
+                                  Q8Epilogue::Bf16, g.clamp, st);
+        } else {
+            PQ8::quantize(in, n, H, H, pq8_act, st);
+            const PQ8::Segment segs[3] = {
+                {codes + (size_t) b.attn_in.part_row0[1] * H, D, b.attn_in.part_sc_t[1], k, D},
+                {codes + (size_t) b.attn_in.part_row0[2] * H, D, b.attn_in.part_sc_t[2], v, D},
+                {codes + (size_t) b.attn_in.part_row0[4] * H, g.index_dim, b.attn_in.part_sc_t[4], ik, g.index_dim},
+            };
+            PQ8::gemm_segmented(segs, 3, H, pq8_act, n, PQ8::Epilogue::Store, st);
+        }
+        round_bf16(k, (int64_t) n * D, st);
+        round_bf16(v, (int64_t) n * D, st);
+        round_bf16(ik, (int64_t) n * g.index_dim, st);
+    } else {
+        const uint16_t* wq = b.attn_in.all.bf16;
+        const uint16_t* wk = wq + (size_t) QD * H;
+        const uint16_t* wv = wk + (size_t) D * H;
+        const uint16_t* wik = wv + (size_t) (D + g.index_heads) * H;
+        if (n <= kMaxWindow) {
+            K::bf16_gemv_fp32_mmvf_pair(in, H, wk, k, D, D, wv, v, D, D, H, n, st);
+            K::bf16_gemv_fp32_mmvf_multi(in, H, wik, ik, g.index_dim, H, g.index_dim, n, st);
+            round_bf16(k, (int64_t) n * D, st);
+            round_bf16(v, (int64_t) n * D, st);
+            round_bf16(ik, (int64_t) n * g.index_dim, st);
+        } else {
+            bf16_linear(in, wk, k, n, H, D, true, st);
+            bf16_linear(in, wv, v, n, H, D, true, st);
+            bf16_linear(in, wik, ik, n, H, g.index_dim, true, st);
+        }
+    }
+    if (opt.kv_int8) kv_store_int8(k, v, b.kq, b.ksc, b.vq, b.vsc, (int) pos, n, D, st);
+    else kv_store(k, v, b.kc, b.vc, (int) pos, n, D, st);
+    index_k_write(ixd, ik, b.ik_ln_w, b.ik_ln_b, b.kcodes, b.kscale, (int) pos, n, st);
 }
 
 void Engine::Impl::dense_ffn(BlockW& b, const float* in, int n) {
@@ -4297,8 +4410,8 @@ bool Engine::Impl::mtp_feed(const int32_t* next_tok, const float* hidden, int n,
         linear_mat(cat, mtp_linear, S, n, true);
         K::rms_norm_rows(S, mtp.attn_norm_f, n, H, wd.eps, xn, st);
         round_bf16(xn, (int64_t) n * H, st);
-        attn_mixer(mtp, xn, n, pos0);
-        if (draft) {   // without a draft only the K/V written above is kept: the block's output is not read
+        if (draft) {
+            attn_mixer(mtp, xn, n, pos0);
             K::add_inplace(S, upd, (int64_t) n * H, st);
             K::rms_norm_rows(S, mtp.ffn_norm_f, n, H, wd.eps, xf, st);
             K::rms_norm_rows(S, mtp.shortcut_norm_f, n, H, wd.eps, xs, st);
@@ -4320,6 +4433,8 @@ bool Engine::Impl::mtp_feed(const int32_t* next_tok, const float* hidden, int n,
             sp.temperature = 0.f;
             K::sample_tokens(mtp_logit, 1, g.vocab, nullptr, 0, sp, pick, st);
             CK(cudaMemcpyAsync(pin_pick, pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        } else {
+            mtp_kv_update(mtp, xn, n, pos0);
         }
     } catch (const std::exception& e) {
         err = e.what();

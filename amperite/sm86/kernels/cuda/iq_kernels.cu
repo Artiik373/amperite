@@ -162,6 +162,11 @@ bool native_grouped_set_relu2_fused(bool on) {
     t_relu2_fused = on;
     return prev;
 }
+bool native_grouped_set_iq_sub8(bool on) {
+    const bool prev = t_iq_sub8;
+    t_iq_sub8 = on;
+    return prev;
+}
 bool native_grouped_set_dependents(bool on) {
     const bool prev = t_dependents;
     t_dependents = on;
@@ -428,6 +433,26 @@ size_t native_expert_scratch_bytes(const NativeExpertLayout& L, int64_t cap) {
     return native_expert_scratch_bytes(cap, L.n_ff);
 }
 
+namespace {
+// Whether `native_expert_grouped` at this layout takes only the gateless fused Relu2 kernels: the gate/up pass
+// writes the q8_1 staging entries (hq) and nothing into the float gate/up/h regions, and the down pass reads hq.
+bool fused_hq_only(const NativeExpertLayout& L) {
+    if (g_grouped_v1 || g_old_kernels || L.relu2_cap <= 0.0f || L.colmajor_down || L.down_sectors) return false;
+    if (t_iq_sub8 && L.n_embd == 768 && L.n_ff == 4096 && L.up_type == L.gu_type && L.up_off == 0 &&
+        L.down_off == (size_t) L.n_ff * L.up_row &&
+        (L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 19 || L.gu_type == 21 ||
+         L.gu_type == 22 || L.gu_type == 29))
+        return true;
+    return t_relu2_fused && mxfp4_gu_relu2_halfwarp_usable(L);
+}
+}  // namespace
+
+size_t native_expert_fused_scratch_bytes(const NativeExpertLayout& L, int64_t cap) {
+    if (!is_iq(L.gu_type) || !is_iq(L.d_type) || !fused_hq_only(L)) return native_expert_scratch_bytes(L, cap);
+    const size_t hq = (size_t) cap * (size_t) (down_k(46, L.n_ff) / 32) * sizeof(block_q8_1);
+    return (hq + 255) & ~(size_t) 255;
+}
+
 int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 2 down only
 
 void native_expert_set_mode(int mode, int phase) {
@@ -530,13 +555,13 @@ __global__ void __launch_bounds__(256) relu2_q8_1_entries_kernel(const float* __
         const long long e = i / n_ff;
         const int c = (int) (i - e * n_ff);
         const float u = c < half ? gate[e * half + c] : up[e * half + c - half];
-        const float r = u <= 0.0f ? 0.0f : fmaxf(cap * tanhf(u / cap), 0.0f);
+        const float v = relu2_clamped_square(u, cap);
         if constexpr (MASK) {
-            const int8_t q = q8_1_store_code(__fmul_rn(r, r), hq, i);
+            const int8_t q = q8_1_store_code(v, hq, i);
             const uint32_t b = __ballot_sync(0xffffffffu, q != 0);
             if ((i & 31) == 0) act_mask[i >> 5] = b;
         } else {
-            q8_1_store(__fmul_rn(r, r), hq, i);
+            q8_1_store(v, hq, i);
         }
     }
 }
@@ -564,10 +589,17 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     if (L.n_ff % 32 != 0) { basalt::log::error("basalt", "native_expert_grouped: n_ff %lld", (long long) L.n_ff); std::exit(1); }
     cudaStream_t s = (cudaStream_t) stream;
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
-    float* gate = (float*) scratch;
-    float* up = (float*) ((uint8_t*) scratch + fa);
-    float* h = (float*) ((uint8_t*) scratch + 2 * fa);
-    block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
+    // IQ layouts put the q8_1 staging region (hq) first: the fused gateless kernels only touch it, so an engine that
+    // uses the fused path allocates native_expert_fused_scratch_bytes without the float regions.  Other formats keep
+    // the original order for their own kernels.
+    const bool iq = is_iq(L.gu_type) && is_iq(L.d_type);
+    const size_t hqa = iq ? ((size_t) cap_entries * (size_t) (down_k(46, L.n_ff) / 32) * sizeof(block_q8_1) + 255) &
+                                 ~(size_t) 255
+                          : 0;
+    float* gate = iq ? (float*) ((uint8_t*) scratch + hqa) : (float*) scratch;
+    float* up = iq ? (float*) ((uint8_t*) gate + fa) : (float*) ((uint8_t*) scratch + fa);
+    float* h = iq ? (float*) ((uint8_t*) up + fa) : (float*) ((uint8_t*) scratch + 2 * fa);
+    block_q8_1* hq = iq ? (block_q8_1*) scratch : (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
     const bool v1 = g_grouped_v1;
     const bool prefetch_down = g_gu2 >= 2 && !v1 && !g_old_kernels;
@@ -612,7 +644,21 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     }
     // a gateless MXFP4 expert of latent 768: up rows, squared ReLU and q8_1 (and the sparse down's masks) in one kernel
     const bool fused_relu2 = ACT == Act::Relu2 && t_relu2_fused && !v1 && !g_old_kernels && mxfp4_gu_relu2_halfwarp_usable(L);
-    if (fused_relu2) {
+    const bool iq_sub8 = ACT == Act::Relu2 && t_iq_sub8 && !v1 && !g_old_kernels && L.n_embd == 768 && L.n_ff == 4096 &&
+                         L.up_type == L.gu_type && L.relu2_cap > 0.0f && L.up_off == 0 &&
+                         L.down_off == (size_t) L.n_ff * L.up_row &&
+                         (L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 19 ||
+                          L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 29);
+    if (iq_sub8) {
+        const dim3 gsub((unsigned) (L.n_ff / 32), (unsigned) gy);
+        switch (L.gu_type) {
+#define GU_SUB8_CASE(T) case T: \
+            native_gu_relu2_iq_sub8_kernel<T><<<gsub, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, L.relu2_cap); break;
+            GU_SUB8_CASE(16) GU_SUB8_CASE(17) GU_SUB8_CASE(18) GU_SUB8_CASE(19) GU_SUB8_CASE(21) GU_SUB8_CASE(22) GU_SUB8_CASE(29)
+#undef GU_SUB8_CASE
+            default: break;
+        }
+    } else if (fused_relu2) {
         const dim3 ghw((unsigned) (L.n_ff / 32), (unsigned) gy);
         if (sparse_dn)
             launch_pdl(native_gu_relu2_halfwarp_kernel<true>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,
@@ -655,7 +701,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const long long nh = (long long) cap_entries * (ACT == Act::Gelu ? n_ffk : L.n_ff);
     const bool sw_v1 = v1;
     if constexpr (ACT == Act::Relu2) {
-        if (!fused_relu2) {
+        if (!fused_relu2 && !iq_sub8) {
             const dim3 gr((unsigned) ((nh + 255) / 256));
             if (sparse_dn && chain)
                 launch_dependent(relu2_q8_1_entries_kernel<true, true>, gr, s, (const float*) gate, (const float*) up, grp_start,

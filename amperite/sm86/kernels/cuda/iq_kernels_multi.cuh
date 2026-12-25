@@ -22,6 +22,9 @@ namespace {
 // Down formats whose row is K = 40 calls (n_ff 640): IQ4_NL, Q5_1, Q5_0 and Q4_0 (32-value blocks, two calls) and NVFP4
 // (64-value blocks, four): eight lanes a row.  MXFP4 takes the generic down path.
 template<int TD> inline constexpr bool kDown40 = TD == 20 || TD == 40 || TD == 7 || TD == 6 || TD == 2;
+// IQ formats whose down row at n_ff 4096 (128 calls) takes the 8-lane sub-warp staged kernel.
+template<int TD> inline constexpr bool kDownSub8Iq = TD == 16 || TD == 17 || TD == 18 || TD == 19 || TD == 21 || TD == 22 ||
+                                                   TD == 29;
 __host__ __device__ constexpr bool kDown40Type(int t) { return t == 20 || t == 40 || t == 7 || t == 6 || t == 2; }
 
 // One row against the n <= NC activations x + off[0..n) (n >= 1, warp-uniform; offsets in q8_1 blocks, 32-bit to

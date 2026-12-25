@@ -195,7 +195,7 @@
     "control-vector-layer-range": {"type": "array", "items": {"type": ["string", "number"]}, "minItems": 2, "maxItems": 2, "description": "Flash-Next only. Layers it applies to, inclusive."},
     "cvec-mode": {"enum": ["project", "add"], "description": "Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v."},
     "cvec-dir": {"type": ["string", "number"], "description": "Flash-Next only. Each layer's own direction, or layer L's everywhere."},
-    "prefill": {"type": ["string", "number"], "description": "Flash-Next: prompt chunk size. Mistral 5 Nano: `auto` only (fixed 256-row chunks)."},
+    "prefill": {"type": ["string", "number"], "description": "Flash-Next: prompt chunk size. Mistral 5 Nano: `auto` only (fixed 320-row chunks)."},
     "no-pool": {"type": "boolean", "description": "Skip the CPU expert pool: the GPU-only floor."},
     "dump-mixed": {"type": ["string", "number"], "description": "Write residual or head inputs as f32, for bisecting."},
     "dump-final-r": {"type": ["string", "number"], "description": "Write residual or head inputs as f32, for bisecting."},
