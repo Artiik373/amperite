@@ -127,8 +127,7 @@ jobs:
     if: needs.plan.outputs.builds == 'true'
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2022]
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.models == 'all' && 240 || 120 }}
     defaults:
@@ -141,8 +140,9 @@ jobs:
 
       - uses: ./.github/actions/toolchain
         with:
-          cuda-version: ${{ env.CUDA_VERSION }}
-          cache-key: ${{ matrix.os }}
+          cuda-version: ${{ matrix.cuda_version || env.CUDA_VERSION }}
+          cache-key: ${{ matrix.cache_key }}
+          save: ${{ matrix.save }}
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
@@ -224,54 +224,6 @@ jobs:
           name: test-logs-${{ matrix.os }}-${{ matrix.models }}
           path: build/Testing/Temporary/
           if-no-files-found: ignore
-
-  # A build of one model compiles and tests none of the others (-DBASALT_MODELS).
-  build-single-model:
-    needs: changes
-    if: needs.changes.outputs.native == 'true' && needs.changes.outputs.models != '[]'
-    strategy:
-      fail-fast: false
-      matrix:
-        model: ${{ fromJSON(needs.changes.outputs.models) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-
-      - uses: ./.github/actions/toolchain
-        with:
-          cuda-version: ${{ env.CUDA_VERSION }}
-          # restores the full ubuntu-24.04 build's cache (a one-model build's objects are a subset of it) and saves
-          # none, so the per-model jobs don't fill the repository's cache quota and evict the Windows caches
-          cache-key: ubuntu-24.04
-          save: 'false'
-
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version: "3.12"
-
-      - name: Configure
-        run: >
-          cmake -S . -B build -G Ninja
-          -DCMAKE_BUILD_TYPE=Release
-          -DWERROR=ON
-          -DBUILD_TESTING=ON
-          -DBASALT_MODELS=${{ matrix.model }}
-          -DCMAKE_CUDA_ARCHITECTURES=86
-          -DCMAKE_C_COMPILER_LAUNCHER=ccache
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
-
-      - name: Build
-        run: cmake --build build -j "$(nproc)" -- -k 0
-
-      - name: CPU tests
-        run: |
-          mkdir -p build/tmp
-          export TEMP="$PWD/build/tmp" TMP="$PWD/build/tmp" TMPDIR="$PWD/build/tmp"
-          ctest --test-dir build -L cpu -LE avx512 -j 4 --output-on-failure --timeout 300
 
   # the one required check of the main ruleset: every job above passed or was skipped
   ci-ok:
