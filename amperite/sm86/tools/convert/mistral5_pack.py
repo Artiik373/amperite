@@ -13,6 +13,7 @@ Sections:
   tokenizer/tekken.json the release's tokenizer, byte for byte
   tokenizer/vocab.json, merges.txt, token_type.json   the same tokenizer as the engine's byte-level BPE tables (mistral5_tekken.py)
   tokenizer/tokenizer.json  {"pre": "tekken"}: names the pre-tokenizer
+  tokenizer/chat_template.jinja  the Mistral 5 chat template (serve/models/mistral5_chat_template.jinja)
   experts               each routed expert as one blob (amperite/docs/mistral5/pack.md): w1 qs, w1 scales, w2 qs, w2 scales,
                         of the 28 MoE blocks in layer order, then the MTP block's
   experts.layout        one line a block: the checkpoint layer number (`mtp0` for the MTP block), the section offset, the blob bytes
@@ -180,6 +181,15 @@ def expert_chunks(places: dict, blocks_: list[tuple[str, str]]):
             f.close()
 
 
+def chat_template() -> bytes:
+    """The Mistral 5 chat template shipped in the pack's tokenizer/ directory."""
+    for p in Path(__file__).resolve().parents:
+        f = p / "serve/models/mistral5_chat_template.jinja"
+        if f.is_file():
+            return f.read_text(encoding="utf-8").encode("utf-8")
+    raise PackError("serve/models/mistral5_chat_template.jinja not found")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--src", required=True)
@@ -231,6 +241,7 @@ def main(argv=None) -> int:
     w.add_bytes("tokenizer/merges.txt", merges.encode("utf-8"))
     w.add_bytes("tokenizer/token_type.json", types.encode("utf-8"))
     w.add_bytes("tokenizer/tokenizer.json", json.dumps({"pre": "tekken"}).encode("utf-8"))   # names the engine's pre-tokenizer
+    w.add_bytes("tokenizer/chat_template.jinja", chat_template())
     print("writing experts ...", flush=True)
     w.add_chunks("experts", expert_chunks(places, eblocks))
     w.add_bytes("experts.layout", layout_text([(label, i * N_EXPERT * BLOB_BYTES) for i, (label, _) in enumerate(eblocks)]))

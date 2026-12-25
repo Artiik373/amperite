@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from pathlib import Path
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -94,16 +95,14 @@ class Mistral5Template:
     """Renders messages as the v15 instruct tokenizer encodes them. `reasoning_effort` is low, high or max; thinking
     off renders as low, the least the release knows (it has no switch)."""
 
-    source = "mistral5 encoder (serve/models/mistral5.py)"
+    source = (Path(__file__).with_name("mistral5_chat_template.jinja")).read_text(encoding="utf-8")
 
     def render(self, messages, tools=None, **kwargs):
         return self.render_spans(messages, tools, **kwargs)[0]
 
     def render_spans(self, messages, tools=None, add_generation_prompt=True, enable_thinking=None, reasoning_effort=None,
                      preserve_thinking=True, json_schema=None, **_) -> tuple[str, list, list]:
-        effort = "low" if enable_thinking is False else (reasoning_effort or "high")
-        if effort not in EFFORTS:
-            raise frontend.TemplateRequestError(f"reasoning_effort {effort!r}: use one of {', '.join(EFFORTS)}")
+        effort = "low" if enable_thinking is False else (reasoning_effort if reasoning_effort in EFFORTS else "high")
         segs: list[tuple[str, bool]] = [(BOS, True)]       # (text, special): special text is the template's own
 
         def ctl(t):
@@ -112,11 +111,30 @@ class Mistral5Template:
         def data(t):
             if t:
                 segs.append((t, False))
-        if not any(m.get("role") == "user" for m in messages):      # the tools and settings lead a user turn: without one,
-            messages = frontend.place_late_system(messages, False)  # the system messages after the first are it
+
+        head_done = False
+        def emit_head():
+            nonlocal head_done
+            if head_done:
+                return
+            ctl(SETTINGS)
+            settings = {"reasoning_effort": effort}
+            if json_schema is not None:              # the settings' names in order, as the instruct tokenizer sorts them
+                settings = {"json_schema": json_schema, **settings}
+            data(json.dumps(settings, ensure_ascii=False))
+            ctl(SETTINGS_END)
+            if tools:
+                ctl(TOOLS)
+                data(json.dumps([_tool(t) for t in tools], ensure_ascii=False))
+                ctl(TOOLS_END)
+            head_done = True
+
+        if not any(m.get("role") == "user" for m in messages):      # without a user turn the later system message is the turn
+            messages = frontend.place_late_system(messages, False)
+        if not messages or messages[0].get("role") != "system":
+            emit_head()
         users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
         last_user = users[-1] if users else -1
-        head_done = False
         i = 0
         while i < len(messages):
             m = messages[i]
@@ -130,19 +148,10 @@ class Mistral5Template:
                 for p in _text(m.get("content")):
                     data(p or "")
                 ctl(SYSTEM_END)
+                if first == 0:
+                    emit_head()
             elif role == "user":
-                if not head_done:
-                    if tools:
-                        ctl(TOOLS)
-                        data(json.dumps([_tool(t) for t in tools], ensure_ascii=False))
-                        ctl(TOOLS_END)
-                    ctl(SETTINGS)
-                    settings = {"reasoning_effort": effort}
-                    if json_schema is not None:          # the settings' names in order, as the instruct tokenizer sorts them
-                        settings = {"json_schema": json_schema, **settings}
-                    data(json.dumps(settings, ensure_ascii=False))
-                    ctl(SETTINGS_END)
-                    head_done = True
+                emit_head()
                 pieces = _joined([p for u in run for p in _text(u.get("content"))], TURN_JOIN)
                 if len(pieces) > 1 and pieces[-1] is None and all(isinstance(p, str) for p in pieces[:-1]):
                     pieces = [None, *pieces[:-1]]       # text and then its one picture: the picture leads
@@ -179,7 +188,8 @@ class Mistral5Template:
                         ctl(CALL)
                         data(f.get("name", ""))
                         ctl(ARGS)
-                        data(json.dumps(_arguments(f.get("arguments", {})), ensure_ascii=False))
+                        args = f.get("arguments", {})
+                        data(args if isinstance(args, str) else json.dumps(args, ensure_ascii=False))
                 ctl(EOS)
             elif role == "tool":
                 ctl(RESULTS)

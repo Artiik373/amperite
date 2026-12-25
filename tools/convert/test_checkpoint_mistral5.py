@@ -147,10 +147,13 @@ class TestMistral5Pack(unittest.TestCase):
 
     def test_sections_meta_and_layout(self):
         mf = ModelFile(str(self.out))
-        for s in ("experts", "experts.layout", "gguf", "meta", "tokenizer/vocab.json", "tokenizer/merges.txt"):
+        for s in ("experts", "experts.layout", "gguf", "meta", "tokenizer/vocab.json", "tokenizer/merges.txt",
+                  "tokenizer/chat_template.jinja"):
             self.assertIn(s, mf.names())
+        self.assertIn(b"[MODEL_SETTINGS]", mf.read("tokenizer/chat_template.jinja"))
         meta = json.loads(mf.read("meta"))
         kv = meta["gguf_kv"]
+        self.assertIn("[MODEL_SETTINGS]", kv["tokenizer.chat_template"])
         self.assertEqual((meta["arch"], kv["mistral5.block_count"], kv["mistral5.layer_pattern"]), ("mistral5", 6, "M*EME-"))
         self.assertEqual(kv["mistral5.expert_layer_count"], 2)
         self.assertEqual(kv["mistral5.vision.block_count"], 2)

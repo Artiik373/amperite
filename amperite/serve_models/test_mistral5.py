@@ -39,8 +39,8 @@ class Prompt(unittest.TestCase):
         tools = json.dumps([{"type": "function", "function": {"name": "get_weather", "description": "Weather of a city",
                                                                "parameters": TOOLS[0]["parameters"]}}])
         want = ("<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT]"
-                "[AVAILABLE_TOOLS]" + tools + "[/AVAILABLE_TOOLS]"
                 '[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]'
+                "[AVAILABLE_TOOLS]" + tools + "[/AVAILABLE_TOOLS]"
                 "[INST]Weather in Paris?[/INST]"
                 '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}</s>'
                 "[TOOL_RESULTS]18 C[/TOOL_RESULTS]"

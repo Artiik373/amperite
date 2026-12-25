@@ -830,6 +830,15 @@ def expert_stream(esrcs: list[tuple[str, str, str]], jobs: int, path: str, nativ
         yield from pool.imap(expert_blob, work, chunksize=4)
 
 
+def chat_template() -> bytes:
+    """The Mistral 5 chat template shipped in the pack's tokenizer/ directory."""
+    for p in Path(__file__).resolve().parents:
+        f = p / "serve/models/mistral5_chat_template.jinja"
+        if f.is_file():
+            return f.read_text(encoding="utf-8").encode("utf-8")
+    raise PackError("serve/models/mistral5_chat_template.jinja not found")
+
+
 def pack_native_iq(g: Gguf, src: Path, out: Path, name: str | None, attach: str | None,
                    force: bool, dry_run: bool) -> int:
     plan, pattern, trunk_outs, mtp_outs, esrcs = build_plan(g, native_iq=True)
@@ -870,6 +879,7 @@ def pack_native_iq(g: Gguf, src: Path, out: Path, name: str | None, attach: str 
     w.add_bytes("tokenizer/merges.txt", merges.encode("utf-8"))
     w.add_bytes("tokenizer/token_type.json", types.encode("utf-8"))
     w.add_bytes("tokenizer/tokenizer.json", json.dumps({"pre": "tekken"}).encode("utf-8"))
+    w.add_bytes("tokenizer/chat_template.jinja", chat_template())
     print("writing experts ...", flush=True)
     mtp_source = (old, [lab for lab, _, _ in esrcs]) if old is not None else None
     w.add_chunks("experts", native_expert_stream(g, esrcs, mtp_source))
@@ -959,6 +969,7 @@ def main(argv=None) -> int:
     w.add_bytes("tokenizer/merges.txt", merges.encode("utf-8"))
     w.add_bytes("tokenizer/token_type.json", types.encode("utf-8"))
     w.add_bytes("tokenizer/tokenizer.json", json.dumps({"pre": "tekken"}).encode("utf-8"))
+    w.add_bytes("tokenizer/chat_template.jinja", chat_template())
     print("writing experts ...", flush=True)
     w.add_chunks("experts", expert_stream(esrcs, a.jobs, a.src, native_mxfp4))
     labels = [lab for lab, _, _ in esrcs]

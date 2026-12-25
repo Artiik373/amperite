@@ -56,7 +56,7 @@ The model has 72 blocks (32 DeltaProduct mixers, 8 sparse attention, 28 MoE and 
     keys and head weights, and the vision tower, merger and adapter.
   - F32: norms, the short convolutions, decay terms, the residual streams' read, write and retain logits, router biases.
 - `tokenizer/*`: the vocabulary, merges, token types and a tokenizer file, from `tekken.json` (the byte-level ranks as
-  merges; the 1,000 control tokens first).
+  merges; the 1,000 control tokens first), plus `chat_template.jinja` (`serve/models/mistral5_chat_template.jinja`).
 - `meta`: the model's settings from `params.json` (`gguf_kv`), the tensor table, the sources (file names, sizes and a
   fingerprint of each shard), the hashes of `params.json` and `tekken.json`, and the license.
 

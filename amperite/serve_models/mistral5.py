@@ -7,6 +7,7 @@ an assistant turn is its text, its calls, then EOS; a tool result is `[TOOL_RESU
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -30,19 +31,12 @@ def _text(content) -> str:
 
 
 def _effort(kwargs) -> str:
-    """The settings' reasoning effort: thinking off is the lowest level the model takes (it has no `none`)."""
+    """The settings' reasoning effort: thinking off is the lowest level the model takes (it has no `none`); an
+    unknown or unsupported level renders as the default high."""
     if kwargs.get("enable_thinking") is False:
         return "low"
     level = kwargs.get("reasoning_effort")
-    if level in (None, ""):
-        return DEFAULT_EFFORT
-    if level in ("none", "minimal", "low"):
-        return "low"
-    if level in ("medium", "high"):
-        return "high"
-    if level in ("max", "xhigh"):
-        return "max"
-    raise ValueError(f"unknown reasoning effort {level!r}: use low, high or max")
+    return level if level in EFFORTS else DEFAULT_EFFORT
 
 
 def _tool(t: dict) -> dict:
@@ -52,29 +46,38 @@ def _tool(t: dict) -> dict:
 
 
 class _Template:
-    source = ""
+    source = (Path(__file__).resolve().parents[2] / "serve/models/mistral5_chat_template.jinja").read_text(encoding="utf-8")
 
     def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
         preserve = bool(kwargs.get("preserve_reasoning"))
-        first_user = next((i for i, m in enumerate(messages) if m.get("role") == "user"), None)
-        head = ""
+        head = "[MODEL_SETTINGS]" + json.dumps({"reasoning_effort": _effort(kwargs)}) + "[/MODEL_SETTINGS]"
         if tools:
             head += "[AVAILABLE_TOOLS]" + json.dumps([_tool(t) for t in tools], ensure_ascii=False) + "[/AVAILABLE_TOOLS]"
-        head += "[MODEL_SETTINGS]" + json.dumps({"reasoning_effort": _effort(kwargs)}) + "[/MODEL_SETTINGS]"
+        head_pending = True
         out = BOS
+        if not messages or messages[0].get("role") != "system":
+            out += head
+            head_pending = False
         for i, m in enumerate(messages):
             role = m.get("role")
             if role == "system":
                 out += f"[SYSTEM_PROMPT]{_text(m.get('content'))}[/SYSTEM_PROMPT]"
+                if i == 0 and head_pending:
+                    out += head
+                    head_pending = False
             elif role == "user":
-                out += (head if i == first_user else "") + f"[INST]{_text(m.get('content'))}[/INST]"
+                if head_pending:
+                    out += head
+                    head_pending = False
+                out += f"[INST]{_text(m.get('content'))}[/INST]"
             elif role == "assistant":
                 if preserve and m.get("reasoning_content"):
                     out += f"[THINK]{m['reasoning_content']}[/THINK]"
                 out += _text(m.get("content"))
                 for c in m.get("tool_calls") or []:
                     fn = c["function"]
-                    out += TOOL_CALLS + fn["name"] + ARGS + json.dumps(fn.get("arguments") or {}, ensure_ascii=False)
+                    args = fn.get("arguments", {})
+                    out += TOOL_CALLS + fn["name"] + ARGS + (args if isinstance(args, str) else json.dumps(args, ensure_ascii=False))
                 out += EOS
             elif role == "tool":
                 out += f"[TOOL_RESULTS]{_text(m.get('content'))}[/TOOL_RESULTS]"

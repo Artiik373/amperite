@@ -1,0 +1,29 @@
+{%- macro text(c) -%}{%- if c is string -%}{{- c -}}{%- elif c is none -%}{%- else -%}{%- for p in c -%}{%- if p['text'] is defined -%}{{- p['text'] -}}{%- endif -%}{%- endfor -%}{%- endif -%}{%- endmacro -%}
+{{- bos_token -}}
+{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high', 'max'] else 'high' -%}
+{%- if messages[0]['role'] == 'system' -%}
+    {{- '[SYSTEM_PROMPT]' + text(messages[0]['content']) + '[/SYSTEM_PROMPT]' -}}
+    {%- set loop_messages = messages[1:] -%}
+{%- else -%}
+    {%- set loop_messages = messages -%}
+{%- endif -%}
+{{- '[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]' -}}
+{%- if tools is defined and tools -%}
+    {{- '[AVAILABLE_TOOLS]' + (tools | tojson) + '[/AVAILABLE_TOOLS]' -}}
+{%- endif -%}
+{%- for message in loop_messages -%}
+    {%- if message['role'] == 'user' -%}
+        {{- '[INST]' + text(message['content']) + '[/INST]' -}}
+    {%- elif message['role'] == 'assistant' -%}
+        {{- text(message['content']) -}}
+        {%- if message['tool_calls'] is defined and message['tool_calls'] -%}
+            {%- for tc in message['tool_calls'] -%}
+                {%- set args = tc['function']['arguments'] -%}
+                {{- '[TOOL_CALLS]' + tc['function']['name'] + '[ARGS]' + (args if args is string else (args | tojson)) -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- eos_token -}}
+    {%- elif message['role'] == 'tool' -%}
+        {{- '[TOOL_RESULTS]' + text(message['content']) + '[/TOOL_RESULTS]' -}}
+    {%- endif -%}
+{%- endfor -%}

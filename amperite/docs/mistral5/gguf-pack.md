@@ -21,7 +21,7 @@ python amperite/sm86/tools/convert/mistral5_gguf_pack.py --src X.gguf --out X.ba
 | Norms, gates, convs, `A_log`, `dt_bias`, wide logits | F32 (BF16-exact) | BF16 directly (no inverse transforms or row reordering) |
 | `router_biases` (`ffn_exp_probs_b`) | F32 | F32 |
 | MTP layer (`mtp.*`) | Q8_0 / F32 / MXFP4 | `mtp` section + `mtp0` block in `experts` |
-| Tokenizer (`gpt2` / `tekken`, empty `merges`) | 262,144 tokens, 1,000 specials | `merges.txt` (532,391 merges) reconstructed in Tekken rank order; `token_type.json` `[3]*1000 + [1]*261144` |
+| Tokenizer (`gpt2` / `tekken`, empty `merges`) | 262,144 tokens, 1,000 specials | `merges.txt` (532,391 merges) reconstructed in Tekken rank order; `token_type.json` `[3]*1000 + [1]*261144`; default `chat_template.jinja` |
 
 ## Legacy `nemochonk` GGUF (K-quant / IQ)
 

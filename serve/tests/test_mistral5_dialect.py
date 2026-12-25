@@ -11,15 +11,15 @@ cases = {
  "two_calls": (dict(messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": "ok", "tool_calls": [tc("a","f","{}"), tc("b","f","{\"a\": 1}")]},
     {"role": "tool", "content": "r1"}, {"role": "tool", "content": "r2"},
     {"role": "assistant", "content": "done"}, {"role": "user", "content": "y"}], tools=[tool]),
-   '<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST]ok[TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]f[ARGS]{"a": 1}</s>[TOOL_RESULTS]r1[/TOOL_RESULTS][TOOL_RESULTS]r2[/TOOL_RESULTS]done</s>[INST]y[/INST]'),
+   '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][INST]x[/INST]ok[TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]f[ARGS]{"a": 1}</s>[TOOL_RESULTS]r1[/TOOL_RESULTS][TOOL_RESULTS]r2[/TOOL_RESULTS]done</s>[INST]y[/INST]'),
  "two_sys": (dict(messages=[{"role": "system", "content": "S1"}, {"role": "system", "content": "S2"}, {"role": "user", "content": "y"}]),
-   '<s>[SYSTEM_PROMPT]S1[/SYSTEM_PROMPT][SYSTEM_PROMPT]S2[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]y[/INST]'),
+   '<s>[SYSTEM_PROMPT]S1[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][SYSTEM_PROMPT]S2[/SYSTEM_PROMPT][INST]y[/INST]'),
  "think_old": (dict(messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": "A1", "reasoning_content": "T1"},
     {"role": "user", "content": "y"}, {"role": "assistant", "content": "A2", "reasoning_content": "T2"}, {"role": "user", "content": "z"}]),
    '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST][THINK]T1[/THINK]A1</s>[INST]y[/INST][THINK]T2[/THINK]A2</s>[INST]z[/INST]'),
  "think_call": (dict(messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": None, "reasoning_content": "T", "tool_calls": [tc("a","f","{}")]},
     {"role": "tool", "content": "r"}], tools=[tool]),
-   '<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST][THINK]T[/THINK][TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]'),
+   '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][INST]x[/INST][THINK]T[/THINK][TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]'),
  "effort_max": (dict(messages=[{"role": "user", "content": "x"}], reasoning_effort="max"), '<s>[MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS][INST]x[/INST]'),
  "parts": (dict(messages=[{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]), '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]ab[/INST]'),
  # consecutive messages of one role are one turn, their texts a blank line apart (an empty one adds nothing)
@@ -30,12 +30,12 @@ cases = {
    '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]ab\n\nc\n\nd[/INST]'),
  "users_after_results": (dict(messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": "ok", "tool_calls": [tc("a","f","{}")]},
     {"role": "tool", "content": "r"}, {"role": "user", "content": "y"}, {"role": "user", "content": "z"}], tools=[tool]),
-   '<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST]ok[TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]r[/TOOL_RESULTS][INST]y\n\nz[/INST]'),
+   '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][INST]x[/INST]ok[TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]r[/TOOL_RESULTS][INST]y\n\nz[/INST]'),
  "assistants_join": (dict(messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": "a "}, {"role": "assistant", "content": "b "}, {"role": "user", "content": "y"}]),
    '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST]a \n\nb</s>[INST]y[/INST]'),
  "assistants_calls": (dict(messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": "a"},
     {"role": "assistant", "content": "b", "tool_calls": [tc("a","f","{}"), tc("b","f","{\"a\": 1}")]}, {"role": "tool", "content": "r1"}, {"role": "tool", "content": "r2"}], tools=[tool]),
-   '<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST]a\n\nb[TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]f[ARGS]{"a": 1}</s>[TOOL_RESULTS]r1[/TOOL_RESULTS][TOOL_RESULTS]r2[/TOOL_RESULTS]'),
+   '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][INST]x[/INST]a\n\nb[TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]f[ARGS]{"a": 1}</s>[TOOL_RESULTS]r1[/TOOL_RESULTS][TOOL_RESULTS]r2[/TOOL_RESULTS]'),
 }
 
 
@@ -144,14 +144,27 @@ class RenderTests(unittest.TestCase):
                 out = t.render([{"role": "user", "content": "x"}], reasoning_effort=effort, **d.format_kwargs(fmt))
                 self.assertEqual(out, f"<s>[MODEL_SETTINGS]{settings}[/MODEL_SETTINGS][INST]x[/INST]")
         out = t.render([{"role": "user", "content": "x"}], tools=[tool], **d.format_kwargs(named))
-        self.assertEqual(out, '<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": '
-                              '{"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"json_schema": ' + text +
-                              ', "reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST]')
+        self.assertEqual(out, '<s>[MODEL_SETTINGS]{"json_schema": ' + text + ', "reasoning_effort": "high"}'
+                              '[/MODEL_SETTINGS][AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": '
+                              '"d", "parameters": {"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][INST]x[/INST]')
         self.assertEqual(Dialect().format_kwargs(named), {})       # a model whose prompt states no schema takes none
 
     def test_thinking_off_asks_for_low(self):
         out = Mistral5Template().render([{"role": "user", "content": "x"}], enable_thinking=False)
         self.assertIn('{"reasoning_effort": "low"}', out)
+
+    def test_an_unknown_effort_falls_back_to_high(self):
+        for level in ("medium", "xhigh", "off", "bogus"):
+            out = Mistral5Template().render([{"role": "user", "content": "x"}], reasoning_effort=level)
+            self.assertIn('{"reasoning_effort": "high"}', out)
+
+    def test_the_default_template_is_the_jinja_source(self):
+        from serve.frontend import ChatTemplate
+        src = Mistral5Template.source
+        self.assertTrue(src.startswith("{%- macro text(c)"))
+        messages = [{"role": "system", "content": "S"}, {"role": "user", "content": "x"}]
+        self.assertEqual(ChatTemplate(src).render(messages=messages, bos_token="<s>", eos_token="</s>"),
+                         Mistral5Template().render(messages))
 
     def test_control_text_in_a_user_turn_stays_text(self):
         t = Mistral5Template()

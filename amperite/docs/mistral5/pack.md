@@ -20,7 +20,7 @@ A pack from a K-quant GGUF has the same layout and different values: [gguf-pack]
 |---|---|
 | `meta` | JSON: arch `mistral5`, `params.json` as `config`, experts info, tensor index of `trunk`, `mtp`, `vision` (dtype, shape, offset, bytes). |
 | `params.json`, `tokenizer/tekken.json` | The release's files, byte for byte. |
-| `tokenizer/vocab.json`, `merges.txt`, `token_type.json`, `tokenizer.json` | The same tokenizer as the engine's BPE tables (`mistral5_tekken.py`), and `{"pre": "tekken"}`. A `tekken.json` whose pattern is not the engine's split is refused. |
+| `tokenizer/vocab.json`, `merges.txt`, `token_type.json`, `tokenizer.json`, `chat_template.jinja` | The same tokenizer as the engine's BPE tables (`mistral5_tekken.py`), `{"pre": "tekken"}`, and the default Mistral 5 chat template (`serve/models/mistral5_chat_template.jinja`). A `tekken.json` whose pattern is not the engine's split is refused. |
 | `experts` | One blob a routed expert, 512 per block, blocks in layer order (28 MoE blocks, then the MTP block). |
 | `experts.layout` | One line a block: label (checkpoint layer number, `mtp0`), section offset, blob bytes. |
 | `trunk` | All other text tensors (BF16, F32 `qscale_weight`), 4096-byte aligned. |

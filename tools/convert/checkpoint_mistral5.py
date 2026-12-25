@@ -486,6 +486,7 @@ def tokenizer_kv(ck: Checkpoint) -> dict:
         "tokenizer.ggml.add_bos_token": True,
         ARCH + ".tokenizer.pattern": cfg["pattern"],
         ARCH + ".tokenizer.version": cfg["version"],
+        "tokenizer.chat_template": (HERE.parents[1] / "serve/models/mistral5_chat_template.jinja").read_text(encoding="utf-8"),
     }
     return kv
 

@@ -58,7 +58,7 @@ convention is fp32 activations; the reference runs bf16.
 | `amperite/sm86/include/basalt/models/mistral5/` | also `engine.hpp`, `weights.hpp`, `numerics.hpp` |
 | `amperite/tests/models/mistral5/` | `kernels_parity.cpp`, `geometry_test.cpp` |
 | `amperite/sm86/tools/convert/` | `mistral5_pack.py`, `mistral5_tekken.py` and its test |
-| `amperite/serve_models/mistral5.py` | the server dialect |
+| `amperite/serve_models/mistral5.py`, `serve/models/mistral5.py`, `serve/models/mistral5_chat_template.jinja` | the server dialect and its default chat template |
 | `amperite/mistral5*.cmake` | the kernels, the tests and the model library |
 
 Basalt files are touched only by the small patches listed in `amperite/overrides.toml` (registration and the tekken split); see [engine](engine.md).

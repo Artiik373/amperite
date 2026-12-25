@@ -325,11 +325,11 @@ class Format(Base):
 
 
 class Prompt(unittest.TestCase):
-    def test_tools_and_settings_come_before_the_first_user_turn(self):
+    def test_settings_and_tools_come_before_the_first_user_turn(self):
         out = Mistral5Template().render([{"role": "system", "content": "S"}, {"role": "user", "content": "x"}],
                                         tools=[t["function"] for t in TOOLS])
-        self.assertLess(out.index("[AVAILABLE_TOOLS]"), out.index("[MODEL_SETTINGS]"))
-        self.assertLess(out.index("[MODEL_SETTINGS]"), out.index("[INST]"))
+        self.assertLess(out.index("[MODEL_SETTINGS]"), out.index("[AVAILABLE_TOOLS]"))
+        self.assertLess(out.index("[AVAILABLE_TOOLS]"), out.index("[INST]"))
 
 
 if __name__ == "__main__":

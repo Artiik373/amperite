@@ -93,7 +93,7 @@ class SystemPromptAnywhere(unittest.TestCase):
         # each prompt is mistral_common 1.13.1's for the same messages
         user = lambda text: {"role": "user", "content": text}
         later = "[SYSTEM_PROMPT]S2[/SYSTEM_PROMPT]"
-        self.assertEqual(self.prompt(self.S1, self.S2, user("hi")), self.HEAD + later + self.SETTINGS + "[INST]hi[/INST]")
+        self.assertEqual(self.prompt(self.S1, self.S2, user("hi")), self.HEAD + self.SETTINGS + later + "[INST]hi[/INST]")
         self.assertEqual(self.prompt(self.S1, user("u1"), self.S2, user("u2")),
                          self.HEAD + self.SETTINGS + "[INST]u1[/INST]" + later + "[INST]u2[/INST]")
         self.assertEqual(self.prompt(self.S1, user("q"), self.S2), self.HEAD + self.SETTINGS + "[INST]q[/INST]" + later)
@@ -103,7 +103,8 @@ class SystemPromptAnywhere(unittest.TestCase):
         tools = [{"name": "f", "description": "d", "parameters": {}}]
         prompt = self.dialect.template("").render([self.S1, self.S2], tools, reasoning_effort="low")
         self.assertIn("[AVAILABLE_TOOLS]", prompt)
-        self.assertTrue(prompt.endswith('[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]S2[/INST]'), prompt)
+        self.assertIn('[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][AVAILABLE_TOOLS]', prompt)
+        self.assertTrue(prompt.endswith('[/AVAILABLE_TOOLS][INST]S2[/INST]'), prompt)
 
     def test_after_a_reply_or_a_result(self):
         # the instruct tokenizer refuses a system message here; the server takes it, and it is not the user's
