@@ -7,7 +7,7 @@ Design: [amperite/docs/mistral5](../../amperite/docs/mistral5/README.md). Status
 
 | Tensor | Stored | Engine reads |
 |---|---|---|
-| routed experts (legacy packs) | MXFP4 planar (E2M1, E8M0 per 32) | as stored on GPU TC and AVX2 CPU |
+| routed experts (legacy packs) | MXFP4 planar (E2M1, E8M0 per 32) | as stored on GPU TC and AVX2 CPU (AVX-VNNI W2 path for `T <= 2`) |
 | routed experts (native-IQ packs) | raw GGUF IQ1/IQ2/IQ3 slices `[up | down]`, type per block | shared native IQ kernels (GPU `q8_1`, CPU `Q8_K` activations), `relu2_cap=16` |
 | trunk, head, `mtp_linear`, MTP projections | BF16 or Q8_0 (release `qscale_weight` unused); native-IQ packs also raw IQ/Q8_0/K-quant slices | BF16 as stored, pure Q8_0 repacked to `q8_planes`, or raw GGUF slices kept as `MatW` segments (`iq_mmvq` decode with Q8_1 activations, `prefill::mmq` prompt, `bf16_linear_strided` for BF16 slices); no dense expansion to BF16 at load |
 | embedding | BF16 or Q8_0 | host RAM, row-gathered and rounded to BF16 per token |
@@ -30,7 +30,9 @@ native-IQ packs, IQ/Q8_0/BF16 dense slices stay raw (including mixed Q8_0+BF16 j
   FP16 fields and scales by 2^8, which is exact for every finite code (no software helper). Selection compacts the
   chosen radix prefix bucket into shared memory (up to 8192 keys) once its high bytes fix the threshold bucket, then
   outputs keys above the threshold plus the first equal keys by position; ties and ascending output order match the
-  full-array radix select.
+  full-array radix select. Decode contexts from 65536 positions with at most 16 token rows use the same threshold
+  through a multi-block count and fill (stream-ordered scratch, no cross-block spin barrier); it returns the same
+  positions as the single-block selector.
 - Sparse MQA: `Q*K^T` uses BF16 Tensor Cores (`mma.m16n8k16`, fp32 accumulation) and `P*V` accumulates in full fp32.
 - KV cache: `bf16` (default) keeps K and V rounded to bf16. `int8` rounds each value to bf16, then stores
   `clamp(rint(x / s), -127, 127)` with `s = fp16(amax / 127)` per 64 channels. The attention kernel widens the K codes
@@ -78,14 +80,20 @@ Window invariance (one pass of `T` tokens equals narrower passes) is checked bit
   `max_rel 4.35e-3` (`tol 1.0e-2`).
 - CPU routed experts (`cpu_experts.cpp`): AVX2+FMA sums each 32-weight unit in fp32 before scaling (`max_rel 2.86e-5` vs
   `ref::expert_one` at `T=4`), with a `[7/6]` Pade `fast_tanh_pos` approximant (max abs error `< 1e-4` vs `std::tanh`,
-  clamped at `4.97f`) and the same bf16 rounding points as GPU experts. Prompt parts route low-multiplicity misses
-  (`<= 8` pairs) through the same CPU path and combine their compact partial sums in the GPU combine kernel; as in
-  decode, a resident-vs-CPU placement change can flip a greedy tie through the two kernels' small order difference.
+  clamped at `4.97f`) and the same bf16 rounding points as GPU experts. On CPUs with AVX-VNNI, jobs of `T <= 2` run the
+  W2 dot through `cpu_experts_vnni.cpp`: activations are int16 per 4-channel lane with fp32 lane scales and weights are
+  decoded to int16 for `vpdpwssd`; W1 and `T >= 3` stay the exact AVX2 path. Against the double reference this gives
+  `max_rel 7.2e-3` at `T=1` and `9.9e-3` at `T=2` (`max_abs 4.0`, one bf16 ULP at large values; `cpu_experts_test`
+  tolerance `3e-2`), while `T=4` stays `2.86e-5`. Prompt parts route low-multiplicity misses (`<= 16` pairs) through the
+  same CPU path and combine their compact partial sums in the GPU combine kernel; as in decode, a resident-vs-CPU
+  placement or CPU path change can flip a greedy tie through the kernels' small order/rounding difference.
 - GPU routed experts for native-IQ packs (`native_expert_grouped`, shared IQ kernels): weights stay in their GGUF IQ
   blocks; activations are `q8_1` (32-value blocks) and weights are decoded once per group; the gateless sub-warp
   kernels fuse up + squared clamped ReLU + `q8_1` (IQ types 16/17/18/19/21/22/29), stage the `q8_1` inputs and
   codebook tables in shared memory, and stage the tiled down path's activations; MXFP4 type 39 takes the fused
-  half-warp kernel. The sub-warp kernels are bitwise equal to the generic kernels. Prompt parts run native groups of
+  half-warp kernel. The sub-warp kernels decode one weight row for a batch of up to 8 entries when a call averages at
+  least 16 entries per group; the packed down kernel uses the same 8-entry width. All widths keep the generic path's
+  calls and summation order and are bitwise equal to it at G=24 T=1/2/4/8/16/32. Prompt parts run native groups of
   32 pairs through the same kernels in batches of at most 3,200 entries; `experts_weight_bf16_scatter` applies each
   pair's routing weight and BF16 rounding into the shared bf16 output workspace (bitwise equal to the decode path's
   `experts_weight_bf16` + combine). Against the double over ggml-dequantised rows, GPU relative error is
@@ -102,9 +110,12 @@ Window invariance (one pass of `T` tokens equals narrower passes) is checked bit
   placement changes can flip a rare greedy tie as the adaptive cache can. Prompt-part device buffers share the slot
   arena's tail: only the suffix the actual part layout overlaps is evicted to its host copies before a long prompt
   writes the part buffers; those occupants are restored with H2D copies (updating `dev_tabs`) before the next decode
-  window and start with a promotion dwell. Prompt heat keeps the same EMA and queues up to 256 cold->hot swaps on the
-  first decode/draft entry after a part (ratio 1.15, published asynchronously as the copies finish). Decode sees the
-  full slot count and graph pointers stay stable; placement changes can flip a rare greedy tie as before.
+  window and start with a promotion dwell. Prompt heat keeps the same EMA and drains up to 64 cold->hot swaps per
+  decode window from a 2048-swap budget (ratio 1.15, no absolute margin) until the budget or candidates end; the EMA is
+  not decayed during prompt drain so the same ranking carries across windows, and a batch never exceeds the 64 swap slots
+  even when the MTP block also swaps. Evicted slots are copied GPU-to-host asynchronously; while that copy is in flight a
+  routed evicted expert reads the file view, which stays mapped while swaps are enabled, then its arena copy takes over.
+  Decode sees the full slot count and graph pointers stay stable; placement changes can flip a rare greedy tie as before.
 
 ## Packs from a GGUF
 

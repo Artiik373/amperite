@@ -22,7 +22,8 @@ the fused contiguous output. At `n > 1`, native mixed segments run per joined pa
 - **VRAM-resident experts** run on GPU FP16 Tensor Cores (`experts_groups`) for planar MXFP4 packs; native-IQ packs
   run the raw GGUF slices through `basalt::kernels::native_expert_grouped` with `relu2_cap = 16` (`q8_1` input
   activations, `experts_weight_bf16` applies routing weights and BF16 rounding before `experts_combine*`).
-- **Offloaded experts** run on `CpuExpertPool` (AVX2+FMA planar MXFP4 for legacy packs, or `native_gu_rows` /
+- **Offloaded experts** run on `CpuExpertPool` (AVX2+FMA planar MXFP4 for legacy packs, with an AVX-VNNI int16 W2
+  path for `T <= 2` on CPUs that have it, or `native_gu_rows` /
   `native_quant_h` / `native_down_rows` for native-IQ raw slices) at full host RAM bandwidth overlapped with GPU
   `shared_expert` and VRAM-resident experts. `experts_combine_hybrid` sums masked GPU outputs with the small `[n, 768]`
   CPU partial sum.
@@ -38,13 +39,14 @@ the fused contiguous output. At `n > 1`, native mixed segments run per joined pa
   their slot sizes before running the graph. The slot plan therefore gets the full free VRAM minus the reserve, and
   the host-side part buffers are allocated once on first use at the planned maximum size.
 - **Prefill (`n > 8`)**: the 320-row chunk path sends misses with `>= 4` pairs through the pinned DMA stage and `<= 3`
-  pairs to CPU. Prompt parts (`n >= 512`, one part up to 16,384 rows) run resident experts on GPU, misses with `<= 8`
+  pairs to CPU. Prompt parts (`n >= 512`, one part up to 16,384 rows) run resident experts on GPU, misses with `<= 16`
   pairs on a compact CPU token set, and the remaining misses stream once per layer through `copy_st` into a fixed
   64-slot pinned staging ring. Planar GPU pair outputs are bf16 `y_ws`, combined by `experts_combine_bf16` or
   `experts_combine_hybrid_bf16_map`. Native-IQ packs use the same part path: resident and streamed experts run in
   `native_expert_grouped` batches of up to 3200 compact entries (32-pair wide groups re-read only by the kernel's own
-  group stride), `experts_weight_bf16_scatter` writes weighted/bf16-rounded outputs into the same compact bf16 workspace,
-  and `p_act_q8` holds the part's q8_1 latent activations. The streamer copies each expert's own block bytes (native
+  group stride, with the 8-entry sub-warp pass when a call averages at least 16 entries per group),
+  `experts_weight_bf16_scatter` writes weighted/bf16-rounded outputs into the same compact bf16 workspace, and
+  `p_act_q8` holds the part's q8_1 latent activations. The streamer copies each expert's own block bytes (native
   blocks differ per layer) into the fixed staging ring, independent of cache slots. The part's wide-residual streams
   live in bf16 (`wide_*_b16`, bit-identical to the float stream path).
 - **Initial VRAM placement**: with no profile, each block's experts are ranked by router bias (descending, expert id
@@ -56,14 +58,17 @@ the fused contiguous output. At `n > 1`, native mixed segments run per joined pa
 - **Adaptive VRAM cache**: tracks host EMA pick counts and promotes hot offloaded experts into coldest VRAM slots after
   warm-up (warm-up: up to 24 swaps per decode window for the first 64 steps; steady: up to 16 swaps per window unless
   `--adapt-every N` sets the interval). Promoted and restored experts stay resident at least 8 decode windows before
-  they are cold-swap candidates, which damps routing-noise churn. Prompt parts accumulate heat into the same EMA; the
-  first decode or draft entry after a prompt queues up to 256 additional cold->hot swaps ranked by prompt heat (1.15
-  heat ratio, no absolute threshold) and publishes them as the copies finish. The MTP block gets its own intra-block
-  swap budget first (8 warm-up / 4 steady) so the drafter's hot experts are promoted even when trunk swaps fill the
-  round. `--adapt-decay F` scales the counts. A promoted expert is published when its H2D finishes; evicted experts are
-  copied GPU-to-host through a staging VRAM slot asynchronously, so every non-resident expert stays RAM-backed and tail
-  slots overlapped by a prompt workspace never fall back to the file. `--expert-profile` / `--expert-profile-save` seed
-  and export rankings.
+  they are cold-swap candidates, damping routing-noise churn. Steady promotion uses decay 0.97, minimum latent heat
+  1.0, hot heat over 1.15 times the coldest resident plus 0.4 (`kAdaptMtpMinHot = 0.6` for the MTP block). Prompt parts
+  accumulate heat into the same EMA; the first decode or draft entry after a part starts draining that heat as up to 64
+  cold->hot swaps per decode window from a 2048-swap budget (ratio 1.15, no absolute threshold, total batch capped to the
+  64 staging slots even with MTP swaps), preserving the prompt heat without decay while it drains. The MTP block gets its
+  own intra-block swap budget first (8 warm-up / 4 steady) so the drafter's hot experts are promoted even when trunk swaps
+  fill the round. `--adapt-decay F` scales the counts. A promoted expert is published when its H2D finishes; evicted
+  experts are copied GPU-to-host through a staging VRAM slot asynchronously, so every non-resident expert stays RAM-backed
+  once the copy lands (a routed evicted expert reads the mapped file view during the in-flight copy; the view stays mapped
+  while adaptive swaps are enabled) and tail slots overlapped by a prompt workspace never fall back to the file after
+  restore. `M5_PROFILE=1` prints the per-window swap count (`swaps`, with prompt `refill` swaps separately).
 - **`--resident-experts`**: the VRAM slots fill from the file first; the host RAM cache then takes individual
   expert blobs at their exact compact sizes up to the RAM budget, including the prompt-workspace tail copies so neither
   prompt eviction nor a cache miss falls back to the file mapping. The rest is read through a file mapping the RAM

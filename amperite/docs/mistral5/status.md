@@ -3,10 +3,10 @@
 ## Verified (RTX 3090 sm_86 @ 290.5 W, Windows x64, CUDA 13.5)
 
 All tests pass: `mistral5_geometry_test`, `mistral5_compact_memory_test`, `mistral5_kernels_parity`,
-`mistral5_cpu_experts_test`, `mistral5_iq_test` (pack and kernel cases: A/B bitwise dense and expert kernels, dense
-column invariance, expert window invariance T=1..8, fused scratch sizes), `test_mistral5_tekken.py`,
-`test_mistral5_gguf_pack.py`, `test_checkpoint_mistral5.py`. Platform-boundary, stderr-logging and cu-include checks plus
-`amperite/drift.py --check` pass.
+`mistral5_cpu_experts_test` (prints AVX-VNNI on/off, parity and blobs), `mistral5_iq_test` (pack and kernel cases: A/B
+bitwise dense and expert kernels, dense column invariance, expert window invariance T=1..32, fused scratch sizes),
+`test_mistral5_tekken.py`, `test_mistral5_gguf_pack.py`, `test_checkpoint_mistral5.py`. Platform-boundary, stderr-logging
+and cu-include checks plus `amperite/drift.py --check` pass.
 
 ### Kernel microbenches (RTX 3090 @ 290.5 W)
 
@@ -27,6 +27,12 @@ column invariance, expert window invariance T=1..8, fused scratch sizes), `test_
 | `native experts 16/16 G=24 T=1` (IQ2_XXS, bitwise) | 135.58 us | 95.00 us (409.8 GB/s) | 1.43x |
 | `native experts 18/16 G=24 T=4` (IQ3_XXS/IQ2_XXS, bitwise) | 253.54 us | 149.28 us (324.0 GB/s) | 1.70x |
 | `native experts 29/19 G=24 T=8` (IQ1_M/IQ1_S, bitwise) | 409.19 us | 231.42 us (135.1 GB/s) | 1.77x |
+| `native experts 29/19 G=24 T=16` (IQ1_M/IQ1_S, bitwise) | 855.45 us | 372.74 us (83.9 GB/s) | 2.30x |
+| `native experts 29/19 G=24 T=32` (IQ1_M/IQ1_S, bitwise) | 1,694.11 us | 808.35 us (38.7 GB/s) | 2.10x |
+| `index_topk varied ctx=65536 T=1` (single -> multi) | 155.03 us | 119.76 us (74.4 GB/s) | 1.29x |
+| `index_topk varied ctx=131072 T=1` (single -> multi) | 198.69 us | 156.21 us (114.1 GB/s) | 1.27x |
+| `cpu_experts 4x T=1` (14T AVX2 -> AVX-VNNI, dev A/B) | 175.46 us | 145.04 us (92.2 GB/s) | 1.21x |
+| `cpu_experts 4x T=2` (14T AVX2 -> AVX-VNNI, dev A/B) | 253.06 us | 219.87 us (60.8 GB/s) | 1.15x |
 | `native experts 39/39 G=24 T=1` (MXFP4, unchanged) | 104.86 us | 104.65 us (766.5 GB/s) | 1.00x |
 
 ### End-to-end development A/Bs (RTX 3090 @ 290.5 W, i5-13600KF 14T, 64 GiB DDR5-4000)
@@ -41,6 +47,38 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
 
 ### Implemented (recent)
 
+- Native-IQ prompt experts: the wide sub-warp sub8 up/down kernels take 8 entries per weight decode when a batch averages
+  at least 16 entries per group (`cap_entries >= 16 * cap_groups`), keeping the narrow path for smaller groups; both are
+  bitwise equal to the generic path at G=24 T=1/2/4/8/16/32. On the native 8k prompt dev profile (`--spec 2`, required
+  flags, background load) prefill went `5.96 -> 5.63 s` (`moe_vram 2.35 -> 2.09 s`, `moe_dma 0.94 -> 0.81 s`); the
+  standalone T=16/32 sub8 A/B is 2.3x/2.1x. Raw-IQ dense prompt projections still use `prefill::mmq` and remain slower
+  than the Q8_0 INT8 GEMM.
+- Planar prompt part misses: `kPartCpuMaxPairs` 8 -> 16 lets 9..16-multiplicity RAM-resident misses run on the CPU pool
+  instead of streaming; on the 8k spec0 prompt dev profile prefill went `3.39 -> 3.29 s`, streamed experts `5,074 ->
+  4,434`, `moe_dma 955 -> 889 ms`; 24/32 pairs regressed (`3.41/3.37 s`) as CPU waits grew.
+- Chunked prompt refill: prompt heat drains up to 64 cold->hot swaps per decode window from a 2048-swap budget (was one
+  256-swap batch) without decaying the EMA during drain; `M5_PROFILE=1` adds per-window `swaps` and `refill` counters. The
+  batch is capped to the 64 staging/bounce slots including MTP swaps, and the experts file view stays mapped while swaps
+  are enabled so an evicted slot routed during its arena D2H copy has a valid host source. On the planar 8k prompt
+  (`--spec 2 --max-new 64`, required flags, 51/50/51 windows, background load): 1024/64 `cpu=87.5`, `vram=364.7`,
+  `swaps=38.9`, `refill=20.1`; 2048/64 `cpu=74.0`, `vram=376.9`, `swaps=51.3`, `refill=41.0`; 3072/64 `cpu=73.9`,
+  `vram=378.9`, `swaps=62.6`, `refill=60.2` (not drained in 51 windows) — 2048/64 chosen.
+- Verification after the chunked-refill fix: planar and native short spec0/spec2 and 8k `--spec 2` required-flag smokes
+  pass; with `--adapt-every 0` the 600-token part vs chunk greedy outputs match (6 tokens) on both packs; with adaptive
+  on, native part vs chunk diverged at the fourth arbitrary token through placement/refill differences as documented.
+- Adaptive cache tuning: steady decay 0.97, min hot 1.0, cold ratio 1.15, cold bias 0.4, dwell 8 decode windows; on
+  `bench_conv` `--max-new 256 --spec 2` profile A/B, CPU jobs/window fell `80.7 -> 73.6` vs the old 0.96/1.2/1.5/0.8
+  thresholds at the same ~20 swaps/window; dwell 16 (`78.9`) and decay 0.98 (`80.0`) were worse.
+- Indexer multi-block select: long-context decode (`ctx >= 65536`, `<= 16` token rows, scratch supplied) computes the
+  radix threshold once then counts and fills 64 chunks per token in stream order without cross-block spin barriers;
+  ties and varied keys match the single-block selector at 65536 and 131072. Varied T=1 A/B single -> multi: `155.03 ->
+  119.76 us` at 65536 and `198.69 -> 156.21 us` at 131072.
+- CPU AVX-VNNI W2 path: `cpu_experts_vnni.cpp` quantizes W2 inputs per 4-channel lane to int16 and decodes MXFP4 weights
+  to int16 for `vpdpwssd`, used for jobs `n <= 2` on AVX-VNNI CPUs; W1 and `n >= 3` remain the exact AVX2 path. Parity
+  vs `ref::expert_one`: `max_rel 7.2e-3` at T=1, `9.9e-3` at T=2 (tolerance 3e-2; `max_abs 4.0` is one bf16 ULP at
+  large values), T=4 unchanged `2.86e-5`. Paired `mistral5_cpu_experts_test` 4x blobs: T=1 `175.46 -> 145.04 us`, T=2
+  `253.06 -> 219.87 us`, T=4 unchanged; engine `bench_conv` VNNI off -> on `cpu_w 7.43 -> 7.05 ms`, `run 21.60 ->
+  20.56 ms` (dev profile, background load).
 - Shipped expert profile: `load_experts` uses `--expert-profile`, else an earlier `--expert-profile-save`, else the
   installed `data/profiles/mistral5-72x512.prof` (29x512, sliced to 28 layers when the drafter is off). Profile pairs are
   per-layer hotness rankings (bias order fills any remaining ranks), not a global list; `slot_plan.hpp` interleaves rank
@@ -61,17 +99,18 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
   `place_host_experts` keeps host copies only for the workspace-tail slots (`n_slots_base`), checking slot capacities
   before swaps. `mistral5_compact_memory_test` covers `part_workspace_base`; planar and native greedy outputs matched
   prior runs on short and 8k/20k prompts and post-prefill decode restored the tail cleanly.
-- Adaptive cache dwell, prompt refill and indexer select: promoted or restored experts stay resident at least 8 decode
-  windows (`promoted_at`) before becoming cold-swap candidates, damping routing-noise churn. Prompt-part heat queues up
-  to 256 cold->hot swaps at the first decode/draft entry after the prompt (ratio 1.15) asynchronously; on an 8k prompt
-  development profile average CPU jobs/window over the next 14 windows fell `206.6 -> 132.8` and `cpu_w` `15.8 -> 9.8 ms`.
+- Adaptive cache dwell and indexer select (earlier pass): promoted or restored experts stay resident at least 8 decode
+  windows (`promoted_at`) before becoming cold-swap candidates, damping routing-noise churn. The first-entry 256-swap
+  prompt refill was superseded by the chunked 2048/64 drain above (ratio 1.15); on an 8k prompt development profile
+  average CPU jobs/window over the next 14 windows fell `206.6 -> 132.8` and `cpu_w` `15.8 -> 9.8 ms`.
   `index_topk` compacts the radix prefix bucket (up to 8192 keys) into shared memory once its high bytes select the
   bucket, uses warp-scan counts with four positions/thread and skips full-array passes when ties are absent; standalone
   A/B of the select kernel on varied logits measured `179 -> 71 us` at ctx 32768 and `794 -> 208 us` at 131072 T=1
-  (tied-logit fallback stays within ~1.05x faster). `kernels_parity` now checks tied top-2048 identity and varied
-  exactness at ctx 32768. `cpu_experts.cpp` shares activation vectors across two rows and two tokens in the `NT=2`
-  dot; parity passes and the 24-blob bandwidth bench remains ~44 GB/s. `mistral5_compact_memory_test` also covers
-  `part_workspace_base`.
+  (tied-logit fallback stays within ~1.05x faster; multi-block count/fill now extends long-context decode).
+  `kernels_parity` now checks tied top-2048 identity and varied exactness plus multi matches at ctx 65536 and 131072.
+  `cpu_experts.cpp` shares activation vectors across two rows and two tokens in the `NT=2` dot and dispatches the
+  AVX-VNNI W2 path for `n <= 2`; parity passes and the 24-blob bandwidth bench remains ~44 GB/s.
+  `mistral5_compact_memory_test` also covers `part_workspace_base`.
 - Native-IQ prompt parts: enabled for `iq_native` packs with the same `PartLayout`-aliased workspace, adding `p_act_q8`
   for the part's q8_1 latent activations. `native_part_groups` batches 32-pair `ExpertGroupW` groups into
   `native_expert_grouped` calls capped at `nat_max_pairs` (3,200), writes compact float rows to `y_ws`, then
@@ -98,7 +137,7 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
 
 - Native-IQ expert kernels: fused sub-warp gate/up + clamped-squared-ReLU + q8_1 (types 16/17/18/19/21/22/29),
   48-byte shared activation slots, codebook tables staged once per block, double-buffered shared tiles for the K=128
-  down, exact column counts 1..6, and lean `Split` loads; bitwise equal to the generic path across G=24 T=1..8 and all
+  down, exact column counts 1..6, and lean `Split` loads; bitwise equal to the generic path across G=24 T=1..32 and all
   pack type pairs (1.4-1.5x T=1, 1.5-1.9x T=4/8). `native_expert_fused_scratch_bytes` drops the unused float scratch
   (about 150 MiB at kChunk 320) when the selected layout takes only the fused kernels.
 - Native dense execution: adjacent same-format slices of joined matrices (all dense slice sizes are 256-byte multiples)
@@ -124,13 +163,14 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
   Added real MTP head confidence (`pick_prob_d2h_signal`; previously fixed `0.5`) for serve's draft policy and gave
   the MTP block independent adaptive swap budget (`8/4` per window), cutting draft time `3.15 -> 2.56 ms` at spec2
   (`8.87 -> 8.43 ms` for 3 drafts at spec4) with identical greedy output.
-- RAM-backed adaptive cache: evicted resident experts are staged GPU-to-host asynchronously into the promoted expert's
-  host arena slot, commit is two-phase and non-blocking, warm-up cap 24 / steady cap 16, minimum hot heat 1.2, and
-  prompt refill is capped at 256 experts. With `--spec 2 --max-new 512` on the required flags: verify `20.9 ms/window`
-  (`run=20.0 ms`, `cpu_w=5.7 ms`, `cpu=68` jobs, `vram=378` groups) vs `34.3 ms/window` (`cpu_w=23.4 ms`, 32% resident
-  groups) with `--adapt-every 0`; 96-token verify `27.7 ms/window`, draft `3.2 ms`.
+- RAM-backed adaptive cache (first version): evicted resident experts are staged GPU-to-host asynchronously into the
+  promoted expert's host arena slot, commit is two-phase and non-blocking, warm-up cap 24 / steady cap 16, initial
+  minimum hot heat 1.2 and one-shot 256 prompt refill (tuned to 1.0 and chunked 2048/64 above). With `--spec 2
+  --max-new 512` on the required flags: verify `20.9 ms/window` (`run=20.0 ms`, `cpu_w=5.7 ms`, `cpu=68` jobs,
+  `vram=378` groups) vs `34.3 ms/window` (`cpu_w=23.4 ms`, 32% resident groups) with `--adapt-every 0`; 96-token verify
+  `27.7 ms/window`, draft `3.2 ms`.
 - 16,384-row auto prompt parts with bf16 wide-residual streams (`wide_*_b16`, bit-identical) and bf16 wide expert
-  outputs; part CPU hybrid offload for misses with `<= 8` pairs (compact token gather/scatter, `gather_rows_flat`,
+  outputs; part CPU hybrid offload for misses with `<= 16` pairs (compact token gather/scatter, `gather_rows_flat`,
   `experts_combine_hybrid_bf16_map`). 14,856-token prefill: `6.43-6.60 s` (`2,252-2,310 tok/s`) vs `7.69 s`
   (`1,932 tok/s`) before; 1,023-token prefill `966 ms` (`1,061 tok/s`, `moe_dma 496 ms`, 3,363 CPU jobs) vs `1,335 ms`
   (`766 tok/s`, `moe_dma 918 ms`); 21-token post-prompt first-decode stall after a 14,856-token prompt dropped from
@@ -143,7 +183,7 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
 - Per-expert host RAM cache under `--resident-experts`: skips experts already in VRAM slots and keeps the prompt's
   lent-slot tail in RAM; with `--vram-reserve-mib 1600 --ram-reserve-mib 4096` on a 64 GiB host this removes the
   offloaded mapped experts (prefill 14,856 tokens: 1,033 -> 1,932 tok/s; 0 mapped stream blobs).
-- Prompt-seeded VRAM cache, non-blocking pinned `adapt_vram_slots` (`warmup=24`, `steady=16`, `refill=256`), and intra-block MTP cold-to-hot swaps.
+- Prompt-seeded VRAM cache, non-blocking pinned `adapt_vram_slots` (`warmup=24`, `steady=16`, chunked `refill=2048/64`), and intra-block MTP cold-to-hot swaps.
 - AVX2 `[7/6]` Pade `fast_tanh_pos` and 5 ms worker spin-window in `cpu_experts.cpp`.
 
 ## Implemented
@@ -182,7 +222,7 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
   5.1e-3 to 5.6e-3, prompt (MMQ) RMS 5.2e-3 to 5.5e-3, strided output bit-equal with untouched guards;
   `bf16_linear_strided` bit-equal to `bf16_linear`; `experts_weight_bf16` bitwise. The decode-once `Split` kernels
   are bit-identical to the old per-column kernels at N=1..5 and row-count invariant; native sub8 experts are
-  bit-identical to the generic kernels at G=24 T=1/2/4/8.
+  bit-identical to the generic kernels at G=24 T=1/2/4/8/16/32 (8-entry wide pass for large prompt groups).
   `mistral5_compact_memory_test` passes. Existing `mistral5_kernels_parity`, `mistral5_geometry_test` and
   `mistral5_cpu_experts_test` remain PASS.
 - Runtime memory (compact slots/arena, dense raw): on the required flags the native pack with `--spec 0` places
