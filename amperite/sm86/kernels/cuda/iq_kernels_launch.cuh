@@ -282,15 +282,20 @@ bool down_sub8(const NativeExpertLayout& L) {
 template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
-                 float* out, bool prefetch_weights = false, bool mxfp4_cpasync = false) {
+                 float* out, bool prefetch_weights = false, bool mxfp4_cpasync = false, bool wide_sub8 = false) {
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (!g_grouped_v1 && down_sub8<TD>(L)) {
         const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
         if constexpr (kDownSub8Iq<TD>) {
             if (L.n_ff == 4096) {
-                if (prefetch_weights) native_down_sub8_kernel<TD, true, 128><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-                else native_down_sub8_kernel<TD, false, 128><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                if (prefetch_weights) {
+                    if (wide_sub8) native_down_sub8_kernel<TD, true, 128, true><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                    else native_down_sub8_kernel<TD, true, 128><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                } else {
+                    if (wide_sub8) native_down_sub8_kernel<TD, false, 128, true><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                    else native_down_sub8_kernel<TD, false, 128><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                }
                 return;
             }
         }
@@ -345,7 +350,7 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
 template<int TG> inline constexpr bool kGuSub8 = TG == 16 || TG == 17 || TG == 18 || TG == 19 || TG == 21 ||
                                                 TG == 22 || TG == 29;
 
-template<int TG>
+template<int TG, bool WIDE = false>
 __global__ void __launch_bounds__(256)
 native_gu_relu2_iq_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
                                const int32_t* __restrict__ grp_start,
@@ -353,10 +358,11 @@ native_gu_relu2_iq_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
                                const int32_t* __restrict__ ent_tok,
                                const block_q8_1* __restrict__ xq, NativeExpertLayout L,
                                block_q8_1* __restrict__ hq, float cap) {
+    constexpr int NC = WIDE ? 8 : GRP_NC;
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
-    __shared__ alignas(16) uint8_t s_x[6 * 24 * kStageBlockBytes];
-    __shared__ float s_val[2][6][32];
+    __shared__ alignas(16) uint8_t s_x[NC * 24 * kStageBlockBytes];
+    __shared__ float s_val[2][NC][32];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     constexpr bool kStageGrid = kStageIqGrid<TG>;
     __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TG, kStageGrid>::value];
@@ -372,8 +378,8 @@ native_gu_relu2_iq_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         const uint8_t* blob = (const uint8_t*) grp_ptr[g];
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        for (int e = e0; e < e1; e += 6) {
-            const int n = e1 - e < 6 ? e1 - e : 6;
+        for (int e = e0; e < e1; e += NC) {
+            const int n = e1 - e < NC ? e1 - e : NC;
             if (tid < 216) {
                 for (int c = 0; c < n; ++c) {
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(xq + (size_t) ent_tok[e + c] * xb);
@@ -402,12 +408,14 @@ native_gu_relu2_iq_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
                 case 3: run.template operator()<3>(); break;
                 case 4: run.template operator()<4>(); break;
                 case 5: run.template operator()<5>(); break;
-                default: run.template operator()<6>(); break;
+                case 6: run.template operator()<6>(); break;
+                case 7: if constexpr (WIDE) run.template operator()<7>(); else run.template operator()<6>(); break;
+                default: if constexpr (WIDE) run.template operator()<8>(); else run.template operator()<6>(); break;
             }
             __syncthreads();
-            if (warp < n) {
-                const float u = s_val[pb][warp][lane];
-                const long long i = (long long) (e + warp) * n_ff + (long long) blockIdx.x * 32 + lane;
+            for (int c = warp; c < n; c += 8) {
+                const float u = s_val[pb][c][lane];
+                const long long i = (long long) (e + c) * n_ff + (long long) blockIdx.x * 32 + lane;
                 q8_1_store(relu2_clamped_square(u, cap), hq, i);
             }
             pb ^= 1;

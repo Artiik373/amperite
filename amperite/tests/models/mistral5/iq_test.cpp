@@ -724,7 +724,7 @@ int bench_experts(cudaStream_t s) {
     int failures = 0;
     struct Pair { int up, dn; };
     const Pair pairs[] = {{16, 16}, {17, 16}, {17, 29}, {18, 16}, {18, 29}, {22, 17}, {29, 19}, {39, 39}};
-    const int G = 24, Tmax = 8;
+    const int G = 24, Tmax = 32;
     std::mt19937 rng(99);
     for (const Pair& pr : pairs) {
         cpu::NativeFmt f;
@@ -772,8 +772,8 @@ int bench_experts(cudaStream_t s) {
         const int32_t ng = G;
         cudaMemcpy(dng, &ng, 4, cudaMemcpyHostToDevice);
         K::quantize_q8_1_rows(dx, Tmax, kH, dxq, s, false);
-        std::vector<float> ref_T[9];
-        for (int T : {1, 2, 4, 8}) {
+        std::vector<float> ref_T[33];
+        for (int T : {1, 2, 4, 8, 16, 32}) {
             std::vector<int32_t> dst(NE), tok(NE);
             for (int g = 0; g <= G; ++g) gs[(size_t) g] = g * T;
             for (int g = 0; g < G; ++g)
@@ -818,7 +818,7 @@ int bench_experts(cudaStream_t s) {
                         (double) G * blob.size() / (best_old * 1e-6) / 1e9, best_old / best_new,
                         ndiff ? "DIFF" : "bitwise");
         }
-        for (int T : {2, 4, 8}) {
+        for (int T : {2, 4, 8, 16, 32}) {
             size_t wdiff = 0;
             for (int g = 0; g < G; ++g)
                 for (int t = 0; t < T; ++t)

@@ -637,6 +637,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     // groups and wide windows benefit from decoding the weights once for several entries.
     const bool rows2 = Lg.n_embd == 2048 && Lg.n_ff == 512 && cap_entries <= 64 && grid_groups <= 0;
     const dim3 ggu((unsigned) ((2 * Lg.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
+    bool iq_wide = false;
     if (g_exp_phase != 2) {
     if (ACT == Act::Relu2 && (L.up_type != L.gu_type || L.n_ff % 64 != 0)) {
         basalt::log::error("basalt", "native_expert_grouped: a gateless expert needs one type and n_ff %% 64 == 0");
@@ -649,11 +650,14 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
                          L.down_off == (size_t) L.n_ff * L.up_row &&
                          (L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 19 ||
                           L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 29);
+    iq_wide = iq_sub8 && cap_groups > 0 && cap_entries >= (int64_t) cap_groups * 16;
     if (iq_sub8) {
         const dim3 gsub((unsigned) (L.n_ff / 32), (unsigned) gy);
         switch (L.gu_type) {
 #define GU_SUB8_CASE(T) case T: \
-            native_gu_relu2_iq_sub8_kernel<T><<<gsub, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, L.relu2_cap); break;
+            if (iq_wide) native_gu_relu2_iq_sub8_kernel<T, true><<<gsub, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, L.relu2_cap); \
+            else native_gu_relu2_iq_sub8_kernel<T><<<gsub, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, L.relu2_cap); \
+            break;
             GU_SUB8_CASE(16) GU_SUB8_CASE(17) GU_SUB8_CASE(18) GU_SUB8_CASE(19) GU_SUB8_CASE(21) GU_SUB8_CASE(22) GU_SUB8_CASE(29)
 #undef GU_SUB8_CASE
             default: break;
@@ -764,7 +768,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
                L.n_ff == 1152 && L.n_embd % 16 == 0) {
         down_stream<46>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else switch (L.d_type) {
-#define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, prefetch_down, mxfp4_cpasync); break;
+#define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, prefetch_down, mxfp4_cpasync, iq_wide); break;
         D_FMTS(DOWN_CASE)
 #undef DOWN_CASE
         default: basalt::log::error("basalt", "native_expert_grouped: down type %d", L.d_type); std::exit(1);

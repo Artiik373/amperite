@@ -425,7 +425,7 @@ __device__ __forceinline__ void row_dot_sub8_staged_tile(const uint8_t* row, con
                                                          const uint32_t* __restrict__ s_grid = nullptr) {
     using F = Fmt<TY>;
     using S = Split<TY>;
-    constexpr int kTileBlocks = 32, kBufBytes = GRP_NC * kTileBlocks * kStageBlockBytes;
+    constexpr int kTileBlocks = 32, kBufBytes = NC * kTileBlocks * kStageBlockBytes;
     const int tid = threadIdx.x;
     const int b0 = tid / 9, w0 = tid - b0 * 9;
     const int i1 = tid + 256;
@@ -489,7 +489,8 @@ __device__ __forceinline__ void row_dot_sub8_staged_tile(const uint8_t* row, con
 // unrolled (NVFP4: 72 at n_ff 1152, 32 at n_ff 512; Q8_0 / MXFP8: 144 at n_ff 1152; IQ: 128 at n_ff 4096, staged).
 constexpr int kDownSub8Calls = 72;
 constexpr int kDownSub8Rows = 32;
-template<int TD, bool DEP = false, int KC = TD == 40 ? kDownSub8Calls : (TD == 8 || TD == 46) ? 144 : 0>
+template<int TD, bool DEP = false, int KC = TD == 40 ? kDownSub8Calls : (TD == 8 || TD == 46) ? 144 : 0,
+         bool WIDE = false>
 __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                const int32_t* __restrict__ grp_start,
                                                                const int32_t* __restrict__ n_groups,
@@ -508,7 +509,8 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
     }
     const int r_raw = blockIdx.x * kDownSub8Rows + (threadIdx.x >> 3), t = threadIdx.x & 7;
     if constexpr (kDownSub8Iq<TD> && KC == 128) {
-        __shared__ alignas(16) uint8_t s_x[2 * GRP_NC * 32 * kStageBlockBytes];
+        constexpr int NC = WIDE ? 8 : GRP_NC;
+        __shared__ alignas(16) uint8_t s_x[2 * NC * 32 * kStageBlockBytes];
         constexpr bool kStageGrid = kStageIqGrid<TD>;
         __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TD, kStageGrid>::value];
         const uint32_t* s_grid = stage_iq_grid<TD, kStageGrid>(s_grid_buf, (int) threadIdx.x, 256);
@@ -520,8 +522,8 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
             const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
             const int e0 = grp_start[g], e1 = grp_start[g + 1];
             [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
-            for (int e = e0; e < e1; e += GRP_NC) {
-                const int n = min(GRP_NC, e1 - e);
+            for (int e = e0; e < e1; e += NC) {
+                const int n = min(NC, e1 - e);
                 auto run = [&]<int N>() {
                     float s[N];
                     row_dot_sub8_staged_tile<TD, N, true, kStageGrid>(wr, hq, e, hb, s_x, N, t, s, s_grid);
@@ -536,7 +538,9 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
                     case 3: run.template operator()<3>(); break;
                     case 4: run.template operator()<4>(); break;
                     case 5: run.template operator()<5>(); break;
-                    default: run.template operator()<6>(); break;
+                    case 6: run.template operator()<6>(); break;
+                    case 7: if constexpr (WIDE) run.template operator()<7>(); else run.template operator()<6>(); break;
+                    default: if constexpr (WIDE) run.template operator()<8>(); else run.template operator()<6>(); break;
                 }
             }
         }
