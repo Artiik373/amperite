@@ -66,15 +66,16 @@ constexpr int kStageHalf = 16;          ///< experts per DMA half on prefill
 constexpr int kAdaptWarmupSteps = 64;   ///< cold-start promotion window
 constexpr int kAdaptWarmupEvery = 1;
 constexpr int kAdaptSteadyEvery = 1;
-constexpr float kAdaptDecay = 0.96f;   ///< factor on the routing counts each round
+constexpr float kAdaptDecay = 0.97f;   ///< factor on the routing counts each round
 constexpr int kAdaptWarmupSwaps = 24;   ///< async transfers on copy_st during warmup
 constexpr int kAdaptSteadySwaps = 16;   ///< lower steady-state rate to avoid DRAM/PCIe contention
-constexpr float kAdaptMinHot = 1.2f;    ///< promote only experts hit in more than one recent window
-constexpr float kAdaptColdRatio = 1.5f; ///< hot heat must exceed this times the coldest resident's
-constexpr float kAdaptColdBias = 0.8f;  ///< plus this absolute margin
+constexpr float kAdaptMinHot = 1.0f;    ///< promote only experts hit in more than one recent window
+constexpr float kAdaptColdRatio = 1.15f; ///< hot heat must exceed this times the coldest resident's
+constexpr float kAdaptColdBias = 0.4f;  ///< plus this absolute margin
 constexpr float kAdaptMtpMinHot = 0.6f; ///< MTP draft gets one call per window, so its heat grows slower
 constexpr int kAdaptDwellSteps = 8;     ///< promoted experts stay resident at least this many decode windows
-constexpr int kPromptRefillSwaps = 256; ///< max cold->hot swaps queued once after a prompt part
+constexpr int kPromptRefillSwaps = 2048; ///< total cold->hot swaps drained from prompt heat
+constexpr int kPromptRefillBatch = 64;  ///< max prompt swaps queued per decode window
 constexpr int kBounceBlobs = 64;        ///< pinned bounce slots (>= max(2 * kStageHalf, kAdaptWarmupSwaps))
 constexpr int kPartAuto = 16384;        ///< rows of one prompt part with --prefill auto (fits 16K prompts in 1 part)
 constexpr int kPartMin = 512;           ///< shorter prompts take the per-chunk path
@@ -350,6 +351,7 @@ struct Engine::Impl {
     float *qkv = nullptr, *cv = nullptr, *db = nullptr, *z = nullptr, *go = nullptr, *gdp_fuse = nullptr;
     float *q = nullptr, *k = nullptr, *v = nullptr, *att = nullptr, *xln = nullptr, *iq = nullptr, *iw = nullptr, *ik = nullptr,
           *wq8 = nullptr, *idx_ws = nullptr, *attn_ws = nullptr, *attn_fuse = nullptr;
+    uint8_t* idx_scratch = nullptr;
     uint8_t* q8 = nullptr;
     int32_t *idx = nullptr, *d_tok = nullptr, *ids = nullptr, *n_groups = nullptr, *pick = nullptr, *pin_pick = nullptr;
     float *h = nullptr, *sh = nullptr, *rlog = nullptr, *rw = nullptr, *lat = nullptr, *lat2 = nullptr, *routed = nullptr,
@@ -465,6 +467,7 @@ struct Engine::Impl {
     int decode_steps = 0;
     bool adapt_on = true;
     bool prompt_refill_pending = false;
+    int prompt_refill_left = 0;
     std::vector<std::pair<int32_t, int32_t>> prior;
 
     // Prompt parts: the trunk runs a part in kChunk sub-chunks, the routed experts run once per layer over the whole part.
@@ -660,7 +663,7 @@ struct Engine::Impl {
     bool prof_on = false;
     int prof_wins = 0;
     double prof_lat_ms = 0, prof_cpu_start_ms = 0, prof_cpu_wait_ms = 0, prof_tail_ms = 0, prof_adapt_ms = 0, prof_run_ms = 0;
-    int64_t prof_cpu_jobs = 0, prof_vram_groups = 0;
+    int64_t prof_cpu_jobs = 0, prof_vram_groups = 0, prof_swaps = 0, prof_refill_swaps = 0;
 
     enum DReg { DP_START, DP_ROUTE, DP_PRE_GDP, DP_PRE_ATT, DP_ATT_POS, DP_POST_ATT, DP_VRAM_EXP, DP_CPU_GAP, DP_END, DP_MTP, DP_N };
     bool dp_on = false;
@@ -871,10 +874,11 @@ Engine::~Engine() {
         const double w = (double) d_->prof_wins;
         const double other = d_->prof_run_ms - d_->prof_lat_ms - d_->prof_cpu_start_ms - d_->prof_cpu_wait_ms - d_->prof_tail_ms - d_->prof_adapt_ms;
         log::info("mistral5",
-                  "profile (%d wins): run=%.2fms (lat=%.2f cpu_s=%.2f cpu_w=%.2f tail=%.2f adapt=%.2f other=%.2f) cpu=%.1f vram=%.1f draft=%.2fms",
+                  "profile (%d wins): run=%.2fms (lat=%.2f cpu_s=%.2f cpu_w=%.2f tail=%.2f adapt=%.2f other=%.2f) cpu=%.1f vram=%.1f swaps=%.1f refill=%.1f draft=%.2fms",
                   d_->prof_wins, d_->prof_run_ms / w, d_->prof_lat_ms / w, d_->prof_cpu_start_ms / w,
                   d_->prof_cpu_wait_ms / w, d_->prof_tail_ms / w, d_->prof_adapt_ms / w, other / w,
                   (double) d_->prof_cpu_jobs / w, (double) d_->prof_vram_groups / w,
+                  (double) d_->prof_swaps / w, (double) d_->prof_refill_swaps / w,
                   d_->prof_drafts > 0 ? d_->prof_draft_ms / (double) d_->prof_drafts : 0.0);
         log::info("mistral5",
                   "gpu-phase: span=%.2fms start=%.2f route=%.2f pre_gdp=%.2f pre_att=%.2f att_pos=%.2f post_att=%.2f vram_exp=%.2f cpu_gap=%.2f end=%.2f mtp=%.2f",
@@ -2171,6 +2175,7 @@ bool Engine::load(const EngineOptions& o, std::string& err) {
               D.alloc(D.iw, (size_t) R * g.index_heads, err) && D.alloc(D.ik, (size_t) R * g.index_dim, err) &&
               D.alloc(D.wq8, (size_t) R * g.index_heads, err) && D.alloc(D.q8, (size_t) R * g.index_heads * g.index_dim, err) &&
               D.alloc(D.idx, (size_t) R * g.index_topk, err) && D.alloc(D.idx_ws, (size_t) D.idx_rows * o.max_ctx, err) &&
+              D.alloc(D.idx_scratch, index_topk_scratch_bytes(), err) &&
               D.alloc(D.attn_ws, sparse_mqa_ws_floats(g.index_topk, kAttnChunk), err) &&
               D.alloc(D.h, (size_t) R * g.dense_ffn, err) && D.alloc(D.sh, (size_t) R * g.shared_ffn, err) &&
               D.alloc(D.rlog, (size_t) R * g.n_expert, err) && D.alloc(D.rw, (size_t) TK, err) && D.alloc(D.ids, (size_t) TK, err) &&
@@ -2618,7 +2623,7 @@ void Engine::Impl::attn_mixer_pos(BlockW& b, int n, int64_t pos) {
     for (int t0 = 0; t0 < n; t0 += idx_rows) {
         const int nt = std::min(idx_rows, n - t0);
         index_topk(ixd, q8 + (size_t) t0 * IQ, wq8 + (size_t) t0 * g.index_heads, b.kcodes, b.kscale, (int) pos + t0, nt, idx_ws,
-                   opt.max_ctx, idx + (size_t) t0 * g.index_topk, st);
+                   opt.max_ctx, idx + (size_t) t0 * g.index_topk, idx_scratch, st);
     }
     pmark(P_ATT_MQA);
     for (int t0 = 0; t0 < n; t0 += kAttnChunk) {
@@ -2801,7 +2806,7 @@ bool Engine::Impl::place_host_experts(const core::FileRange& erange, const std::
     } else {
         arena_off.assign(1, 0);
     }
-    bool need_view = false;
+    bool need_view = adapt_on;  // cold slots evicted by swaps read the view until their arena copy lands
     for (size_t id = 0; id < total_exp; ++id)
         if (exp_src[id] == nullptr) { need_view = true; break; }
     if (need_view) {
@@ -2895,8 +2900,11 @@ void Engine::Impl::adapt_vram_slots(bool warmup, bool prompt_refill) {
     if (adapt_inflight || adapt_d2h_inflight) return;
     const bool arena_mode = host_arena_bytes > 0;
     if (arena_mode && !host_arena_pinned) return;
+    // Prompt heat drains in bounded batches across decode windows so its copies do not flood the copy engine.
+    if (!prompt_refill && prompt_refill_left > 0) prompt_refill = true;
+    const bool prompt_phase = prompt_refill;
     const float decay = opt.adapt_decay >= 0.f ? opt.adapt_decay : kAdaptDecay;
-    if (!prompt_refill)
+    if (!prompt_phase)
         for (float& hv : ema_heat) hv *= decay;
 
     const int mtp_eb = mtp_on ? mtp.expert_block : -1;
@@ -2909,18 +2917,16 @@ void Engine::Impl::adapt_vram_slots(bool warmup, bool prompt_refill) {
         const int eb = (int) (id / kExperts);
         const float h_val = ema_heat[id];
         if (eb == mtp_eb) {
-            if (!prompt_refill) {
-                if (!resident[id]) {
-                    if (h_val > kAdaptMtpMinHot && (!arena_mode || arena_slot[id] >= 0) &&
-                        ((size_t) id >= part_evicted_mask.size() || !part_evicted_mask[id]))
-                        mtp_hots.push_back({h_val, (int) id});
-                } else if (decode_steps - promoted_at[id] >= kAdaptDwellSteps) {
-                    mtp_colds.push_back({h_val, (int) id});
-                }
+            if (!resident[id]) {
+                if (h_val > kAdaptMtpMinHot && (!arena_mode || arena_slot[id] >= 0) &&
+                    ((size_t) id >= part_evicted_mask.size() || !part_evicted_mask[id]))
+                    mtp_hots.push_back({h_val, (int) id});
+            } else if (decode_steps - promoted_at[id] >= kAdaptDwellSteps) {
+                mtp_colds.push_back({h_val, (int) id});
             }
             continue;
         }
-        const float min_hot = prompt_refill ? 0.f : kAdaptMinHot;
+        const float min_hot = prompt_phase ? 0.f : kAdaptMinHot;
         if (resident[id]) {
             if (decode_steps - promoted_at[id] >= kAdaptDwellSteps) colds.push_back({h_val, (int) id});
         } else if (h_val > min_hot && (!arena_mode || arena_slot[id] >= 0) &&
@@ -2929,11 +2935,15 @@ void Engine::Impl::adapt_vram_slots(bool warmup, bool prompt_refill) {
         }
     }
     const bool have_trunk = !hots.empty() && !colds.empty();
-    const bool have_mtp = !prompt_refill && !mtp_hots.empty() && !mtp_colds.empty();
-    if (!have_trunk && !have_mtp) return;
+    const bool have_mtp = !mtp_hots.empty() && !mtp_colds.empty();
+    if (!have_trunk && !have_mtp) {
+        if (prompt_phase) prompt_refill_left = 0;
+        return;
+    }
 
-    const int cap = prompt_refill ? (arena_mode ? kPromptRefillSwaps : kBounceBlobs)
-                                  : std::min(warmup ? kAdaptWarmupSwaps : kAdaptSteadySwaps, kBounceBlobs);
+    const int adapt_cap = std::min(kStreamSlots, kBounceBlobs);
+    const int cap = prompt_phase ? std::max(0, std::min({prompt_refill_left, kPromptRefillBatch, adapt_cap}))
+                                 : std::min(warmup ? kAdaptWarmupSwaps : kAdaptSteadySwaps, adapt_cap);
     const int k_hot = have_trunk ? std::min<int>((int) hots.size(), cap * 4) : 0;
     const int k_cold = have_trunk ? std::min<int>((int) colds.size(), cap * 8) : 0;
     if (have_trunk) {
@@ -2971,12 +2981,13 @@ void Engine::Impl::adapt_vram_slots(bool warmup, bool prompt_refill) {
         }
     }
     const size_t n_mtp_swaps = swaps.size();
-    const float cold_ratio = prompt_refill ? 1.15f : kAdaptColdRatio;
-    const float cold_bias = prompt_refill ? 0.f : kAdaptColdBias;
+    const int trunk_cap = std::max(0, std::min(cap, adapt_cap - (int) n_mtp_swaps));
+    const float cold_ratio = prompt_phase ? 1.15f : kAdaptColdRatio;
+    const float cold_bias = prompt_phase ? 0.f : kAdaptColdBias;
     std::vector<int> sim_cnt = block_res_cnt;
     std::vector<uint8_t> cold_used((size_t) k_cold, 0);
     int c_hint = 0;
-    for (int hi = 0; hi < k_hot && (int) (swaps.size() - n_mtp_swaps) < cap; ++hi) {
+    for (int hi = 0; hi < k_hot && (int) (swaps.size() - n_mtp_swaps) < trunk_cap; ++hi) {
         const float hv = hots[hi].first;
         const int hid = hots[hi].second;
         const int hl = hid / kExperts;
@@ -3009,6 +3020,14 @@ void Engine::Impl::adapt_vram_slots(bool warmup, bool prompt_refill) {
             ++sim_cnt[hl];
         }
         swaps.push_back({hid, cid, slot_of_exp[(size_t) cid]});
+    }
+    if (prompt_phase) {
+        const int trunk_swaps = (int) (swaps.size() - n_mtp_swaps);
+        prompt_refill_left = trunk_swaps > 0 ? std::max(0, prompt_refill_left - trunk_swaps) : 0;
+    }
+    if (prof_on) {
+        prof_swaps += (int64_t) swaps.size();
+        if (prompt_phase) prof_refill_swaps += (int64_t) (swaps.size() - n_mtp_swaps);
     }
     if (swaps.empty()) return;
 
@@ -3083,6 +3102,7 @@ bool Engine::Impl::consume_prompt_refill(std::string& err) {
     if (!prompt_refill_pending) return true;
     prompt_refill_pending = false;
     if (!adapt_on || n_slots <= 0) return true;
+    prompt_refill_left = kPromptRefillSwaps;
     try {
         commit_adapt_if_ready(/*wait=*/true);
         CKT(cudaEventRecord(moe_done_ev, st));
@@ -4083,7 +4103,7 @@ bool Engine::Impl::restore_part_slots(std::string& err) {
 
 // A MoE layer's routed experts over the whole part: the resident ones from their slots, then the streamed ones as the
 // streamer brings them, kStreamBatch per launch. Every pair runs on the GPU.
-constexpr int kPartCpuMaxPairs = 8;  ///< part-path misses up to this multiplicity run in the CPU pool
+constexpr int kPartCpuMaxPairs = 16; ///< part-path misses up to this multiplicity run in the CPU pool
 
 // A MoE layer's routed experts over the whole part: resident experts from their slots, small-multiplicity misses on the
 // CPU pool, and the rest streamed to GPU Tensor Cores by the streamer in batches of kStreamBatch experts.

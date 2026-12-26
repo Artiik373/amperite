@@ -478,7 +478,7 @@ void test_indexer(Timer& tm) {
     }
     report("indexer q weights", compare(dwq.down(), rwq), 1e-6);
 
-    index_topk(d, dq8.p, dwq.p, dcodes.p, dscale.p, pos0, T, dlogits.p, ctx, didx.p, nullptr);
+    index_topk(d, dq8.p, dwq.p, dcodes.p, dscale.p, pos0, T, dlogits.p, ctx, didx.p, nullptr, nullptr);
     const auto lg = dlogits.down();
     const auto idx = didx.down();
     // logits against the double reference over the kernel's own codes
@@ -518,7 +518,7 @@ void test_indexer(Timer& tm) {
 
     // fewer positions than topk: the identity list, padded
     Dev<int32_t> didx2((size_t) 2 * d.topk);
-    index_topk(d, dq8.p, dwq.p, dcodes.p, dscale.p, 10, 2, dlogits.p, ctx, didx2.p, nullptr);
+    index_topk(d, dq8.p, dwq.p, dcodes.p, dscale.p, 10, 2, dlogits.p, ctx, didx2.p, nullptr, nullptr);
     const auto i2 = didx2.down();
     bool ident = true;
     for (int t = 0; t < 2; ++t)
@@ -528,28 +528,32 @@ void test_indexer(Timer& tm) {
     // a token alone selects what it selects in the window
     Dev<int32_t> didx3((size_t) d.topk);
     index_topk(d, dq8.p + (size_t) 2 * heads * dim, dwq.p + 2 * heads, dcodes.p, dscale.p, pos0 + 2, 1, dlogits.p, ctx,
-               didx3.p, nullptr);
+               didx3.p, nullptr, nullptr);
     expect("indexer window invariance",
            std::memcmp(didx3.down().data(), idx.data() + (size_t) 2 * d.topk, d.topk * sizeof(int32_t)) == 0);
 
     // decode-sized contexts: tied logits take the full radix path, varied keys the candidate path.
-    const int big = 32768;
+    const int big = 65536;
     Dev<uint8_t> bc((size_t) big * dim);
     Dev<float> bs(big), bl(big);
-    Dev<int32_t> bi(d.topk);
+    Dev<int32_t> bi(d.topk), bi_multi(d.topk);
+    void* dscratch = nullptr;
+    cudaMalloc(&dscratch, index_topk_scratch_bytes());
     cudaMemset(bc.p, 0x30, bc.n);
     std::vector<float> ones(big, 1.0f);
     bs.up(ones);
-    index_topk(d, dq8.p, dwq.p, bc.p, bs.p, big - 1, 1, bl.p, big, bi.p, nullptr);
+    index_topk(d, dq8.p, dwq.p, bc.p, bs.p, big - 1, 1, bl.p, big, bi.p, nullptr, nullptr);
     {
         const auto tied = bi.down();
         bool ident_tie = true;
         for (int j = 0; j < d.topk; ++j) ident_tie &= tied[(size_t) j] == j;
         expect("indexer tied top-2048 identity", ident_tie);
     }
-    bench_line("index_topk tied ctx=32768 T=1",
+    index_topk(d, dq8.p, dwq.p, bc.p, bs.p, big - 1, 1, bl.p, big, bi_multi.p, dscratch, nullptr);
+    expect("indexer multi tied matches single", bi_multi.down() == bi.down());
+    bench_line("index_topk tied ctx=65536 T=1",
                tm.us([&](cudaStream_t s) {
-                   index_topk(d, dq8.p, dwq.p, bc.p, bs.p, big - 1, 1, bl.p, big, bi.p, s);
+                   index_topk(d, dq8.p, dwq.p, bc.p, bs.p, big - 1, 1, bl.p, big, bi.p, nullptr, s);
                }, 20),
                (double) big * (dim + 4 + 4));
     std::vector<uint8_t> vc((size_t) big * dim);
@@ -560,7 +564,7 @@ void test_indexer(Timer& tm) {
         b = c;
     }
     bc.up(vc);
-    index_topk(d, dq8.p, dwq.p, bc.p, bs.p, big - 1, 1, bl.p, big, bi.p, nullptr);
+    index_topk(d, dq8.p, dwq.p, bc.p, bs.p, big - 1, 1, bl.p, big, bi.p, nullptr, nullptr);
     {
         const auto lgv = bl.down();
         const auto irv = bi.down();
@@ -576,12 +580,49 @@ void test_indexer(Timer& tm) {
             if (in[(size_t) s]) lo = std::min(lo, lgv[(size_t) s]);
             else hi = std::max(hi, lgv[(size_t) s]);
         expect("indexer varied top-2048 exact", exact_v && lo >= hi);
+        index_topk(d, dq8.p, dwq.p, bc.p, bs.p, big - 1, 1, bl.p, big, bi_multi.p, dscratch, nullptr);
+        expect("indexer multi varied matches single", bi_multi.down() == irv);
     }
-    bench_line("index_topk varied ctx=32768 T=1",
+    bench_line("index_topk varied ctx=65536 T=1",
                tm.us([&](cudaStream_t s) {
-                   index_topk(d, dq8.p, dwq.p, bc.p, bs.p, big - 1, 1, bl.p, big, bi.p, s);
+                   index_topk(d, dq8.p, dwq.p, bc.p, bs.p, big - 1, 1, bl.p, big, bi.p, nullptr, s);
                }, 20),
                (double) big * (dim + 4 + 4));
+    bench_line("index_topk multi varied ctx=65536 T=1",
+               tm.us([&](cudaStream_t s) {
+                   index_topk(d, dq8.p, dwq.p, bc.p, bs.p, big - 1, 1, bl.p, big, bi_multi.p, dscratch, s);
+               }, 20),
+               (double) big * (dim + 4 + 4));
+    {
+        const int big2 = 131072;
+        Dev<uint8_t> bc2((size_t) big2 * dim);
+        Dev<float> bs2(big2), bl2(big2);
+        Dev<int32_t> bi2(d.topk), bi2m(d.topk);
+        std::vector<uint8_t> vc2((size_t) big2 * dim);
+        std::mt19937 vgen2(778);
+        for (auto& b : vc2) {
+            uint8_t c = (uint8_t) (vgen2() & 0xFF);
+            if ((c & 0x7F) == 0x7F) c ^= 1;
+            b = c;
+        }
+        bc2.up(vc2);
+        std::vector<float> ones2(big2, 1.0f);
+        bs2.up(ones2);
+        index_topk(d, dq8.p, dwq.p, bc2.p, bs2.p, big2 - 1, 1, bl2.p, big2, bi2.p, nullptr, nullptr);
+        index_topk(d, dq8.p, dwq.p, bc2.p, bs2.p, big2 - 1, 1, bl2.p, big2, bi2m.p, dscratch, nullptr);
+        expect("indexer multi 131k matches single", bi2.down() == bi2m.down());
+        bench_line("index_topk varied ctx=131072 T=1",
+                   tm.us([&](cudaStream_t s) {
+                       index_topk(d, dq8.p, dwq.p, bc2.p, bs2.p, big2 - 1, 1, bl2.p, big2, bi2.p, nullptr, s);
+                   }, 20),
+                   (double) big2 * (dim + 4 + 4));
+        bench_line("index_topk multi varied ctx=131072 T=1",
+                   tm.us([&](cudaStream_t s) {
+                       index_topk(d, dq8.p, dwq.p, bc2.p, bs2.p, big2 - 1, 1, bl2.p, big2, bi2m.p, dscratch, s);
+                   }, 20),
+                   (double) big2 * (dim + 4 + 4));
+    }
+    cudaFree(dscratch);
 }
 
 // --------------------------------------------------------------------------------------------------- attention

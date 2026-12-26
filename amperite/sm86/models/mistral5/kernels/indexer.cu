@@ -9,6 +9,8 @@
 
 #include "common.cuh"
 
+#include <algorithm>
+
 namespace basalt::models::mistral5 {
 namespace {
 
@@ -222,8 +224,22 @@ __device__ __forceinline__ int block_scan_sum(int v, int* w_tot, int* w_pre, int
     return w_pre[w] + pre;
 }
 
+// Multi-block final selection for a few decode tokens over a long cache: the threshold kernel writes thr/eq_want, then
+// counting and filling split positions into G contiguous chunks per token (stream order, no cross-block spin barrier).
+constexpr int kMultiMaxTokens = 16;
+constexpr int kMultiBlocks = 64;
+constexpr int kMultiMinCtx = 65536;
+
+struct MultiScratch {
+    int eq_counts[kMultiMaxTokens][kMultiBlocks];
+    int gt_counts[kMultiMaxTokens][kMultiBlocks];
+    uint32_t thr[kMultiMaxTokens];
+    int eq_want[kMultiMaxTokens];
+};
+
 __global__ void __launch_bounds__(1024)
-select_kernel(const float* __restrict__ logits, int ctx_max, int pos0, int topk, int32_t* __restrict__ idx) {
+select_kernel(const float* __restrict__ logits, int ctx_max, int pos0, int topk, int32_t* __restrict__ idx,
+              MultiScratch* __restrict__ sc) {
     constexpr int kCandMax = 8192;
     __shared__ unsigned hist[256];
     __shared__ unsigned s_prefix, s_mask;
@@ -352,6 +368,13 @@ select_kernel(const float* __restrict__ logits, int ctx_max, int pos0, int topk,
     }
     const uint32_t thr = s_prefix;
     const int eq_want = s_remaining;  // how many of the keys equal to thr are taken (the first by position)
+    if (sc != nullptr) {
+        if (threadIdx.x == 0) {
+            sc->thr[t] = thr;
+            sc->eq_want[t] = eq_want;
+        }
+        return;
+    }
     int taken_eq = 0, out_n = 0;
     if ((reinterpret_cast<uintptr_t>(row) & 15u) == 0) {
         // Four contiguous positions per thread keep the loads 16-byte coalesced and quarter the scan count.
@@ -433,6 +456,73 @@ select_kernel(const float* __restrict__ logits, int ctx_max, int pos0, int topk,
     }
 }
 
+__global__ void __launch_bounds__(256)
+multi_count_kernel(const float* __restrict__ logits, int ctx_max, int pos0, int n_blocks, MultiScratch* __restrict__ sc) {
+    __shared__ int s_eq, s_gt;
+    const int t = blockIdx.y, b = blockIdx.x;
+    const int n = pos0 + t + 1;
+    const float* row = logits + (size_t) t * ctx_max;
+    const uint32_t thr = sc->thr[t];
+    const int chunk = (n + n_blocks - 1) / n_blocks;
+    const int lo = b * chunk, hi = min(n, lo + chunk);
+    int eq = 0, gt = 0;
+    for (int i = lo + (int) threadIdx.x; i < hi; i += blockDim.x) {
+        const uint32_t k = order_key(row[i]);
+        gt += k > thr;
+        eq += k == thr;
+    }
+    if (threadIdx.x == 0) {
+        s_eq = 0;
+        s_gt = 0;
+    }
+    __syncthreads();
+    if (eq) atomicAdd(&s_eq, eq);
+    if (gt) atomicAdd(&s_gt, gt);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        sc->eq_counts[t][b] = s_eq;
+        sc->gt_counts[t][b] = s_gt;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+multi_fill_kernel(const float* __restrict__ logits, int ctx_max, int pos0, int topk, int n_blocks,
+                  int32_t* __restrict__ idx, const MultiScratch* __restrict__ sc) {
+    __shared__ int w_inc[32], w_pre[32], w_inc2[32], w_pre2[32];
+    const int t = blockIdx.y, b = blockIdx.x;
+    const int n = pos0 + t + 1;
+    const float* row = logits + (size_t) t * ctx_max;
+    const uint32_t thr = sc->thr[t];
+    const int eq_want = sc->eq_want[t];
+    int eq_before = 0, gt_before = 0;
+    for (int j = 0; j < b; ++j) {
+        eq_before += sc->eq_counts[t][j];
+        gt_before += sc->gt_counts[t][j];
+    }
+    const int eq_allow = max(0, eq_want - eq_before);
+    int out_pos = gt_before + min(eq_before, eq_want);
+    int eq_seen = 0;
+    const int chunk = (n + n_blocks - 1) / n_blocks;
+    const int lo = b * chunk, hi = min(n, lo + chunk);
+    for (int base = lo; base < hi; base += blockDim.x) {
+        const int i = base + (int) threadIdx.x;
+        const bool has = i < hi;
+        uint32_t k = 0;
+        if (has) k = order_key(row[i]);
+        const bool gt = has && k > thr;
+        const bool eq = has && k == thr;
+        int eq_tot = 0;
+        const int eq_pre = block_scan(eq, w_inc, w_pre, eq_tot);
+        const bool take_eq = eq && (eq_seen + eq_pre) < eq_allow;
+        int sel_tot = 0;
+        const int sel_pre = block_scan(gt || take_eq, w_inc2, w_pre2, sel_tot);
+        if (gt || take_eq) idx[(size_t) t * topk + out_pos + sel_pre] = i;
+        eq_seen += eq_tot;
+        out_pos += sel_tot;
+        __syncthreads();
+    }
+}
+
 void check_dims(const IndexDims& d) {
     if (d.dim != kDim || d.heads != kHeads)
         throw std::runtime_error("mistral5 indexer: the kernels are built for 4 heads of 128");
@@ -456,8 +546,10 @@ void index_k_write(const IndexDims& d, const float* k, const uint16_t* ln_w, con
     finish("index_k_write", stream);
 }
 
+size_t index_topk_scratch_bytes() { return sizeof(MultiScratch); }
+
 void index_topk(const IndexDims& d, const uint8_t* q8, const float* wq, const uint8_t* k_codes, const float* k_scale,
-                int pos0, int n_tokens, float* logits, int ctx_max, int32_t* idx, void* stream) {
+                int pos0, int n_tokens, float* logits, int ctx_max, int32_t* idx, void* scratch, void* stream) {
     check_dims(d);
     if (n_tokens <= 0) return;
     const int ctx = pos0 + n_tokens;
@@ -479,7 +571,17 @@ void index_topk(const IndexDims& d, const uint8_t* q8, const float* wq, const ui
         }
         check_launch("index_topk logits");
     }
-    select_kernel<<<n_tokens, 1024, 0, as_stream(stream)>>>(logits, ctx_max, pos0, d.topk, idx);
+    const bool multi = scratch != nullptr && n_tokens <= kMultiMaxTokens && pos0 + 1 > d.topk && ctx >= kMultiMinCtx;
+    MultiScratch* sc = multi ? static_cast<MultiScratch*>(scratch) : nullptr;
+    select_kernel<<<n_tokens, 1024, 0, as_stream(stream)>>>(logits, ctx_max, pos0, d.topk, idx, sc);
+    if (multi) {
+        check_launch("index_topk threshold");
+        const int n_blocks = std::min(kMultiBlocks, std::max(8, (ctx + 1023) / 1024));
+        multi_count_kernel<<<dim3(n_blocks, n_tokens), 256, 0, as_stream(stream)>>>(logits, ctx_max, pos0, n_blocks, sc);
+        check_launch("index_topk multi count");
+        multi_fill_kernel<<<dim3(n_blocks, n_tokens), 256, 0, as_stream(stream)>>>(
+            logits, ctx_max, pos0, d.topk, n_blocks, idx, sc);
+    }
     finish("index_topk", stream);
 }
 

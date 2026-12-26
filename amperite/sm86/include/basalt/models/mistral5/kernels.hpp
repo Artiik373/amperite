@@ -101,10 +101,13 @@ void index_q_prep(const IndexDims& d, const float* q, const float* w, uint8_t* q
 void index_k_write(const IndexDims& d, const float* k, const uint16_t* ln_w, const uint16_t* ln_b, uint8_t* k_codes,
                    float* k_scale, int pos0, int n_tokens, void* stream);
 
+/// Scratch bytes for multi-block index_topk selection; pass nullptr scratch to force the single-block selector.
+size_t index_topk_scratch_bytes();
+
 /// Token t attends positions 0 .. pos0 + t. idx [T][topk] receives the chosen positions (all of them when there are no more
 /// than topk), padded with -1. logits: workspace [T][ctx_max] fp32, ctx_max >= pos0 + T.
 void index_topk(const IndexDims& d, const uint8_t* q8, const float* wq, const uint8_t* k_codes, const float* k_scale,
-                int pos0, int n_tokens, float* logits, int ctx_max, int32_t* idx, void* stream);
+                int pos0, int n_tokens, float* logits, int ctx_max, int32_t* idx, void* scratch, void* stream);
 
 // ----------------------------------------------------------------------------------------------------- linear
 
