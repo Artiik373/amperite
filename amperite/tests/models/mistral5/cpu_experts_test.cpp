@@ -1,5 +1,6 @@
 // Parity and microbench for the AVX2+FMA CPU planar MXFP4 expert engine against ref::expert_one.
 #include "basalt/models/mistral5/cpu_experts.hpp"
+#include "basalt/models/mistral5/cpu_experts_vnni.hpp"
 #include "basalt/models/mistral5/reference.hpp"
 
 #include <algorithm>
@@ -31,6 +32,7 @@ int main() {
     ExpertDims d;
     const size_t blob = expert_blob_bytes(d);
     const int n_exp = 10, T = 4;
+    std::printf("cpu_experts_vnni: %s\n", cpu_experts_vnni_ok() ? "on" : "off");
     std::mt19937_64 rng(777);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::uniform_real_distribution<float> ud(0.1f, 0.6f);

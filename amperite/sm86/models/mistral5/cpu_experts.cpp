@@ -1,5 +1,6 @@
 // amperite/sm86/models/mistral5/cpu_experts.cpp - AVX2+FMA multi-threaded planar MXFP4 expert engine for Mistral 5.
 #include "basalt/models/mistral5/cpu_experts.hpp"
+#include "basalt/models/mistral5/cpu_experts_vnni.hpp"
 #include "basalt/models/mistral5/numerics.hpp"
 
 #include <algorithm>
@@ -303,6 +304,11 @@ struct CpuExpertPool::Impl {
     // Pre-split inputs [n_tokens][latent/2] and intermediates [n_jobs][kExpertGroupRows][ffn/2].
     std::vector<float> x_even, x_odd;
     std::vector<float> h_even, h_odd;
+    // AVX-VNNI int16 quantized W2 inputs [pairs][ffn] and per-4-lane scales (NT <= 2 only).
+    bool vnni = false;
+    std::vector<int> vnni_off;
+    std::vector<int16_t> h_vnni;
+    std::vector<float> h_vscale;
     // Per-job outputs [n_jobs][kExpertGroupRows][latent], summed deterministically in wait().
     std::vector<float> y_job;
     int w1_chunks = 0;
@@ -445,6 +451,21 @@ struct CpuExpertPool::Impl {
         }
     }
 
+    void prepare_vnni_hq(int j) {
+        const CpuExpertJob& job = jobs[j];
+        if (job.n > 2) return;
+        const int half_ffn = dims.ffn >> 1;
+        const int units = dims.ffn >> 5;
+        const size_t h_base = (size_t) j * kExpertGroupRows * half_ffn;
+        const int base = vnni_off[(size_t) j];
+        for (int rr = 0; rr < job.n; ++rr) {
+            const float* he = h_even.data() + h_base + (size_t) rr * half_ffn;
+            const float* ho = h_odd.data() + h_base + (size_t) rr * half_ffn;
+            cpu_experts_quantize_vnni(he, ho, units, h_vnni.data() + (size_t) (base + rr) * dims.ffn,
+                                      h_vscale.data() + (size_t) (base + rr) * units * 8);
+        }
+    }
+
     void run_w2_chunk_native(int j, int ch) {
         const CpuExpertJob& job = jobs[j];
         const int r0 = ch * kW2RowsPerTask;
@@ -482,6 +503,44 @@ struct CpuExpertPool::Impl {
         }
         const size_t y_base = (size_t) j * kExpertGroupRows * latent;
 #if defined(__AVX2__)
+        if (vnni && job.n <= 2) {
+            const int units = ffn >> 5;
+            const int16_t* hp[kExpertGroupRows];
+            const float* hsp[kExpertGroupRows];
+            const int base = vnni_off[(size_t) j];
+            for (int rr = 0; rr < job.n; ++rr) {
+                const int pair = base + rr;
+                hp[rr] = h_vnni.data() + (size_t) pair * ffn;
+                hsp[rr] = h_vscale.data() + (size_t) pair * units * 8;
+            }
+            if (job.n == 1) {
+                float* yp = y_job.data() + y_base;
+                const float wt = job.weight[0];
+                for (int r = r0; r < r1; r += 2) {
+                    float v0, v1;
+                    row2_dot_mxfp4_vnni_nt1(qs2 + (size_t) r * half_ffn, sc2 + (size_t) r * sc_stride,
+                                            qs2 + (size_t) (r + 1) * half_ffn, sc2 + (size_t) (r + 1) * sc_stride,
+                                            units, hp[0], hsp[0], v0, v1);
+                    yp[r] = bf16r(v0 * wt);
+                    yp[r + 1] = bf16r(v1 * wt);
+                }
+                return;
+            }
+            float* yp0 = y_job.data() + y_base;
+            float* yp1 = yp0 + latent;
+            const float wt0 = job.weight[0], wt1 = job.weight[1];
+            for (int r = r0; r < r1; r += 2) {
+                float v0[2], v1[2];
+                row2_dot_mxfp4_vnni_nt2(qs2 + (size_t) r * half_ffn, sc2 + (size_t) r * sc_stride,
+                                        qs2 + (size_t) (r + 1) * half_ffn, sc2 + (size_t) (r + 1) * sc_stride,
+                                        units, hp[0], hsp[0], hp[1], hsp[1], v0, v1);
+                yp0[r] = bf16r(v0[0] * wt0);
+                yp1[r] = bf16r(v0[1] * wt1);
+                yp0[r + 1] = bf16r(v1[0] * wt0);
+                yp1[r + 1] = bf16r(v1[1] * wt1);
+            }
+            return;
+        }
         if (job.n == 1) {
             float* yp = y_job.data() + y_base;
             const float wt = job.weight[0];
@@ -550,6 +609,7 @@ struct CpuExpertPool::Impl {
                     else run_w1_chunk(j, ch);
                     if (w1_rem[j].fetch_sub(1, std::memory_order_acq_rel) == 1) {
                         if (native) prepare_native_hq(j);
+                        if (vnni) prepare_vnni_hq(j);
                         const int ridx = s.ready_alloc.fetch_add(1, std::memory_order_relaxed);
                         ready_jobs[ridx].store(j, std::memory_order_release);
                     }
@@ -681,6 +741,16 @@ void CpuExpertPool::start(const ExpertDims& d, const CpuExpertJob* jobs, int n_j
     const size_t y_need = (size_t) n_jobs * kExpertGroupRows * d.latent;
     if (I.y_job.size() < y_need) I.y_job.resize(y_need);
 
+    I.vnni = d.latent % 32 == 0 && d.ffn % 32 == 0 && cpu_experts_vnni_ok();
+    if (I.vnni) {
+        I.vnni_off.assign((size_t) n_jobs + 1, 0);
+        for (int j = 0; j < n_jobs; ++j) I.vnni_off[(size_t) j + 1] = I.vnni_off[(size_t) j] + jobs[j].n;
+        const size_t total_pairs = (size_t) I.vnni_off[(size_t) n_jobs];
+        const int units_h = d.ffn >> 5;
+        I.h_vnni.resize(total_pairs * (size_t) d.ffn);
+        I.h_vscale.resize(total_pairs * (size_t) units_h * 8);
+    }
+
     I.ensure_job_cap(n_jobs);
     I.w1_chunks = (d.ffn + kW1RowsPerTask - 1) / kW1RowsPerTask;
     I.w2_chunks = (d.latent + kW2RowsPerTask - 1) / kW2RowsPerTask;
@@ -699,6 +769,7 @@ void CpuExpertPool::start_native(const kernels::cpu::NativeFmt& fmt, const CpuEx
                                  const float* x_lat, int n_tokens, float* out_accum) {
     Impl& I = *d_;
     I.native = true;
+    I.vnni = false;
     I.nfmt = fmt;
     ExpertDims d{};
     d.latent = (int) fmt.n_embd;

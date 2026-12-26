@@ -28,9 +28,13 @@ basalt_cpu_test(NAME mistral5_compact_memory_test COMMAND mistral5_compact_memor
 # CPU AVX2 planar MXFP4 expert parity and microbench
 add_executable(mistral5_cpu_experts_test
   ${_amp_tests}/models/mistral5/cpu_experts_test.cpp
-  ${AMPERITE_ROOT}/sm86/models/mistral5/cpu_experts.cpp)
+  ${AMPERITE_ROOT}/sm86/models/mistral5/cpu_experts.cpp
+  ${AMPERITE_ROOT}/sm86/models/mistral5/cpu_experts_vnni.cpp)
 if(NOT BASALT_ARM64 AND DEFINED _isa_avx2_flags)
   set_source_files_properties(${AMPERITE_ROOT}/sm86/models/mistral5/cpu_experts.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+endif()
+if(NOT BASALT_ARM64 AND DEFINED _isa_avxvnni_flags)
+  set_source_files_properties(${AMPERITE_ROOT}/sm86/models/mistral5/cpu_experts_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 endif()
 target_include_directories(mistral5_cpu_experts_test PRIVATE ${AMPERITE_ROOT}/sm86/include)
 target_link_libraries(mistral5_cpu_experts_test PRIVATE kernels_cpu)
