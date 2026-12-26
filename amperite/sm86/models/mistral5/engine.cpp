@@ -73,13 +73,11 @@ constexpr float kAdaptMinHot = 1.2f;    ///< promote only experts hit in more th
 constexpr float kAdaptColdRatio = 1.5f; ///< hot heat must exceed this times the coldest resident's
 constexpr float kAdaptColdBias = 0.8f;  ///< plus this absolute margin
 constexpr float kAdaptMtpMinHot = 0.6f; ///< MTP draft gets one call per window, so its heat grows slower
-constexpr int kPrefillRefillSwaps = 256;  ///< max cold->hot swaps right after a prompt part
+constexpr int kAdaptDwellSteps = 8;     ///< promoted experts stay resident at least this many decode windows
 constexpr int kBounceBlobs = 64;        ///< pinned bounce slots (>= max(2 * kStageHalf, kAdaptWarmupSwaps))
 constexpr int kPartAuto = 16384;        ///< rows of one prompt part with --prefill auto (fits 16K prompts in 1 part)
 constexpr int kPartMin = 512;           ///< shorter prompts take the per-chunk path
 constexpr int kStreamSlots = 64;        ///< device slots the prompt part streams experts through (>= 2 * kStageHalf)
-constexpr int kLendMax = 320;           ///< expert cache slots a prompt borrows for the stream at most
-constexpr int kRingMax = kStreamSlots + kLendMax;
 constexpr int kStreamBatch = 32;        ///< streamed experts per launch (<= kStreamSlots)
 constexpr int kLaunchGroups = 128;      ///< wide groups per launch on the part path (h workspace rows / kExpertGroupRowsW)
 constexpr int kStageThreads = 6;        ///< host threads copying streamed experts into pinned buffers
@@ -462,6 +460,7 @@ struct Engine::Impl {
     std::vector<int> exp_in_slot;         // [n_slots] expert global id (l * 512 + e)
     std::vector<int> block_res_cnt;       // [n_eblocks] number of currently resident experts per block
     std::vector<float> ema_heat;          // [blocks][512] host exponentially decayed pick counter
+    std::vector<int> promoted_at;         // [blocks][512] decode step an expert was promoted/restored
     int decode_steps = 0;
     bool adapt_on = true;
     std::vector<std::pair<int32_t, int32_t>> prior;
@@ -470,11 +469,13 @@ struct Engine::Impl {
     // The workspace is allocated on the first long prompt so the expert tier can use that VRAM until then.
     int part_plan_cap = 0;                // 0: per-chunk path only
     int part_plan_rows = 0;               // requested rows per part (before kChunk rounding), clamped to max_ctx
-    int part_cap = 0;                     // 0: workspace not allocated
+    int part_cap = 0;                     // rows the current part workspace layout holds (0: not mapped)
+    bool part_host_ready = false;         // the host-side part buffers are allocated
     bool part_alloc_failed = false;
-    int n_slots_base = 0;                 // resident slots outside the prompt-part workspace (the rest share its VRAM)
-    size_t part_hole_off = 0, part_hole_bytes = 0;
-    bool part_hole_evicted = false;
+    size_t slots_alloc_bytes = 0;         // bytes allocated for the slot arena
+    int n_slots_base = 0;                 // smallest slot index outside the prompt-part workspace tail
+    int part_hole_base_slot = -1;         // first evicted slot (n_slots when no slot is evicted)
+    bool part_hole_evicted = false;       // a part workspace is mapped in the slot tail
     std::vector<std::pair<int32_t, int32_t>> part_evicted;   // (slot, expert id) occupying the tail until a prompt works there
     std::vector<uint8_t> part_evicted_mask;                  // [blocks][experts]: tail experts waiting for restore, not promotable
     uint16_t* p_S = nullptr;              // [part_cap][streams][hidden] bf16 stream values (exact bf16-rounded)
@@ -505,16 +506,12 @@ struct Engine::Impl {
     ExpertGroupW* p_groups_h = nullptr;   // mapped pinned
     size_t p_groups_cap = 0;
     uint16_t* p_h = nullptr;              // [kLaunchGroups * kExpertGroupRowsW][ffn]
-    const uint8_t** slot_tab = nullptr;   // device [kRingMax]: the stream ring's slots (ring_ptr)
-    std::vector<uint8_t*> ring_ptr;       // the staging slots, then the lent cache slots
-    int ring_n = kStreamSlots;
-    int lend_n = 0;                       // cache slots a prompt borrows (the cache's tail)
-    bool lent = false;                    // the tail's experts are out of their slots until restore_lent()
-    std::vector<int> lent_ids;
-    cudaEvent_t s_copied[kRingMax] = {}, s_free[kRingMax] = {}, s_dma[kBounceBlobs] = {}, p_ids_ev = nullptr;
+    const uint8_t** slot_tab = nullptr;   // device [kStreamSlots]: the stream ring's slots (ring_ptr)
+    std::vector<uint8_t*> ring_ptr;       // the fixed staging slots the streamer copies into
+    cudaEvent_t s_copied[kStreamSlots] = {}, s_free[kStreamSlots] = {}, s_dma[kBounceBlobs] = {}, p_ids_ev = nullptr;
 
     // Streams only the hit non-resident experts each MoE layer publishes after routing: host threads copy each blob into a
-    // pinned buffer (entry j in buffer j % kBounceBlobs), one thread queues copies to the device (entry j in ring slot j % ring_n).
+    // pinned buffer (entry j in buffer j % kBounceBlobs), one thread queues copies to the device (entry j in ring slot j % kStreamSlots).
     struct Streamer {
         Impl* D = nullptr;
         static constexpr int64_t kAhead = 64;  // entries ahead of the copy whose mapped pages the OS is asked to read
@@ -587,9 +584,9 @@ struct Engine::Impl {
                     const int64_t avail = wait_for_avail(j);
                     if (j >= avail) return;
                 }
-                const int sl = (int) (j % D->ring_n);
+                const int sl = (int) (j % kStreamSlots);
                 const int64_t t0 = now_ns();
-                while (consumed.load(std::memory_order_acquire) <= j - D->ring_n) {
+                while (consumed.load(std::memory_order_acquire) <= j - kStreamSlots) {
                     if (stop.load(std::memory_order_acquire)) return;
                     std::this_thread::yield();
                 }
@@ -600,7 +597,7 @@ struct Engine::Impl {
                 }
                 ns_wait_slot += t1 - t0;
                 ns_wait_ready += now_ns() - t1;
-                if (j >= D->ring_n) cudaStreamWaitEvent(D->copy_st, D->s_free[sl], 0);
+                if (j >= kStreamSlots) cudaStreamWaitEvent(D->copy_st, D->s_free[sl], 0);
                 const bool direct = pinned[(size_t) j] != 0;
                 cudaMemcpyAsync(D->ring_ptr[(size_t) sl],
                                 direct ? src[(size_t) j] : D->dma_bounce_h + (size_t) (j % kBounceBlobs) * D->blob,
@@ -850,11 +847,10 @@ struct Engine::Impl {
     bool place_host_experts(const core::FileRange& erange, const std::vector<int>& order, std::string& err);
     void save_profile();
     bool run(const int32_t* tokens, int n, int64_t pos, bool record, int logit_rows, std::string& err);
-    bool alloc_part(std::string& err);
-    bool evict_part_slots(std::string& err);
+    bool ensure_part_host(std::string& err);
+    bool configure_part(int rows, std::string& err);
+    bool evict_part_slots_from(int first_slot, std::string& err);
     bool restore_part_slots(std::string& err);
-    void lend_slots();
-    void restore_lent();
     void part_experts(BlockW& b, int n);
     bool run_part(const int32_t* tokens, int n, int64_t pos, std::string& err);
     bool settle(int64_t pos, std::string& err);
@@ -918,7 +914,6 @@ const Geometry& Engine::geometry() const { return d_->g; }
 const float* Engine::logits() const { return d_->logit; }
 int Engine::max_ctx() const { return d_->opt.max_ctx; }
 int Engine::chunk_rows() const {
-    if (d_->part_cap > 0) return d_->part_cap;
     return d_->part_plan_cap >= kPartMin && !d_->part_alloc_failed ? d_->part_plan_cap : kChunk;
 }
 bool Engine::mtp_active() const { return d_->mtp_on; }
@@ -1791,7 +1786,7 @@ bool Engine::Impl::load_experts(std::string& err) {
     {
         ring_ptr.clear();
         for (int i = 0; i < kStreamSlots; ++i) ring_ptr.push_back(staging + (size_t) i * blob);
-        CK(cudaMalloc((void**) &slot_tab, kRingMax * sizeof(void*)));
+        CK(cudaMalloc((void**) &slot_tab, kStreamSlots * sizeof(void*)));
         allocs.push_back((void*) slot_tab);
         CK(cudaMemcpy((void*) slot_tab, ring_ptr.data(), kStreamSlots * sizeof(void*), cudaMemcpyHostToDevice));
         for (cudaEvent_t& ev : s_copied) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
@@ -1970,19 +1965,16 @@ bool Engine::Impl::load_experts(std::string& err) {
                 --k;
                 if (slot_bytes - slot_off[(size_t) k] >= part_ws) {
                     n_slots_base = k;
-                    part_hole_off = slot_off[(size_t) k];
-                    part_hole_bytes = slot_bytes - part_hole_off;
                     break;
                 }
             }
         } else {
             n_slots_base = 0;
-            part_hole_off = 0;
-            part_hole_bytes = slots_alloc = part_ws;
+            slots_alloc = part_ws;
         }
     }
+    slots_alloc_bytes = slots_alloc;
     if (slots_alloc > 0) CK(cudaMalloc(&slots, slots_alloc));
-    lend_n = part_ws > 0 && n_slots_base > 0 ? std::min(kLendMax, n_slots_base / 4) : 0;
 
     tab_host.assign(total_exp, nullptr);
     resident.assign(total_exp, 0);
@@ -1990,6 +1982,7 @@ bool Engine::Impl::load_experts(std::string& err) {
     exp_in_slot.assign(n_slots, -1);
     block_res_cnt.assign((size_t) n_eblocks, 0);
     ema_heat.assign(total_exp, 0.f);
+    promoted_at.assign(total_exp, -1000000);
     // Keep adaptive cache enabled when not all experts fit in VRAM.
     adapt_on = opt.adapt_every != 0 && n_slots > 0 && n_slots < (int) total_exp;
 
@@ -2772,8 +2765,8 @@ bool Engine::Impl::place_host_experts(const core::FileRange& erange, const std::
     std::vector<int> chosen = arena_plan.ids;
     size_t arena_used = arena_plan.total;
     // Keep a RAM copy of the experts that share the tail with prompt parts (the part workspace evicts and later
-    // restores them) and of the baseline tail slots a prompt lends, so neither path falls back to the file.
-    const int keep_from = std::max(0, n_slots_base - lend_n);
+    // restores them), so the eviction/restore path never falls back to the file.
+    const int keep_from = n_slots_base;
     if (keep_from < n_slots) {
         for (int sl = keep_from; sl < n_slots; ++sl) {
             const int id = exp_in_slot[(size_t) sl];
@@ -2851,6 +2844,7 @@ void Engine::Impl::commit_adapt_if_ready(bool wait) {
             slot_of_exp[(size_t) ps.hot_id] = ps.cold_slot;
             exp_in_slot[(size_t) ps.cold_slot] = ps.hot_id;
             tab_host[(size_t) ps.hot_id] = dst;
+            promoted_at[(size_t) ps.hot_id] = decode_steps;
             ++block_res_cnt[(size_t) (ps.hot_id / kExperts)];
         }
         adapt_inflight = false;
@@ -2911,16 +2905,21 @@ void Engine::Impl::adapt_vram_slots(bool warmup) {
         const int eb = (int) (id / kExperts);
         const float h_val = ema_heat[id];
         if (eb == mtp_eb) {
-            if (resident[id]) mtp_colds.push_back({h_val, (int) id});
-            else if (h_val > kAdaptMtpMinHot && (!arena_mode || arena_slot[id] >= 0) &&
-                     ((size_t) id >= part_evicted_mask.size() || !part_evicted_mask[id]))
-                mtp_hots.push_back({h_val, (int) id});
+            if (!resident[id]) {
+                if (h_val > kAdaptMtpMinHot && (!arena_mode || arena_slot[id] >= 0) &&
+                    ((size_t) id >= part_evicted_mask.size() || !part_evicted_mask[id]))
+                    mtp_hots.push_back({h_val, (int) id});
+            } else if (decode_steps - promoted_at[id] >= kAdaptDwellSteps) {
+                mtp_colds.push_back({h_val, (int) id});
+            }
             continue;
         }
-        if (resident[id]) colds.push_back({h_val, (int) id});
-        else if (h_val > kAdaptMinHot && (!arena_mode || arena_slot[id] >= 0) &&
-                 ((size_t) id >= part_evicted_mask.size() || !part_evicted_mask[id]))
+        if (resident[id]) {
+            if (decode_steps - promoted_at[id] >= kAdaptDwellSteps) colds.push_back({h_val, (int) id});
+        } else if (h_val > kAdaptMinHot && (!arena_mode || arena_slot[id] >= 0) &&
+                   ((size_t) id >= part_evicted_mask.size() || !part_evicted_mask[id])) {
             hots.push_back({h_val, (int) id});
+        }
     }
     const bool have_trunk = !hots.empty() && !colds.empty();
     const bool have_mtp = !mtp_hots.empty() && !mtp_colds.empty();
@@ -2958,7 +2957,7 @@ void Engine::Impl::adapt_vram_slots(bool warmup) {
             if (arena_mode && arena_slot[(size_t) cid] < 0) {
                 const int ah = arena_slot[(size_t) hid];
                 if (ah < 0 || arena_cap_of(ah) < block_size_of(cid)) continue;
-                if (sl >= n_slots_base - lend_n) continue;
+                if (sl >= n_slots_base) continue;
             }
             swaps.push_back({hid, cid, sl});
         }
@@ -2983,7 +2982,7 @@ void Engine::Impl::adapt_vram_slots(bool warmup) {
             const int sl = slot_of_exp[(size_t) cid];
             if (sl < 0 || slot_cap_of(sl) < hsz) continue;
             if (arena_mode && arena_slot[(size_t) cid] < 0) {
-                if (ah < 0 || arena_cap_of(ah) < block_size_of(cid) || sl >= n_slots_base - lend_n) continue;
+                if (ah < 0 || arena_cap_of(ah) < block_size_of(cid) || sl >= n_slots_base) continue;
             }
             if (cl == hl || sim_cnt[cl] > min_per_block) {
                 picked = ci;
@@ -3858,18 +3857,10 @@ bool Engine::Impl::run(const int32_t* tokens, int n, int64_t pos, bool record, i
 
 // ------------------------------------------------------------------------------------------------ prompt parts
 
-bool Engine::Impl::alloc_part(std::string& err) {
-    if (part_cap > 0) return true;
-    if (part_plan_cap < kPartMin || part_hole_bytes == 0) return false;
-    const int cap = part_plan_cap;
-    const size_t R = (size_t) cap, TK = R * g.top_k;
-    const PartLayout play = part_layout(R, (size_t) g.hidden, (size_t) g.latent, (size_t) ed.ffn, g.streams, g.top_k,
-                                        native_iq);
-    if (play.total > part_hole_bytes) {
-        err = "prompt-part workspace does not fit the reserved slot tail";
-        return false;
-    }
-    streamer.D = this;
+bool Engine::Impl::ensure_part_host(std::string& err) {
+    if (part_host_ready) return true;
+    if (part_plan_cap < kPartMin) return false;
+    const size_t R = (size_t) part_plan_cap, TK = R * g.top_k;
     const size_t groups_cap = TK / kExpertGroupRowsW + 2 * kExperts;
     const size_t host_mark = host_allocs.size();
     bool ok = true;
@@ -3915,8 +3906,33 @@ bool Engine::Impl::alloc_part(std::string& err) {
         p_groups_cap = 0;
         return false;
     }
-    // The device workspace aliases the slot arena's tail; evicting the slots that live there frees it for a prompt.
-    uint8_t* base = static_cast<uint8_t*>(slots) + part_hole_off;
+    p_groups_cap = groups_cap;
+    streamer.D = this;
+    part_host_ready = true;
+    return true;
+}
+
+// Map the device part workspace into the free tail of the slot arena, evicting only the slots it overlaps. The layout is
+// sized to the prompt part actually running, so a short prompt does not displace the whole planned tail.
+bool Engine::Impl::configure_part(int rows, std::string& err) {
+    if (rows < 1) return false;
+    int cap = (rows + kChunk - 1) / kChunk * kChunk;
+    if (cap > part_plan_cap) cap = part_plan_cap;
+    if (!ensure_part_host(err)) return false;
+    if (part_hole_evicted) {
+        if (part_cap >= cap) return true;
+        if (!restore_part_slots(err)) return false;
+    }
+    const PartLayout play = part_layout((size_t) cap, (size_t) g.hidden, (size_t) g.latent, (size_t) ed.ffn, g.streams,
+                                        g.top_k, native_iq);
+    const int base_slot = part_workspace_base(n_slots, slot_bytes, slots_alloc_bytes, slot_off, play.total);
+    if (base_slot < 0) {
+        err = "prompt-part workspace does not fit the reserved slot tail";
+        return false;
+    }
+    const size_t tail_off = base_slot == n_slots ? slot_bytes : slot_off[(size_t) base_slot];
+    if (!evict_part_slots_from(base_slot, err)) return false;
+    uint8_t* base = static_cast<uint8_t*>(slots) + tail_off;
     p_S = reinterpret_cast<uint16_t*>(base + play.S);
     p_xn = reinterpret_cast<float*>(base + play.xn);
     p_ush = reinterpret_cast<float*>(base + play.ush);
@@ -3933,27 +3949,20 @@ bool Engine::Impl::alloc_part(std::string& err) {
     p_ids = reinterpret_cast<int32_t*>(base + play.ids);
     p_h = native_iq ? nullptr : reinterpret_cast<uint16_t*>(base + play.h);
     p_seq_d = reinterpret_cast<uint32_t*>(base + play.seq);
-    // The device workspace aliases the slot arena's tail; evicting the slots that live there frees it for a prompt.
-    if (!evict_part_slots(err)) {
-        for (size_t i = host_allocs.size(); i > host_mark; --i) cudaFreeHost(host_allocs[i - 1]);
-        host_allocs.resize(host_mark);
-        p_rw_h = nullptr; p_gpu_mask_h = nullptr; p_cpu_tok_h = nullptr; p_cpu_map_h = nullptr;
-        p_lat_h = nullptr; p_cpu_out_h = nullptr; p_ids_h = nullptr; p_ids_hd = nullptr;
-        p_flag_h = nullptr; p_flag_hd = nullptr; p_groups = nullptr; p_groups_h = nullptr;
-        p_S = nullptr; p_xn = nullptr; p_ush = nullptr; p_lat = nullptr; p_lat16 = nullptr; p_act_q8 = nullptr;
-        p_rw = nullptr; p_y = nullptr; p_gpu_mask = nullptr; p_cpu_rows_d = nullptr; p_cpu_tok_d = nullptr;
-        p_cpu_map_d = nullptr; p_extra = nullptr; p_ids = nullptr; p_h = nullptr; p_seq_d = nullptr;
-        p_groups_cap = 0;
-        part_evicted.clear();
-        return false;
-    }
-    p_groups_cap = groups_cap;
     part_cap = cap;
     return true;
 }
 
-bool Engine::Impl::evict_part_slots(std::string& err) {
-    if (part_hole_evicted || n_slots_base >= n_slots) return true;
+bool Engine::Impl::evict_part_slots_from(int first_slot, std::string& err) {
+    if (first_slot < 0) first_slot = 0;
+    if (first_slot >= n_slots) {
+        p_seq = 0;
+        if (p_flag_h) *p_flag_h = 0;
+        if (p_seq_d) CK(cudaMemsetAsync(p_seq_d, 0, sizeof(uint32_t), st));
+        part_hole_base_slot = first_slot;
+        part_hole_evicted = true;
+        return true;
+    }
     try {
         commit_adapt_if_ready(/*wait=*/true);
     } catch (const std::exception& e) {
@@ -3962,19 +3971,21 @@ bool Engine::Impl::evict_part_slots(std::string& err) {
     }
     CK(cudaStreamSynchronize(st));
     CK(cudaStreamSynchronize(copy_st));
-    part_evicted.clear();
-    for (int sl = n_slots_base; sl < n_slots; ++sl) {
+    // Check every newly evicted occupant has a host copy before changing any state.
+    for (int sl = first_slot; sl < n_slots; ++sl) {
         const int id = exp_in_slot[(size_t) sl];
         if (id < 0) continue;
         if (!exp_src[(size_t) id]) {
             err = "prompt parts: a tail expert has no host copy";
             return false;
         }
-        part_evicted.push_back({sl, id});
     }
     const size_t total_exp = (size_t) n_eblocks * kExperts;
     if (part_evicted_mask.size() < total_exp) part_evicted_mask.assign(total_exp, 0);
-    for (const auto& [sl, id] : part_evicted) {
+    for (int sl = first_slot; sl < n_slots; ++sl) {
+        const int id = exp_in_slot[(size_t) sl];
+        if (id < 0) continue;
+        part_evicted.push_back({sl, id});
         resident[(size_t) id] = 0;
         slot_of_exp[(size_t) id] = -1;
         exp_in_slot[(size_t) sl] = -1;
@@ -3982,12 +3993,14 @@ bool Engine::Impl::evict_part_slots(std::string& err) {
         part_evicted_mask[(size_t) id] = 1;
         --block_res_cnt[(size_t) (id / kExperts)];
     }
+    std::sort(part_evicted.begin(), part_evicted.end());
     std::memcpy(tab_host_pin, tab_host.data(), total_exp * sizeof(void*));
     CK(cudaMemcpyAsync((void*) dev_tabs, tab_host_pin, total_exp * sizeof(void*), cudaMemcpyHostToDevice, st));
     CK(cudaStreamSynchronize(st));
     p_seq = 0;
     if (p_flag_h) *p_flag_h = 0;
     if (p_seq_d) CK(cudaMemsetAsync(p_seq_d, 0, sizeof(uint32_t), st));
+    part_hole_base_slot = first_slot;
     part_hole_evicted = true;
     return true;
 }
@@ -4028,6 +4041,7 @@ bool Engine::Impl::restore_part_slots(std::string& err) {
         slot_of_exp[(size_t) id] = sl;
         exp_in_slot[(size_t) sl] = id;
         tab_host[(size_t) id] = dst;
+        promoted_at[(size_t) id] = decode_steps;
         if (part_evicted_mask.size() > (size_t) id) part_evicted_mask[(size_t) id] = 0;
         ++block_res_cnt[(size_t) (id / kExperts)];
     }
@@ -4037,186 +4051,9 @@ bool Engine::Impl::restore_part_slots(std::string& err) {
     CK(cudaStreamSynchronize(st));
     part_evicted.clear();
     part_hole_evicted = false;
+    part_hole_base_slot = -1;
+    part_cap = 0;
     return true;
-}
-
-// The cache's last lend_n slots join the stream ring for prompts; their experts are streamed meanwhile.
-void Engine::Impl::lend_slots() {
-    if (lent || lend_n <= 0) return;
-    ring_ptr.resize(kStreamSlots);
-    lent_ids.clear();
-    for (int sl = n_slots_base - lend_n; sl < n_slots_base; ++sl) {
-        ring_ptr.push_back(slot_ptr(sl));
-        const int id = exp_in_slot[(size_t) sl];
-        if (id >= 0) {
-            resident[(size_t) id] = 0;
-            lent_ids.push_back(id);
-        }
-    }
-    ring_n = native_iq ? kStreamSlots : (int) ring_ptr.size();
-    CKT(cudaMemcpyAsync((void*) slot_tab, ring_ptr.data(), (size_t) ring_n * sizeof(void*), cudaMemcpyHostToDevice, st));
-    CKT(cudaEventRecord(moe_done_ev, st));   // the copy stream writes the slots only after the work before
-    CKT(cudaStreamWaitEvent(copy_st, moe_done_ev, 0));
-    lent = true;
-}
-
-// Refill lent slots and swap the coldest resident experts using prompt routing heat collected in part_experts.
-void Engine::Impl::restore_lent() {
-    if (!lent) return;
-    CKT(cudaStreamSynchronize(st));
-    CKT(cudaStreamSynchronize(copy_st));
-    const size_t total_exp = (size_t) n_eblocks * kExperts;
-    const int mtp_eb = mtp_on ? mtp.expert_block : -1;
-    int nb = 0;
-    auto upload_slot = [&](int sl, int id) {
-        const int eb = id / kExperts;
-        const size_t sz = block_size_of(id);
-        if (sz > slot_cap_of(sl)) return;
-        uint8_t* dst = slot_ptr(sl);
-        const uint8_t* src = exp_src[(size_t) id];
-        if (!exp_direct[(size_t) id]) {
-            if (nb == kBounceBlobs) {
-                CKT(cudaStreamSynchronize(st));
-                nb = 0;
-            }
-            std::memcpy(dma_bounce_h + (size_t) nb * blob, src, sz);
-            src = dma_bounce_h + (size_t) nb++ * blob;
-        }
-        CKT(cudaMemcpyAsync(dst, src, sz, cudaMemcpyHostToDevice, st));
-        resident[(size_t) id] = 1;
-        slot_of_exp[(size_t) id] = sl;
-        exp_in_slot[(size_t) sl] = id;
-        tab_host[(size_t) id] = dst;
-        ++block_res_cnt[(size_t) eb];
-    };
-
-    // Detach original lent_ids cleanly so we can refill the tail slots with the hottest non-resident experts.
-    std::vector<int> free_slots;
-    free_slots.reserve(lent_ids.size());
-    for (int id : lent_ids) {
-        const int sl = slot_of_exp[(size_t) id];
-        if (sl >= 0) {
-            slot_of_exp[(size_t) id] = -1;
-            exp_in_slot[(size_t) sl] = -1;
-            tab_host[(size_t) id] = nullptr;
-            --block_res_cnt[(size_t) (id / kExperts)];
-            free_slots.push_back(sl);
-        }
-    }
-
-    std::vector<std::pair<float, int>> hots;
-    std::vector<std::pair<float, int>> colds;
-    if (adapt_on) {
-        hots.reserve(total_exp);
-        colds.reserve((size_t) n_slots);
-        for (size_t id = 0; id < total_exp; ++id) {
-            const int eb = (int) (id / kExperts);
-            if (eb == mtp_eb) continue;
-            if (resident[id]) colds.push_back({ema_heat[id], (int) id});
-            else if (ema_heat[id] > 0.f && ((size_t) id >= part_evicted_mask.size() || !part_evicted_mask[id]))
-                hots.push_back({ema_heat[id], (int) id});
-        }
-        std::sort(hots.begin(), hots.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        std::sort(colds.begin(), colds.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    }
-
-    size_t hi = 0;
-    size_t fi = 0;
-    for (; fi < free_slots.size() && hi < hots.size(); ++fi, ++hi) {
-        if (block_size_of(hots[hi].second) > slot_cap_of(free_slots[fi])) continue;
-        upload_slot(free_slots[fi], hots[hi].second);
-    }
-    // If prompt heat didn't have enough distinct non-resident hits, put back untouched original lent experts.
-    for (int id : lent_ids) {
-        if (fi >= free_slots.size()) break;
-        if (!resident[(size_t) id] && slot_of_exp[(size_t) id] < 0 &&
-            block_size_of(id) <= slot_cap_of(free_slots[fi])) {
-            upload_slot(free_slots[fi++], id);
-        }
-    }
-
-    // Swap up to kPrefillRefillSwaps coldest resident trunk experts with the prompt's hottest remaining misses.
-    // Under --resident-experts an evicted expert without an arena copy takes the promoted expert's arena slot
-    // (staged through VRAM), so every non-resident expert always has a RAM copy to run on CPU.
-    const bool arena_mode = host_arena_bytes > 0;
-    const bool arena_swap_ok = !arena_mode || host_arena_pinned;
-    std::vector<PendingSwap> swapped_ops;
-    if (adapt_on && arena_swap_ok) {
-        const int min_per_block = std::min(64, n_slots / std::max(1, n_eblocks));
-        int swapped = 0, stage_idx = 0;
-        for (size_t ci = 0; ci < colds.size() && hi < hots.size() && swapped < kPrefillRefillSwaps; ++ci) {
-            const float hv = hots[hi].first;
-            const float cold_v = colds[ci].first;
-            if (hv <= cold_v * 1.15f) break;
-            const int hid = hots[hi].second;
-            const int hl = hid / kExperts;
-            if (arena_mode && arena_slot[(size_t) hid] < 0) {
-                ++hi;
-                continue;
-            }
-            const int cid = colds[ci].second;
-            const int cl = cid / kExperts;
-            if (cl != hl && block_res_cnt[(size_t) cl] <= min_per_block) continue;
-            const int sl = slot_of_exp[(size_t) cid];
-            if (sl < 0) continue;
-            const size_t hsz = block_size_of(hid), csz = block_size_of(cid);
-            if (slot_cap_of(sl) < hsz) continue;
-            if (arena_mode && arena_slot[(size_t) cid] < 0) {
-                if (arena_cap_of(arena_slot[(size_t) hid]) < csz || sl >= n_slots_base - lend_n) continue;
-            }
-            resident[(size_t) cid] = 0;
-            slot_of_exp[(size_t) cid] = -1;
-            tab_host[(size_t) cid] = nullptr;
-            --block_res_cnt[(size_t) cl];
-            if (!arena_mode) {
-                upload_slot(sl, hid);
-            } else {
-                const int ah = arena_slot[(size_t) hid];
-                const int ac = arena_slot[(size_t) cid];
-                uint8_t* dst = slot_ptr(sl);
-                const uint8_t* hot_src = arena_ptr(ah);
-                if (ac >= 0) {
-                    CKT(cudaMemcpyAsync(dst, hot_src, hsz, cudaMemcpyHostToDevice, copy_st));
-                    swapped_ops.push_back({hid, cid, sl, ah, -1, false});
-                } else {
-                    const int stg = stage_idx++ % kStreamSlots;
-                    uint8_t* tmp = staging + (size_t) stg * blob;
-                    CKT(cudaMemcpyAsync(tmp, dst, csz, cudaMemcpyDeviceToDevice, copy_st));
-                    CKT(cudaMemcpyAsync(dst, hot_src, hsz, cudaMemcpyHostToDevice, copy_st));
-                    CKT(cudaMemcpyAsync(arena_ptr(ah), tmp, csz, cudaMemcpyDeviceToHost, copy_st));
-                    swapped_ops.push_back({hid, cid, sl, ah, stg, true});
-                }
-                ++block_res_cnt[(size_t) hl];
-            }
-            ++hi;
-            ++swapped;
-        }
-        if (arena_mode && !swapped_ops.empty()) {
-            CKT(cudaStreamSynchronize(copy_st));
-            for (const PendingSwap& ps : swapped_ops) {
-                uint8_t* dst = slot_ptr(ps.cold_slot);
-                resident[(size_t) ps.hot_id] = 1;
-                slot_of_exp[(size_t) ps.hot_id] = ps.cold_slot;
-                exp_in_slot[(size_t) ps.cold_slot] = ps.hot_id;
-                tab_host[(size_t) ps.hot_id] = dst;
-                if (ps.transfer_arena) {
-                    uint8_t* a = arena_ptr(ps.arena_slot);
-                    exp_src[(size_t) ps.cold_id] = a;
-                    exp_mapped[(size_t) ps.cold_id] = 0;
-                    exp_direct[(size_t) ps.cold_id] = 1;
-                    arena_slot[(size_t) ps.cold_id] = ps.arena_slot;
-                    arena_slot[(size_t) ps.hot_id] = -1;
-                    exp_src[(size_t) ps.hot_id] = nullptr;
-                }
-            }
-        }
-    }
-    std::memcpy(tab_host_pin, tab_host.data(), total_exp * sizeof(void*));
-    CKT(cudaMemcpyAsync((void*) dev_tabs, tab_host_pin, total_exp * sizeof(void*), cudaMemcpyHostToDevice, st));
-    CKT(cudaStreamSynchronize(st));
-    ring_n = kStreamSlots;
-    ring_ptr.resize(kStreamSlots);
-    lent = false;
 }
 
 // A MoE layer's routed experts over the whole part: the resident ones from their slots, then the streamed ones as the
@@ -4337,7 +4174,7 @@ void Engine::Impl::part_experts(BlockW& b, int n) {
         streamer.pinned[(size_t) k1] = exp_direct[id];
         streamer.bytes[(size_t) k1] = block_size_of((int) id);
         streamer.ready[(size_t) k1].store(exp_direct[id], std::memory_order_relaxed);
-        add_groups(e, (int) (k1 % ring_n));
+        add_groups(e, (int) (k1 % kStreamSlots));
         batches.back().j1 = ++k1;
         batches.back().g1 = ng;
     }
@@ -4362,10 +4199,10 @@ void Engine::Impl::part_experts(BlockW& b, int n) {
         const auto ps0 = std::chrono::steady_clock::now();
         const int64_t j_last = bt.j1 - 1;
         streamer.wait_issued(j_last);
-        CKT(cudaStreamWaitEvent(st, s_copied[j_last % ring_n], 0));
+        CKT(cudaStreamWaitEvent(st, s_copied[j_last % kStreamSlots], 0));
         if (pp_on) pp_host_stage_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ps0).count();
         launch(native_iq ? ring_ptr.data() : slot_tab, bt.g0, bt.g1);
-        for (int64_t j = bt.j0; j < bt.j1; ++j) CKT(cudaEventRecord(s_free[j % ring_n], st));
+        for (int64_t j = bt.j0; j < bt.j1; ++j) CKT(cudaEventRecord(s_free[j % kStreamSlots], st));
         streamer.consumed.store(bt.j1, std::memory_order_release);
         (void) cudaStreamQuery(st);
     }
@@ -4393,7 +4230,6 @@ bool Engine::Impl::run_part(const int32_t* tokens, int n, int64_t pos, std::stri
         pp_on = prof_on;
         const auto pr0 = clk::now();
         commit_adapt_if_ready(/*wait=*/true);
-        lend_slots();
         const auto pr1 = clk::now();
 
         auto each = [&](auto&& fn) {
@@ -4574,16 +4410,17 @@ bool Engine::prefill(const int32_t* tokens, int n, int64_t pos, std::string& err
     Impl& D = *d_;
     if (!D.settle(pos, err)) return false;
     const auto t0 = std::chrono::steady_clock::now();
-    if (D.part_plan_cap >= kPartMin && D.part_cap == 0 && !D.part_alloc_failed && n >= kPartMin) {
+    if (D.part_plan_cap >= kPartMin && !D.part_alloc_failed && n >= kPartMin) {
+        const int plan_parts = (n + D.part_plan_cap - 1) / D.part_plan_cap;
+        const int plan_per = (n + plan_parts - 1) / plan_parts;
         std::string perr;
-        if (!D.alloc_part(perr)) {
+        if (!D.configure_part(plan_per, perr)) {
             D.part_alloc_failed = true;
-            D.lend_n = 0;
-            log::warn("mistral5", "prompt parts unavailable: %s; using 320-row chunks", perr.c_str());
+            D.part_cap = 0;
+            log::warn("mistral5", "prompt parts unavailable: %s; using %d-row chunks", perr.c_str(), kChunk);
         }
     }
     if (D.part_cap > 0 && n >= kPartMin) {
-        if (!D.part_hole_evicted && !D.evict_part_slots(err)) return false;
         D.p_seq = 0;
         *D.p_flag_h = 0;
         CK(cudaMemsetAsync(D.p_seq_d, 0, sizeof(uint32_t), D.st));
@@ -4679,7 +4516,6 @@ bool Engine::encode_image(const uint8_t* data, size_t bytes, std::vector<float>&
         return false;
     }
     try {
-        D.restore_lent();
         D.commit_adapt_if_ready(/*wait=*/true);
     } catch (const std::exception& e) {
         err = e.what();
@@ -4694,12 +4530,6 @@ bool Engine::encode_image(const uint8_t* data, size_t bytes, std::vector<float>&
 
 bool Engine::decode(const int32_t* tokens, int n, int64_t pos, std::string& err) {
     Impl& D = *d_;
-    try {
-        D.restore_lent();
-    } catch (const std::exception& e) {
-        err = e.what();
-        return false;
-    }
     if (!D.restore_part_slots(err)) return false;
     if (n < 1 || n > kMaxWindow) {
         err = "mistral5: a decode window holds 1 to " + std::to_string(kMaxWindow) + " rows";
@@ -4896,12 +4726,6 @@ bool Engine::Impl::mtp_catch_up(int32_t next, int64_t pos, bool draft, std::stri
 
 bool Engine::draft_begin(int32_t anchor, int64_t pos, int n, std::string& err) {
     Impl& D = *d_;
-    try {
-        D.restore_lent();
-    } catch (const std::exception& e) {
-        err = e.what();
-        return false;
-    }
     if (!D.restore_part_slots(err)) return false;
     if (!D.mtp_on) {
         err = "mistral5: no drafter active";

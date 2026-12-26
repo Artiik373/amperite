@@ -96,9 +96,9 @@ Window invariance (one pass of `T` tokens equals narrower passes) is checked bit
   bias order when incomplete and interleaved across layers); VRAM slots and RAM arena entries are compact per-expert
   aligned spans (the MTP block keeps its own larger size), and swaps check slot/arena capacity before committing, so
   placement changes can flip a rare greedy tie as the adaptive cache can. Prompt-part device buffers share the slot
-  arena's tail: the tail occupants are evicted to their host copies before a long prompt writes the part buffers and
-  restored with H2D copies (updating `dev_tabs`) before the next decode window, so decode sees the full slot count and
-  graph pointers stay stable.
+  arena's tail: only the suffix the actual part layout overlaps is evicted to its host copies before a long prompt
+  writes the part buffers; those occupants are restored with H2D copies (updating `dev_tabs`) before the next decode
+  window and start with a promotion dwell. Decode sees the full slot count and graph pointers stay stable.
 
 ## Packs from a GGUF
 

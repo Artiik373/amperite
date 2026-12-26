@@ -70,4 +70,15 @@ inline CompactSlots plan_compact_slots(const std::vector<int>& candidates, const
     return p;
 }
 
+/// First slot index a workspace of `need_bytes` evicts from a packed slot arena: the largest base slot whose tail in the
+/// allocation is large enough, `n_slots` when free tail slack holds it, or -1 when it does not fit at all.
+inline int part_workspace_base(int n_slots, size_t slot_bytes, size_t alloc_bytes, const std::vector<size_t>& slot_off,
+                               size_t need_bytes) {
+    for (int cand = n_slots; cand >= 0; --cand) {
+        const size_t start = cand == n_slots ? slot_bytes : slot_off[(size_t) cand];
+        if (start <= alloc_bytes && alloc_bytes - start >= need_bytes) return cand;
+    }
+    return -1;
+}
+
 }  // namespace basalt::models::mistral5

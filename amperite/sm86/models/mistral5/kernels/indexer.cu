@@ -26,7 +26,12 @@ __device__ __forceinline__ float block_max128(float v, float* red) {
 }
 
 __device__ __forceinline__ uint32_t e4m3x2_to_half2_u32(uint16_t pair) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) pair, __NV_E4M3);
+    // Codes are finite (q/k come from clamped e4m3_encode): move exponent and mantissa into FP16 fields, scale by
+    // 2^-8 in the encoding, then multiply by 256 (exact).  The CUDA software conversion is much slower on sm_86.
+    const uint32_t w = pair;
+    const uint32_t u = (w & 0xFFu) | ((w & 0xFF00u) << 8);
+    const uint32_t v = ((u & 0x007F007Fu) << 7) | ((u & 0x00800080u) << 8);
+    const __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&v), __float2half2_rn(256.0f));
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 

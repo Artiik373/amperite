@@ -48,12 +48,23 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
   pairs sequentially, which could fill only the first blocks; with no profile, `plan_expert_order` keeps the bias order
   unchanged.
 - Prompt-part workspace aliasing: no separate 1.25 GiB part allocation at load. `PartLayout` places all device part
-  buffers in the tail of the slot arena; `n_slots_base` marks the tail experts sharing that region. The first long
-  prompt evicts those occupants (retaining host copies, including a RAM arena copy under `--resident-experts` and
-  masking them from prompt refill) and restores them into the same slots before the next decode, updating `dev_tabs`.
-  This lets the tier plan slots with the full free VRAM minus the reserve and gives the slot plan back the tail after
-  every prompt. Part host buffers are allocated on first use; `chunk_rows()` reports the planned part size before
-  allocation and falls back to 320-row chunks if allocation fails.
+  buffers in the tail of the slot arena; `n_slots_base` marks the tail experts sharing that region. A long prompt
+  evicts only the slot suffix the running part's layout overlaps (retaining host copies, including a RAM arena copy
+  under `--resident-experts` and masking them from cache promotion) and restores them into the same slots before the
+  next decode, updating `dev_tabs`. This lets the tier plan slots with the full free VRAM minus the reserve and gives
+  the slot plan back the tail after every prompt. Part host buffers are allocated once on first use at the planned
+  maximum size; `chunk_rows()` reports the planned part size and falls back to 320-row chunks if allocation fails.
+- Prompt-part tail sizing and fixed streamer ring: `configure_part` builds the layout for the current part's rows
+  (rounded to 320) and `part_workspace_base` chooses the largest slot-tail base that holds it, so a short prompt evicts
+  only the tail it needs and a mapped larger layout is reused for smaller parts. Removed prompt cache-slot lending
+  (`lend_slots`/`restore_lent` and the ring extension): streamed experts use the fixed 64-slot staging ring, and
+  `place_host_experts` keeps host copies only for the workspace-tail slots (`n_slots_base`), checking slot capacities
+  before swaps. `mistral5_compact_memory_test` covers `part_workspace_base`; planar and native greedy outputs matched
+  prior runs on short and 8k/20k prompts and post-prefill decode restored the tail cleanly.
+- Adaptive cache dwell and indexer conversion: promoted or restored experts stay resident at least 8 decode windows
+  (`promoted_at`) before becoming cold-swap candidates, damping routing-noise churn. `indexer.cu` converts finite
+  E4M3x2 pairs to FP16x2 with exact bit-field moves and a power-of-two scale instead of the software helper; indexer
+  and attention parity still pass.
 - Native-IQ prompt parts: enabled for `iq_native` packs with the same `PartLayout`-aliased workspace, adding `p_act_q8`
   for the part's q8_1 latent activations. `native_part_groups` batches 32-pair `ExpertGroupW` groups into
   `native_expert_grouped` calls capped at `nat_max_pairs` (3,200), writes compact float rows to `y_ws`, then

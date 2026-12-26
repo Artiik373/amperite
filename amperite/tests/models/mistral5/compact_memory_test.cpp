@@ -60,6 +60,15 @@ int main() {
               "fallback placement interleaves per-layer ranks");
     }
     {
+        // The part workspace evicts only the smallest slot suffix that holds it (or none when the allocation has slack).
+        const std::vector<size_t> off = {0, 1024, 2048, 3072};
+        check(part_workspace_base(4, 4096, 4096, off, 1024) == 3, "small workspace evicts only the last slot");
+        check(part_workspace_base(4, 4096, 4096, off, 1025) == 2, "workspace over one slot evicts two slots");
+        check(part_workspace_base(4, 4096, 4096, off, 4096) == 0, "full workspace evicts every slot");
+        check(part_workspace_base(4, 4096, 4096, off, 4097) == -1, "oversized workspace does not fit");
+        check(part_workspace_base(4, 4096, 4608, off, 512) == 4, "allocation slack holds a task with no eviction");
+    }
+    {
         // The 29 blocks of the native NemoChonk pack (28 MoE blocks, then mtp0). Every block has 512 experts.
         const uint32_t blocks[29] = {
             1499136, 1376256, 1302528, 1597440, 1720320, 1376256, 1818624, 1916928, 1720320, 1818624,
