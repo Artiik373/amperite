@@ -61,10 +61,17 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
   `place_host_experts` keeps host copies only for the workspace-tail slots (`n_slots_base`), checking slot capacities
   before swaps. `mistral5_compact_memory_test` covers `part_workspace_base`; planar and native greedy outputs matched
   prior runs on short and 8k/20k prompts and post-prefill decode restored the tail cleanly.
-- Adaptive cache dwell and indexer conversion: promoted or restored experts stay resident at least 8 decode windows
-  (`promoted_at`) before becoming cold-swap candidates, damping routing-noise churn. `indexer.cu` converts finite
-  E4M3x2 pairs to FP16x2 with exact bit-field moves and a power-of-two scale instead of the software helper; indexer
-  and attention parity still pass.
+- Adaptive cache dwell, prompt refill and indexer select: promoted or restored experts stay resident at least 8 decode
+  windows (`promoted_at`) before becoming cold-swap candidates, damping routing-noise churn. Prompt-part heat queues up
+  to 256 cold->hot swaps at the first decode/draft entry after the prompt (ratio 1.15) asynchronously; on an 8k prompt
+  development profile average CPU jobs/window over the next 14 windows fell `206.6 -> 132.8` and `cpu_w` `15.8 -> 9.8 ms`.
+  `index_topk` compacts the radix prefix bucket (up to 8192 keys) into shared memory once its high bytes select the
+  bucket, uses warp-scan counts with four positions/thread and skips full-array passes when ties are absent; standalone
+  A/B of the select kernel on varied logits measured `179 -> 71 us` at ctx 32768 and `794 -> 208 us` at 131072 T=1
+  (tied-logit fallback stays within ~1.05x faster). `kernels_parity` now checks tied top-2048 identity and varied
+  exactness at ctx 32768. `cpu_experts.cpp` shares activation vectors across two rows and two tokens in the `NT=2`
+  dot; parity passes and the 24-blob bandwidth bench remains ~44 GB/s. `mistral5_compact_memory_test` also covers
+  `part_workspace_base`.
 - Native-IQ prompt parts: enabled for `iq_native` packs with the same `PartLayout`-aliased workspace, adding `p_act_q8`
   for the part's q8_1 latent activations. `native_part_groups` batches 32-pair `ExpertGroupW` groups into
   `native_expert_grouped` calls capped at `nat_max_pairs` (3,200), writes compact float rows to `y_ws`, then

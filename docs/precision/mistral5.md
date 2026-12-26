@@ -26,7 +26,11 @@ native-IQ packs, IQ/Q8_0/BF16 dense slices stay raw (including mixed Q8_0+BF16 j
   match the fp32-stored values bit for bit (`kernels_parity.cpp` checks the stream path).
 - GDP state is fp32 `[24][64][128]`; the recurrence sums in fp32, the CPU reference in double.
 - Indexer: `q` and `k` are quantised to E4M3 with a power-of-two scale, then scored via exact E4M3->FP16 conversion on
-  FP16 Tensor Cores (`mma.m16n8k16`, fp32 accumulation).
+  FP16 Tensor Cores (`mma.m16n8k16`, fp32 accumulation). The conversion moves finite E4M3 sign/exponent/mantissa bits into
+  FP16 fields and scales by 2^8, which is exact for every finite code (no software helper). Selection compacts the
+  chosen radix prefix bucket into shared memory (up to 8192 keys) once its high bytes fix the threshold bucket, then
+  outputs keys above the threshold plus the first equal keys by position; ties and ascending output order match the
+  full-array radix select.
 - Sparse MQA: `Q*K^T` uses BF16 Tensor Cores (`mma.m16n8k16`, fp32 accumulation) and `P*V` accumulates in full fp32.
 - KV cache: `bf16` (default) keeps K and V rounded to bf16. `int8` rounds each value to bf16, then stores
   `clamp(rint(x / s), -127, 127)` with `s = fp16(amax / 127)` per 64 channels. The attention kernel widens the K codes
@@ -98,7 +102,9 @@ Window invariance (one pass of `T` tokens equals narrower passes) is checked bit
   placement changes can flip a rare greedy tie as the adaptive cache can. Prompt-part device buffers share the slot
   arena's tail: only the suffix the actual part layout overlaps is evicted to its host copies before a long prompt
   writes the part buffers; those occupants are restored with H2D copies (updating `dev_tabs`) before the next decode
-  window and start with a promotion dwell. Decode sees the full slot count and graph pointers stay stable.
+  window and start with a promotion dwell. Prompt heat keeps the same EMA and queues up to 256 cold->hot swaps on the
+  first decode/draft entry after a part (ratio 1.15, published asynchronously as the copies finish). Decode sees the
+  full slot count and graph pointers stay stable; placement changes can flip a rare greedy tie as before.
 
 ## Packs from a GGUF
 

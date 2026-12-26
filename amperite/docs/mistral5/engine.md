@@ -56,12 +56,14 @@ the fused contiguous output. At `n > 1`, native mixed segments run per joined pa
 - **Adaptive VRAM cache**: tracks host EMA pick counts and promotes hot offloaded experts into coldest VRAM slots after
   warm-up (warm-up: up to 24 swaps per decode window for the first 64 steps; steady: up to 16 swaps per window unless
   `--adapt-every N` sets the interval). Promoted and restored experts stay resident at least 8 decode windows before
-  they are cold-swap candidates, which damps routing-noise churn. The MTP block gets its own intra-block swap budget
-  first (8 warm-up / 4 steady) so the drafter's hot experts are promoted even when trunk swaps fill the round.
-  `--adapt-decay F` scales the counts. A promoted expert is published when its H2D finishes; evicted experts are copied
-  GPU-to-host through a staging VRAM slot asynchronously, so every non-resident expert stays RAM-backed and tail slots
-  overlapped by a prompt workspace never fall back to the file. `--expert-profile` / `--expert-profile-save` seed and
-  export rankings.
+  they are cold-swap candidates, which damps routing-noise churn. Prompt parts accumulate heat into the same EMA; the
+  first decode or draft entry after a prompt queues up to 256 additional cold->hot swaps ranked by prompt heat (1.15
+  heat ratio, no absolute threshold) and publishes them as the copies finish. The MTP block gets its own intra-block
+  swap budget first (8 warm-up / 4 steady) so the drafter's hot experts are promoted even when trunk swaps fill the
+  round. `--adapt-decay F` scales the counts. A promoted expert is published when its H2D finishes; evicted experts are
+  copied GPU-to-host through a staging VRAM slot asynchronously, so every non-resident expert stays RAM-backed and tail
+  slots overlapped by a prompt workspace never fall back to the file. `--expert-profile` / `--expert-profile-save` seed
+  and export rankings.
 - **`--resident-experts`**: the VRAM slots fill from the file first; the host RAM cache then takes individual
   expert blobs at their exact compact sizes up to the RAM budget, including the prompt-workspace tail copies so neither
   prompt eviction nor a cache miss falls back to the file mapping. The rest is read through a file mapping the RAM

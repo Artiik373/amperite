@@ -74,6 +74,7 @@ constexpr float kAdaptColdRatio = 1.5f; ///< hot heat must exceed this times the
 constexpr float kAdaptColdBias = 0.8f;  ///< plus this absolute margin
 constexpr float kAdaptMtpMinHot = 0.6f; ///< MTP draft gets one call per window, so its heat grows slower
 constexpr int kAdaptDwellSteps = 8;     ///< promoted experts stay resident at least this many decode windows
+constexpr int kPromptRefillSwaps = 256; ///< max cold->hot swaps queued once after a prompt part
 constexpr int kBounceBlobs = 64;        ///< pinned bounce slots (>= max(2 * kStageHalf, kAdaptWarmupSwaps))
 constexpr int kPartAuto = 16384;        ///< rows of one prompt part with --prefill auto (fits 16K prompts in 1 part)
 constexpr int kPartMin = 512;           ///< shorter prompts take the per-chunk path
@@ -463,6 +464,7 @@ struct Engine::Impl {
     std::vector<int> promoted_at;         // [blocks][512] decode step an expert was promoted/restored
     int decode_steps = 0;
     bool adapt_on = true;
+    bool prompt_refill_pending = false;
     std::vector<std::pair<int32_t, int32_t>> prior;
 
     // Prompt parts: the trunk runs a part in kChunk sub-chunks, the routed experts run once per layer over the whole part.
@@ -842,7 +844,8 @@ struct Engine::Impl {
     void build_decode_graphs(int n, bool record);
     void build_mtp_graphs(int n, bool from_dh);
     void commit_adapt_if_ready(bool wait);
-    void adapt_vram_slots(bool warmup);
+    void adapt_vram_slots(bool warmup, bool prompt_refill = false);
+    bool consume_prompt_refill(std::string& err);
     bool copy_host_block(const core::FileRange& erange, int e, uint64_t file_off, size_t bytes, std::string& err);
     bool place_host_experts(const core::FileRange& erange, const std::vector<int>& order, std::string& err);
     void save_profile();
@@ -2886,14 +2889,15 @@ void Engine::Impl::commit_adapt_if_ready(bool wait) {
     }
 }
 
-void Engine::Impl::adapt_vram_slots(bool warmup) {
+void Engine::Impl::adapt_vram_slots(bool warmup, bool prompt_refill) {
     if (!adapt_on || n_slots <= 0) return;
     commit_adapt_if_ready(/*wait=*/false);
     if (adapt_inflight || adapt_d2h_inflight) return;
     const bool arena_mode = host_arena_bytes > 0;
     if (arena_mode && !host_arena_pinned) return;
     const float decay = opt.adapt_decay >= 0.f ? opt.adapt_decay : kAdaptDecay;
-    for (float& hv : ema_heat) hv *= decay;
+    if (!prompt_refill)
+        for (float& hv : ema_heat) hv *= decay;
 
     const int mtp_eb = mtp_on ? mtp.expert_block : -1;
     const int min_per_block = std::min(64, n_slots / std::max(1, n_eblocks));
@@ -2905,27 +2909,31 @@ void Engine::Impl::adapt_vram_slots(bool warmup) {
         const int eb = (int) (id / kExperts);
         const float h_val = ema_heat[id];
         if (eb == mtp_eb) {
-            if (!resident[id]) {
-                if (h_val > kAdaptMtpMinHot && (!arena_mode || arena_slot[id] >= 0) &&
-                    ((size_t) id >= part_evicted_mask.size() || !part_evicted_mask[id]))
-                    mtp_hots.push_back({h_val, (int) id});
-            } else if (decode_steps - promoted_at[id] >= kAdaptDwellSteps) {
-                mtp_colds.push_back({h_val, (int) id});
+            if (!prompt_refill) {
+                if (!resident[id]) {
+                    if (h_val > kAdaptMtpMinHot && (!arena_mode || arena_slot[id] >= 0) &&
+                        ((size_t) id >= part_evicted_mask.size() || !part_evicted_mask[id]))
+                        mtp_hots.push_back({h_val, (int) id});
+                } else if (decode_steps - promoted_at[id] >= kAdaptDwellSteps) {
+                    mtp_colds.push_back({h_val, (int) id});
+                }
             }
             continue;
         }
+        const float min_hot = prompt_refill ? 0.f : kAdaptMinHot;
         if (resident[id]) {
             if (decode_steps - promoted_at[id] >= kAdaptDwellSteps) colds.push_back({h_val, (int) id});
-        } else if (h_val > kAdaptMinHot && (!arena_mode || arena_slot[id] >= 0) &&
+        } else if (h_val > min_hot && (!arena_mode || arena_slot[id] >= 0) &&
                    ((size_t) id >= part_evicted_mask.size() || !part_evicted_mask[id])) {
             hots.push_back({h_val, (int) id});
         }
     }
     const bool have_trunk = !hots.empty() && !colds.empty();
-    const bool have_mtp = !mtp_hots.empty() && !mtp_colds.empty();
+    const bool have_mtp = !prompt_refill && !mtp_hots.empty() && !mtp_colds.empty();
     if (!have_trunk && !have_mtp) return;
 
-    const int cap = std::min(warmup ? kAdaptWarmupSwaps : kAdaptSteadySwaps, kBounceBlobs);
+    const int cap = prompt_refill ? (arena_mode ? kPromptRefillSwaps : kBounceBlobs)
+                                  : std::min(warmup ? kAdaptWarmupSwaps : kAdaptSteadySwaps, kBounceBlobs);
     const int k_hot = have_trunk ? std::min<int>((int) hots.size(), cap * 4) : 0;
     const int k_cold = have_trunk ? std::min<int>((int) colds.size(), cap * 8) : 0;
     if (have_trunk) {
@@ -2963,6 +2971,8 @@ void Engine::Impl::adapt_vram_slots(bool warmup) {
         }
     }
     const size_t n_mtp_swaps = swaps.size();
+    const float cold_ratio = prompt_refill ? 1.15f : kAdaptColdRatio;
+    const float cold_bias = prompt_refill ? 0.f : kAdaptColdBias;
     std::vector<int> sim_cnt = block_res_cnt;
     std::vector<uint8_t> cold_used((size_t) k_cold, 0);
     int c_hint = 0;
@@ -2976,7 +2986,7 @@ void Engine::Impl::adapt_vram_slots(bool warmup) {
         for (int ci = c_hint; ci < k_cold; ++ci) {
             if (cold_used[ci]) continue;
             const float cold_v = colds[ci].first;
-            if (hv <= cold_v * kAdaptColdRatio + kAdaptColdBias) break;
+            if (hv <= cold_v * cold_ratio + cold_bias) break;
             const int cid = colds[ci].second;
             const int cl = cid / kExperts;
             const int sl = slot_of_exp[(size_t) cid];
@@ -3067,6 +3077,21 @@ void Engine::Impl::adapt_vram_slots(bool warmup) {
     CKT(cudaEventRecord(adapt_done_ev, copy_st));
     (void) cudaStreamQuery(copy_st);
     adapt_inflight = true;
+}
+
+bool Engine::Impl::consume_prompt_refill(std::string& err) {
+    if (!prompt_refill_pending) return true;
+    prompt_refill_pending = false;
+    if (!adapt_on || n_slots <= 0) return true;
+    try {
+        commit_adapt_if_ready(/*wait=*/true);
+        CKT(cudaEventRecord(moe_done_ev, st));
+        adapt_vram_slots(/*warmup=*/false, /*prompt_refill=*/true);
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    return true;
 }
 
 bool Engine::Impl::native_expert_launch(int eb, const ExpertGroup* groups, int ng, const uint8_t* const* ptrs,
@@ -4348,6 +4373,7 @@ bool Engine::Impl::run_part(const int32_t* tokens, int n, int64_t pos, std::stri
             pp_chunks += 1;
             pp_tokens += n;
         }
+        if (adapt_on) prompt_refill_pending = true;
         pp_on = false;
     } catch (const std::exception& e) {
         streamer.finish();
@@ -4531,6 +4557,7 @@ bool Engine::encode_image(const uint8_t* data, size_t bytes, std::vector<float>&
 bool Engine::decode(const int32_t* tokens, int n, int64_t pos, std::string& err) {
     Impl& D = *d_;
     if (!D.restore_part_slots(err)) return false;
+    if (!D.consume_prompt_refill(err)) return false;
     if (n < 1 || n > kMaxWindow) {
         err = "mistral5: a decode window holds 1 to " + std::to_string(kMaxWindow) + " rows";
         return false;
@@ -4727,6 +4754,7 @@ bool Engine::Impl::mtp_catch_up(int32_t next, int64_t pos, bool draft, std::stri
 bool Engine::draft_begin(int32_t anchor, int64_t pos, int n, std::string& err) {
     Impl& D = *d_;
     if (!D.restore_part_slots(err)) return false;
+    if (!D.consume_prompt_refill(err)) return false;
     if (!D.mtp_on) {
         err = "mistral5: no drafter active";
         return false;
