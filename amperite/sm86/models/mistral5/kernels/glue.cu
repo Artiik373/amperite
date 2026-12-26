@@ -254,6 +254,86 @@ pick_d2h_signal_kernel(const int32_t* __restrict__ pick, int32_t* __restrict__ h
 }  // namespace
 
 __global__ void __launch_bounds__(256)
+gather_rows_bytes_kernel(const uint8_t* __restrict__ src, size_t src_stride, const int32_t* __restrict__ ids,
+                         uint8_t* __restrict__ dst, size_t row_bytes) {
+    const int r = blockIdx.x;
+    const uint8_t* s = src + (size_t) ids[r] * src_stride;
+    uint8_t* d = dst + (size_t) r * row_bytes;
+    if ((row_bytes & 3u) == 0 && (src_stride & 3u) == 0 && (reinterpret_cast<uintptr_t>(s) & 3u) == 0 &&
+        (reinterpret_cast<uintptr_t>(d) & 3u) == 0) {
+        const size_t n4 = row_bytes >> 2;
+        const uint32_t* s4 = reinterpret_cast<const uint32_t*>(s);
+        uint32_t* d4 = reinterpret_cast<uint32_t*>(d);
+        for (size_t i = threadIdx.x; i < n4; i += blockDim.x) d4[i] = s4[i];
+        return;
+    }
+    for (size_t i = threadIdx.x; i < row_bytes; i += blockDim.x) d[i] = s[i];
+}
+
+__global__ void __launch_bounds__(1024)
+pick_prob_map_signal_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ map,
+                            int32_t* __restrict__ h_pick, float* __restrict__ h_prob, uint32_t* __restrict__ h_flag,
+                            uint32_t* __restrict__ d_seq) {
+    __shared__ float best_val[32];
+    __shared__ int best_idx[32];
+    __shared__ float part[32];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    float bv = -__int_as_float(0x7f800000);
+    int bi = 0x7fffffff;
+    for (int i = tid; i < n_vocab; i += blockDim.x) {
+        const float v = logits[i];
+        if (v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (lane == 0) {
+        best_val[warp] = bv;
+        best_idx[warp] = bi;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float v = -__int_as_float(0x7f800000);
+        int idx = 0x7fffffff;
+        for (int w = 0; w < 32; ++w)
+            if (best_val[w] > v || (best_val[w] == v && best_idx[w] < idx)) {
+                v = best_val[w];
+                idx = best_idx[w];
+            }
+        best_val[0] = v;
+        best_idx[0] = idx;
+    }
+    __syncthreads();
+    const float m = best_val[0];
+    const int pick = best_idx[0];
+    float s = 0.f;
+    for (int i = tid; i < n_vocab; i += blockDim.x) s += __expf(logits[i] - m);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane == 0) part[warp] = s;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.f;
+        for (int w = 0; w < 32; ++w) tot += part[w];
+        h_pick[0] = map ? map[pick] : pick;
+        h_prob[0] = tot > 0.f ? 1.f / tot : 0.f;
+        __threadfence_system();
+        const uint32_t next = *d_seq + 1u;
+        *d_seq = next;
+        *reinterpret_cast<volatile uint32_t*>(h_flag) = next;
+    }
+}
+
+__global__ void __launch_bounds__(256)
 gather_rows_flat_kernel(const float* __restrict__ src, const int32_t* __restrict__ ids, float* __restrict__ dst,
                         int width) {
     const int r = blockIdx.x;
@@ -334,6 +414,21 @@ void pick_prob_d2h_signal(const float* logits, int n_vocab, const int32_t* pick,
     pick_prob_signal_kernel<<<1, 1024, 0, as_stream(stream)>>>(logits, n_vocab, pick, h_pick_dev, h_prob_dev, h_flag_dev,
                                                               d_seq);
     finish("pick_prob_d2h_signal", stream);
+}
+
+void pick_prob_map_d2h_signal(const float* logits, int n_vocab, const int32_t* map, int32_t* h_pick_dev, float* h_prob_dev,
+                              uint32_t* h_flag_dev, uint32_t* d_seq, void* stream) {
+    pick_prob_map_signal_kernel<<<1, 1024, 0, as_stream(stream)>>>(logits, n_vocab, map, h_pick_dev, h_prob_dev, h_flag_dev,
+                                                                  d_seq);
+    finish("pick_prob_map_d2h_signal", stream);
+}
+
+void gather_rows_bytes(const void* src, size_t src_stride, const int32_t* ids, void* dst, int n_rows, size_t row_bytes,
+                       void* stream) {
+    if (n_rows <= 0 || row_bytes == 0) return;
+    gather_rows_bytes_kernel<<<n_rows, kThreads, 0, as_stream(stream)>>>(
+        static_cast<const uint8_t*>(src), src_stride, ids, static_cast<uint8_t*>(dst), row_bytes);
+    finish("gather_rows_bytes", stream);
 }
 
 void pick_d2h_signal(const int32_t* pick, int32_t* h_pick_dev, uint32_t* h_flag_dev, uint32_t* d_seq, void* stream) {

@@ -34,6 +34,7 @@ struct FlagStore {
     float adapt_decay = -1.f;
     bool resident_experts = false;
     int prefill_rows = 0;
+    std::string draft_vocab;
 };
 FlagStore& flag_store() {
     static FlagStore s;
@@ -295,6 +296,7 @@ public:
         if (req.vram_reserve_mib > 0) opts.vram_reserve = (size_t) req.vram_reserve_mib << 20;
         opts.profile = req.expert_profile;
         opts.profile_save = req.expert_profile_save;
+        opts.draft_vocab = flag_store().draft_vocab;
         opts.spec = req.spec;
         if (req.pool_workers > 0 || req.pool_affinity_given)
             opts.pool_workers = bk::cpu::start_pool_workers(req.pool_workers, req.pool_affinity_given, req.pool_affinity).workers;
@@ -370,6 +372,7 @@ public:
                     int& code) const override {
         switch (row.id) {
         case model::Flag::expert_profile_save: o.expert_profile_save = value.text; return true;
+        case model::Flag::draft_vocab: flag_store().draft_vocab = value.text; return true;
         case model::Flag::adapt_every: flag_store().adapt_every = (int) std::max<long long>(0, value.number); return true;
         case model::Flag::resident_experts: flag_store().resident_experts = true; return true;
         case model::Flag::adapt_decay: flag_store().adapt_decay = (float) std::clamp(value.real, 0.0, 1.0); return true;

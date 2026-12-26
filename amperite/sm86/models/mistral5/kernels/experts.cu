@@ -731,6 +731,26 @@ void experts_weight_bf16(const ExpertDims& d, float* y_ws, const float* weights,
     finish("experts_weight_bf16", stream);
 }
 
+__global__ void __launch_bounds__(256)
+weight_bf16_scatter_kernel(const float* __restrict__ y_ws, const float* __restrict__ weights,
+                           const int32_t* __restrict__ pairs, uint16_t* __restrict__ y16, int latent, int n_entries) {
+    const int e = blockIdx.x;
+    if (e >= n_entries) return;
+    const int p = pairs[e];
+    const float w = weights[(size_t) p];
+    const float* src = y_ws + (size_t) e * latent;
+    uint16_t* dst = y16 + (size_t) p * latent;
+    for (int i = threadIdx.x; i < latent; i += blockDim.x)
+        dst[i] = __bfloat16_as_ushort(__float2bfloat16_rn(src[i] * w));
+}
+
+void experts_weight_bf16_scatter(const ExpertDims& d, const float* y_ws, const float* weights, const int32_t* pairs,
+                                 uint16_t* y16, int n_entries, void* stream) {
+    if (n_entries <= 0) return;
+    weight_bf16_scatter_kernel<<<n_entries, 256, 0, as_stream(stream)>>>(y_ws, weights, pairs, y16, d.latent, n_entries);
+    finish("experts_weight_bf16_scatter", stream);
+}
+
 void experts_combine(const ExpertDims& d, const float* y_ws, float* out, int n_tokens, void* stream) {
     if (n_tokens <= 0) return;
     combine_kernel<<<n_tokens, 256, 0, as_stream(stream)>>>(y_ws, out, d.top_k, d.latent);

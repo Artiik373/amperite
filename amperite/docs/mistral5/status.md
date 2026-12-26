@@ -41,6 +41,43 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
 
 ### Implemented (recent)
 
+- Shipped expert profile: `load_experts` uses `--expert-profile`, else an earlier `--expert-profile-save`, else the
+  installed `data/profiles/mistral5-72x512.prof` (29x512, sliced to 28 layers when the drafter is off). Profile pairs are
+  per-layer hotness rankings (bias order fills any remaining ranks), not a global list; `slot_plan.hpp` interleaves rank
+  `r` across every block so each block's hottest experts are resident before deeper ranks. Earlier code consumed profile
+  pairs sequentially, which could fill only the first blocks; with no profile, `plan_expert_order` keeps the bias order
+  unchanged.
+- Prompt-part workspace aliasing: no separate 1.25 GiB part allocation at load. `PartLayout` places all device part
+  buffers in the tail of the slot arena; `n_slots_base` marks the tail experts sharing that region. The first long
+  prompt evicts those occupants (retaining host copies, including a RAM arena copy under `--resident-experts` and
+  masking them from prompt refill) and restores them into the same slots before the next decode, updating `dev_tabs`.
+  This lets the tier plan slots with the full free VRAM minus the reserve and gives the slot plan back the tail after
+  every prompt. Part host buffers are allocated on first use; `chunk_rows()` reports the planned part size before
+  allocation and falls back to 320-row chunks if allocation fails.
+- Native-IQ prompt parts: enabled for `iq_native` packs with the same `PartLayout`-aliased workspace, adding `p_act_q8`
+  for the part's q8_1 latent activations. `native_part_groups` batches 32-pair `ExpertGroupW` groups into
+  `native_expert_grouped` calls capped at `nat_max_pairs` (3,200), writes compact float rows to `y_ws`, then
+  `experts_weight_bf16_scatter` weights and BF16-rounds them into the same bf16 workspace used by `experts_combine*`.
+  The streamer now copies each expert's own `block_size_of(id)` bytes (`streamer.bytes`) and native streamed groups use
+  only the fixed staging ring (`ring_n = kStreamSlots`), so variable per-layer native block sizes cannot overflow a
+  lent slot; `place_host_experts` forces host copies for the shared tail and lent tail even when initially resident.
+  Native and planar prompt-part greedy outputs were checked against the chunk path (native 519-token prompt, spec0,
+  required flags: both produce the same two decoded ids).
+- Draft vocabulary head: `--draft-vocab FILE|none` (default installed `data/draft-vocab/mistral5-mtp.txt`, 32,768 tokens)
+  builds a compact `draft_head` by gathering the subset's raw rows (`gather_rows_bytes`) from the pack's Q8_0, BF16 or
+  single-segment native-IQ head: 102 MiB for the planar Q8_0 head and 41 MiB for the native-IQ head, allocated before
+  slot planning. MTP graph/non-graph draft steps score only those rows; `pick_prob_map_d2h_signal` returns the mapped
+  real token id and the subset softmax probability (draft policy confidence; main-model head/logits and verification are
+  unchanged). `--draft-vocab none`, an unavailable default list or an unsupported head layout keeps the full head.
+  `amperite/mistral5_model.cmake` now links `spec` for the shared draft-vocab reader; `adapter.cpp` wires the flag.
+- Verification: `mistral5_compact_memory_test` covers `plan_expert_order` profile/fallback interleaving;
+  `mistral5_kernels_parity` adds `pick_prob_map_d2h_signal`, `gather_rows_bytes` parity and microbenches;
+  `mistral5_iq_test` adds bitwise `experts_weight_bf16_scatter` parity and a microbench. Both pack formats were smoked
+  under the required flags: short planar spec0/spec2 greedy outputs match; native spec0/spec2 short greedy outputs and
+  native chunk-vs-part prompt outputs match, with no NaNs.
+
+### Implemented (prior recent)
+
 - Native-IQ expert kernels: fused sub-warp gate/up + clamped-squared-ReLU + q8_1 (types 16/17/18/19/21/22/29),
   48-byte shared activation slots, codebook tables staged once per block, double-buffered shared tiles for the K=128
   down, exact column counts 1..6, and lean `Split` loads; bitwise equal to the generic path across G=24 T=1..8 and all
@@ -130,24 +167,22 @@ Runs below were measured with background desktop GPU load (`~121–136 W`, `2–
   bit-identical to the generic kernels at G=24 T=1/2/4/8.
   `mistral5_compact_memory_test` passes. Existing `mistral5_kernels_parity`, `mistral5_geometry_test` and
   `mistral5_cpu_experts_test` remain PASS.
-- Runtime memory (compact slots/arena, dense raw): on the required flags the native pack places **11,203 of 14,848**
-  experts in VRAM (**18.20 GiB**, 1,704 KiB average slot; MTP slots own their 3,342,336 B size instead of padding trunk
-  slots) and **3,645** in a page-locked RAM arena (**5.92 GiB**, 0 mapped), versus the earlier `4,136` uniform-stride
-  slots (`12.87 GiB` allocated for roughly 6.9 GiB of expert data) and `10,712` arena copies (`33.34 GiB`). Without the
-  MTP block (`--spec 0`) it places **11,682 of 14,336** in VRAM (**18.36 GiB**, 1,648 KiB average) and **2,654** in RAM
-  (**4.17 GiB**). Dense weights stay raw (trunk + MTP ~2.15 GiB instead of 9.31 GiB BF16); CPU-only
-  (`--vram-reserve-mib 30000`, spec0) puts all 14,336 non-MTP experts in the compact RAM arena at **22.54 GiB** and 0 in
-  VRAM. With `--vision` (spec0) it places **11,139 of 14,336** in VRAM (**17.51 GiB**, 1,648 KiB average) and **3,197** in
-  RAM (**5.03 GiB**) while staging the 3.11 GiB encoder.
+- Runtime memory (compact slots/arena, dense raw): on the required flags the native pack with `--spec 0` places
+  **11,682 of 14,336** experts in VRAM (**18.36 GiB**, 1,648 KiB average slot; MTP slots own their 3,342,336 B size
+  instead of padding trunk slots) and **3,358** in a page-locked RAM arena (**5.28 GiB**, 0 mapped); with `--spec 2`
+  and the 41 MiB draft head it places **11,178 of 14,848** in VRAM (**18.16 GiB**) and **4,361** in RAM (**7.09 GiB**,
+  0 mapped). The RAM arena includes copies of the slots whose bytes share the prompt-part workspace tail and of the
+  lent-slot tail, so eviction/restore and prompt streaming do not fall back to the mapped file. Dense weights stay raw
+  (trunk + MTP ~2.15 GiB instead of 9.31 GiB BF16).
 - Engine smoke (RTX 3090 @ 290.5 W, required flags `--vram-reserve-mib 1600 --ram-reserve-mib 4096
   --resident-experts --kv int8`, no profiler, background desktop GPU load): spec0 20-token prompt prefill 83 ms,
   prompt 104 ms, 12 tokens 145 ms; spec2 same prompt prefill 89 ms, prompt 105 ms, 12 tokens 235 ms (0/11 drafts on
   arbitrary token ids); repeated-token prompt 16 tokens agree spec0/spec2 (`4/12` drafts accepted, draft 1.45 ms,
   verify 17.10 ms, 199 vs 223 ms). 299-token prompt prefill 342 ms spec0 / 328 ms spec2 (prompt 357/339 ms, one chunk;
   previously 564 ms); 3-token prompt CPU-only 156 ms (2 prefill tokens 131 ms); legacy planar-MXFP4 Q8_0 pack spec2
-  still runs (4 tokens 112 ms, MTP drafts, same flags). Native dense stays in raw IQ/Q8_0/BF16 segments (`iq_mmvq`
+  still runs (4 tokens 112 ms, MTP drafts, same flags). Native-IQ dense stays in raw IQ/Q8_0/BF16 segments (`iq_mmvq`
   decode, `prefill::mmq` prompt, `bf16_linear_strided` for BF16 slices); native experts run from raw slices with the
-  shared IQ kernels; prompt parts remain disabled for native packs (eager 320-row chunks).
+  shared IQ kernels, and prompt parts are enabled for native packs through `native_part_groups`.
 
 ## Upstream v0.11 merge kernel wins (local merge, not pushed)
 

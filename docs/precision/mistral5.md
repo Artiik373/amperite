@@ -34,8 +34,10 @@ native-IQ packs, IQ/Q8_0/BF16 dense slices stay raw (including mixed Q8_0+BF16 j
   key's `s`; V becomes `code * s` in fp32 (exact) for `P*V`. Against its CPU reference the kernel is within fp32
   rounding; the format's own error against the bf16 cache is checked by rms in `kernels_parity.cpp`.
 - Router: sigmoid score, bias in score space, weights sum-normalised times 3.16.
-- Draft confidence: the MTP head's greedy pick probability is `1 / sum_v exp(logit_v - logit_pick)` (approximate
-  `__expf` in one block); it only drives draft policy/verification choices and never changes main-model logits.
+- Draft confidence: the MTP head's greedy pick probability is `1 / sum_v exp(logit_v - logit_pick)` over the scored
+  rows (the full vocabulary, or the draft vocabulary subset when `draft_head` is restricted; the subset probability only
+  drives draft policy/verification choices and never changes main-model logits). The subset's argmax row is mapped back
+  to its real token id.
 - Logits are fp32.
 
 ## Forward
@@ -79,7 +81,10 @@ Window invariance (one pass of `T` tokens equals narrower passes) is checked bit
   blocks; activations are `q8_1` (32-value blocks) and weights are decoded once per group; the gateless sub-warp
   kernels fuse up + squared clamped ReLU + `q8_1` (IQ types 16/17/18/19/21/22/29), stage the `q8_1` inputs and
   codebook tables in shared memory, and stage the tiled down path's activations; MXFP4 type 39 takes the fused
-  half-warp kernel. The sub-warp kernels are bitwise equal to the generic kernels. Against the double over ggml-dequantised rows, GPU relative error is
+  half-warp kernel. The sub-warp kernels are bitwise equal to the generic kernels. Prompt parts run native groups of
+  32 pairs through the same kernels in batches of at most 3,200 entries; `experts_weight_bf16_scatter` applies each
+  pair's routing weight and BF16 rounding into the shared bf16 output workspace (bitwise equal to the decode path's
+  `experts_weight_bf16` + combine). Against the double over ggml-dequantised rows, GPU relative error is
   `5.7e-3` to `8.4e-3` and CPU (`Q8_K` activations) `9.1e-3` to `1.33e-2`; CPU-vs-GPU differs by `1.0e-2` to `1.46e-2`.
   CPU and GPU both process tokens without cross-token reduction dependence; placement on CPU vs GPU can therefore flip a
   rare greedy tie. Non-draft MTP feeds store the same K/V and indexer-key cache bytes as the full attention block, so
@@ -87,9 +92,13 @@ Window invariance (one pass of `T` tokens equals narrower passes) is checked bit
 - Prompt parts keep every non-resident expert RAM-backed: adaptive cache eviction copies the cold blob from its VRAM slot
   to the promoted expert's host arena slot through a staging slot, so the CPU path never reads the file mapping after
   warm-up (the `resident experts:` line counts 0 mapped). Initial VRAM slots are filled by descending router bias per
-  block (unless `--expert-profile` ranks them); VRAM slots and RAM arena entries are compact per-expert aligned spans
-  (the MTP block keeps its own larger size), and swaps check slot/arena capacity before committing, so placement changes
-  can flip a rare greedy tie as the adaptive cache can.
+  block (unless `--expert-profile` or the shipped profile ranks them; profile pairs are per-layer rankings, filled by
+  bias order when incomplete and interleaved across layers); VRAM slots and RAM arena entries are compact per-expert
+  aligned spans (the MTP block keeps its own larger size), and swaps check slot/arena capacity before committing, so
+  placement changes can flip a rare greedy tie as the adaptive cache can. Prompt-part device buffers share the slot
+  arena's tail: the tail occupants are evicted to their host copies before a long prompt writes the part buffers and
+  restored with H2D copies (updating `dev_tabs`) before the next decode window, so decode sees the full slot count and
+  graph pointers stay stable.
 
 ## Packs from a GGUF
 

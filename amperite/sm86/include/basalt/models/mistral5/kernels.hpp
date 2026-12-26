@@ -210,6 +210,9 @@ void experts_groups(const ExpertDims& d, const uint8_t* const* blobs, const Expe
 /// for pairs p whose gpu_mask[p] is nonzero (gpu_mask may be null: every pair).
 void experts_weight_bf16(const ExpertDims& d, float* y_ws, const float* weights, const uint8_t* gpu_mask, int n_pairs,
                          void* stream);
+/// Weight and BF16-round compact native expert outputs [n_entries][latent] into the wide bf16 workspace at their pair rows.
+void experts_weight_bf16_scatter(const ExpertDims& d, const float* y_ws, const float* weights, const int32_t* pairs,
+                                 uint16_t* y16, int n_entries, void* stream);
 
 constexpr int kExpertGroupRowsW = 32;  ///< pairs of one expert handled together on the wide prompt path
 
@@ -249,6 +252,9 @@ void embed_gather(const uint16_t* table, const int32_t* tokens, float* out, int 
 void round_bf16(float* x, int64_t n, void* stream);
 /// dst[r][i] = src[ids[r]][i] for r < n_rows, i < width.
 void gather_rows_flat(const float* src, const int32_t* ids, float* dst, int n_rows, int width, void* stream);
+/// dst[r][0..row_bytes) = src row ids[r] (each row src_stride bytes), copied as bytes (draft head rows).
+void gather_rows_bytes(const void* src, size_t src_stride, const int32_t* ids, void* dst, int n_rows, size_t row_bytes,
+                       void* stream);
 /// LayerNorm with weight and bias over each of `n_rows` rows of width `n`, summed in double.
 void layernorm_rows(const float* x, const float* w, const float* b, int n_rows, int n, float eps, float* out, void* stream);
 /// heat[ids[i]] += 1 for i < n: how often the router picked each expert of one block.
@@ -272,6 +278,10 @@ void pick_d2h_signal(const int32_t* pick, int32_t* h_pick_dev, uint32_t* h_flag_
 /// The greedy pick and its softmax probability from `logits[0..n_vocab)`, copied to mapped host memory with the flag.
 void pick_prob_d2h_signal(const float* logits, int n_vocab, const int32_t* pick, int32_t* h_pick_dev, float* h_prob_dev,
                           uint32_t* h_flag_dev, uint32_t* d_seq, void* stream);
+/// The greedy pick over a draft vocabulary subset (`logits` rows mapped by `map`, null = identity) and its probability over
+/// the scored subset, copied to mapped host memory with the flag.
+void pick_prob_map_d2h_signal(const float* logits, int n_vocab, const int32_t* map, int32_t* h_pick_dev, float* h_prob_dev,
+                              uint32_t* h_flag_dev, uint32_t* d_seq, void* stream);
 
 /// Copy n routing ids to mapped host memory and publish incremented d_seq to h_flag_dev with system fence.
 void ids_d2h_signal(const int32_t* ids, int n, int32_t* h_ids_dev, uint32_t* h_flag_dev, uint32_t* d_seq, void* stream);

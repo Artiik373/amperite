@@ -47,6 +47,19 @@ int main() {
         check(p.total <= 2800, "skip oversized budget");
     }
     {
+        // Placement: per-layer profile rankings interleaved across layers, then fallback order, then the rest.
+        const std::vector<std::pair<int32_t, int32_t>> profile = {{0, 2}, {0, 0}, {1, 1}};
+        const std::vector<std::vector<int>> fallback = {{1, 2, 0}, {2, 0, 1}, {0, 2, 1}};
+        const std::vector<int> order = plan_expert_order(3, 3, profile, fallback);
+        check(order == std::vector<int>({0 * 3 + 2, 1 * 3 + 1, 2 * 3 + 0, 0 * 3 + 0, 1 * 3 + 2, 2 * 3 + 2,
+                                         0 * 3 + 1, 1 * 3 + 0, 2 * 3 + 1}),
+              "profile placement interleaves per-layer ranks before fallback");
+        const std::vector<int> no_profile = plan_expert_order(3, 3, {}, fallback);
+        check(no_profile == std::vector<int>({0 * 3 + 1, 1 * 3 + 2, 2 * 3 + 0, 0 * 3 + 2, 1 * 3 + 0, 2 * 3 + 2,
+                                              0 * 3 + 0, 1 * 3 + 1, 2 * 3 + 1}),
+              "fallback placement interleaves per-layer ranks");
+    }
+    {
         // The 29 blocks of the native NemoChonk pack (28 MoE blocks, then mtp0). Every block has 512 experts.
         const uint32_t blocks[29] = {
             1499136, 1376256, 1302528, 1597440, 1720320, 1376256, 1818624, 1916928, 1720320, 1818624,

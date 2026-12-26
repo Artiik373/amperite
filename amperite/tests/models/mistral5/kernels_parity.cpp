@@ -220,6 +220,76 @@ void test_wide(Timer& tm) {
         const double rel = std::fabs(gotp - wantp) / wantp;
         std::printf("%-34s rel %.3e (tol 1.0e-3)  %s\n", "pick_prob_d2h_signal prob", rel, rel <= 1e-3 ? "ok" : "FAIL");
         if (rel > 1e-3) ++g_fail;
+
+        // draft vocabulary subset: row j scores map[j]
+        std::vector<int32_t> map(1024);
+        for (int j = 0; j < 1024; ++j) map[(size_t) j] = 262143 - j * 37;
+        Dev<int32_t> dmap;
+        dmap.up(map);
+        Dev<int32_t> mhtok(1);
+        Dev<float> mhprob(1);
+        Dev<uint32_t> mhflag(1), mdseq(1);
+        mhflag.up(z);
+        mdseq.up(z);
+        const int D = 1024;
+        pick_prob_map_d2h_signal(dlg.p, D, dmap.p, mhtok.p, mhprob.p, mhflag.p, mdseq.p, nullptr);
+        int best_j = 0;
+        for (int j = 1; j < D; ++j)
+            if (lg[(size_t) j] > lg[(size_t) best_j]) best_j = j;
+        double msum = 0.0;
+        for (int j = 0; j < D; ++j) msum += std::exp((double) lg[(size_t) j] - (double) lg[(size_t) best_j]);
+        const double mwantp = 1.0 / msum;
+        expect("pick_prob_map token", mhtok.down()[0] == map[(size_t) best_j] && mhflag.down()[0] == 1u &&
+                                          mdseq.down()[0] == 1u);
+        const double mrel = std::fabs((double) mhprob.down()[0] - mwantp) / mwantp;
+        std::printf("%-34s rel %.3e (tol 1.0e-3)  %s\n", "pick_prob_map prob", mrel, mrel <= 1e-3 ? "ok" : "FAIL");
+        if (mrel > 1e-3) ++g_fail;
+    }
+    {
+        // draft head row gather: byte-exact rows with an odd stride and both aligned and unaligned row widths
+        const int rows = 37;
+        const size_t stride = 23, rb = 17;
+        std::vector<uint8_t> src((size_t) rows * stride), dst((size_t) 9 * rb);
+        for (size_t i = 0; i < src.size(); ++i) src[i] = (uint8_t) (i * 73u + 11u);
+        std::vector<int32_t> ids = {36, 0, 17, 5, 22, 31, 1, 9, 28};
+        Dev<uint8_t> dsrc, ddst((size_t) ids.size() * rb);
+        Dev<int32_t> dids;
+        dsrc.up(src);
+        dids.up(ids);
+        gather_rows_bytes(dsrc.p, stride, dids.p, ddst.p, (int) ids.size(), rb, nullptr);
+        std::vector<uint8_t> want;
+        for (int32_t id : ids)
+            want.insert(want.end(), src.begin() + (size_t) id * stride, src.begin() + (size_t) id * stride + rb);
+        expect("gather_rows_bytes (odd stride)", ddst.down() == want);
+
+        // microbenches at real draft-head shapes
+        const int n_b = 2048, rb_b = 3072;
+        std::vector<int32_t> ids_b(n_b);
+        for (int i = 0; i < n_b; ++i) ids_b[(size_t) i] = (i * 97) % 262144;
+        Dev<int32_t> didsb;
+        didsb.up(ids_b);
+        Dev<uint8_t> dsrcb((size_t) 262144 * rb_b), ddstb((size_t) n_b * rb_b);
+        const double us_g = tm.us([&](cudaStream_t s) {
+            gather_rows_bytes(dsrcb.p, rb_b, didsb.p, ddstb.p, n_b, rb_b, s);
+        }, 5);
+        bench_line("gather_rows_bytes 2K x 3072", us_g, (double) n_b * rb_b * 2.0);
+        const int Vb = 32768;
+        std::vector<float> lb(Vb);
+        for (int i = 0; i < Vb; ++i) lb[(size_t) i] = std::sin((float) i * 0.11f) * 2.f;
+        Dev<float> dlb, hpb(1);
+        Dev<int32_t> htb(1), dmapb;
+        std::vector<int32_t> mb(Vb);
+        for (int i = 0; i < Vb; ++i) mb[(size_t) i] = (Vb - 1 - i * 37) & (Vb - 1);
+        dmapb.up(mb);
+        Dev<uint32_t> hfb(1), dsb(1);
+        std::vector<uint32_t> zb(1, 0);
+        dlb.up(lb);
+        hfb.up(zb);
+        dsb.up(zb);
+        const double us_p = tm.us([&](cudaStream_t s) {
+            pick_prob_map_d2h_signal(dlb.p, Vb, dmapb.p, htb.p, hpb.p, hfb.p, dsb.p, s);
+        }, 20);
+        bench_line("pick_prob_map V=32768", us_p, (double) Vb * 8.0);
     }
 
     // timing: a decode window of 16 rows and a prompt chunk of 512

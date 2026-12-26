@@ -29,21 +29,26 @@ dense prompts, and `native_q8_planes_mmvq` / `prefill::q8::gemm` for Q8_0 decode
 | `bf16_linear` / `bf16_linear_strided` | linear.cu | x `[T,K]` fp32, w `[N,K]` BF16 | `128x128x32` 2-stage double-buffered `cp.async.cg` + `ldmatrix` + BF16 TC `mma.m16n8k16`; the strided form writes row t at `y + t * ldy` for a segment of a joined dense output. |
 | `experts_groups` | experts.cu | 512 experts, 768->4096->768, MXFP4 | 3-stage `cp.async.cg` + FP16 TC `mma.m16n8k16` (128 K/stage, coalesced 4B scale loads, 2-way ILP); `experts_groups_wide` (32 pairs/group, pre-converted fp16 `x16`, bf16 `y16`) serves prompt parts; `experts_combine_bf16` / `experts_combine_hybrid_bf16_map` combine GPU slots with compact per-token CPU partial sums. |
 | `experts_weight_bf16` | experts.cu | native-IQ expert outputs `[npairs, 768]` | applies router weights and BF16 rounding in place for pairs whose GPU mask is set, before the existing combine kernels. |
+| `experts_weight_bf16_scatter` | experts.cu | compact native part outputs `[entries, 768]` + pair ids | weights and BF16-rounds each compact entry into its pair row of the wide bf16 prompt workspace. |
 | shared native IQ experts | kernels/iq_kernels | 768->4096->768 gateless, type per block | `native_expert_grouped` (GPU) and `native_gu_rows` / `native_down_rows` (CPU) on raw GGUF slices with `relu2_cap = 16`; `NativeExpertLayout` and `NativeFmt` come from `basalt/kernels/iq_kernels.hpp` / `cpu/native_expert.hpp`. The IQ sub8 path (types 16/17/18/19/21/22/29, n_embd 768, n_ff 4096) stages each batch's q8_1 activations in shared memory as 48-byte aligned slots (`2x LDS.128 + LDS.32` instead of 8 scalar global loads), stages the i-codebook tables once per block, fuses up + squared-clamped-ReLU + q8_1 in one kernel, and tiles down K=128 in double-buffered 32-block shared tiles; both dispatch exact column counts 1..6 and keep the generic path's bitwise sums. `Split` weight loads use aligned funnel loads and `prmt.b32` sign masks. `native_expert_fused_scratch_bytes` gives the fused path's q8_1-only scratch; the generic fallback still uses `native_expert_scratch_bytes`. |
 | shared native dense | kernels/iq_kernels, native_mmvq, prefill/mmq | raw IQ/K/Q8_0/BF16 segments | `iq_mmvq` (and `native_mmvq` for Q6_K) on Q8_1 activations for decode windows and `prefill::mmq::Context` products for prompts; BF16 slices use `bf16_linear_strided`; output rows are strided into joined part destinations. |
 | `gather_rows_flat` | glue.cu | rows `[M][width]` | Device gather of compact CPU token rows for the prompt-part CPU expert path. |
+| `gather_rows_bytes` | glue.cu | byte rows `[M][stride]` -> `[N][row_bytes]` | Device row gather for the compact draft head (Q8_0 codes/scales, native-IQ raw rows, BF16 rows), with aligned 32-bit copies when possible. |
 | `pick_prob_d2h_signal` | glue.cu | vocab logits + greedy pick | One-block softmax probability of the MTP draft pick, copied to mapped host memory with the pick flag (draft-policy confidence). |
+| `pick_prob_map_d2h_signal` | glue.cu | draft-subset logits + row-to-token map | One-block argmax and subset softmax probability, maps the picked row to its real token id and publishes both to mapped host memory with the flag. |
 | `CpuExpertPool` | cpu_experts.cpp | planar MXFP4 blobs in host RAM | AVX2+FMA `_mm_shuffle_epi8` LUT, 2-row unrolled `NT=1` path, ReLU<=0 `tanh` skip, lock-free 16-slot epoch-ring thread pool; prompt parts pass compact token sets (`n_tokens = M`, `tok` remapped). |
 
 ## Parity tests & microbenches
 
-- `amperite/tests/models/mistral5/kernels_parity.cpp`: parity + window invariance + microbenches on real geometry.
+- `amperite/tests/models/mistral5/kernels_parity.cpp`: parity + window invariance + microbenches on real geometry
+  (including `pick_prob_map_d2h_signal` and `gather_rows_bytes`).
 - `amperite/tests/models/mistral5/cpu_experts_test.cpp`: parity against `ref::expert_one` + 24-blob (`~80 MB`) bandwidth bench.
 - `amperite/tests/models/mistral5/geometry_test.cpp`: block plan, tensor names, and blob size (`3,342,336` B).
-- `amperite/tests/models/mistral5/iq_test.cpp`: `experts_weight_bf16`, `bf16_linear_strided`, native dense decode
+- `amperite/tests/models/mistral5/iq_test.cpp`: `experts_weight_bf16`, `experts_weight_bf16_scatter`, `bf16_linear_strided`, native dense decode
   (`iq_mmvq`, Q6_K via `native_mmvq`) and prompt (MMQ with strided destination and guards) for types IQ1_S/IQ1_M/IQ2_S/
   IQ2_XXS/IQ2_XS/IQ3_S/IQ3_XXS/Q8_0/Q6_K against a double reference over ggml-dequantised rows, every unique
   `(up_type, down_type)` pair in a native-IQ pack (CPU and GPU; a pack path argument enables the pack cases), and the
   experts microbench (`G=24`, `T=1/2/4`) with the sub8 A/B toggle (bitwise equal to the generic path).
 - `amperite/tests/models/mistral5/compact_memory_test.cpp`: `slot_plan.hpp` alignment, greedy budget filling,
-  skipping oversized candidates, and the native pack's 29 block sizes without uniform MTP-stride padding.
+  skipping oversized candidates, profile/fallback interleaving order, and the native pack's 29 block sizes without
+  uniform MTP-stride padding.

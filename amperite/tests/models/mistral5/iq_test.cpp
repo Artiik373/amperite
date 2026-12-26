@@ -514,6 +514,49 @@ int check_m5_kernels(cudaStream_t s) {
         cudaFree(dw);
         cudaFree(dm);
     }
+    {
+        constexpr int np = 7, entries = 4, latent = 8;
+        std::vector<float> y((size_t) entries * latent), w(np, 0.f);
+        std::vector<int32_t> pairs = {5, 1, 6, 2};
+        std::vector<uint16_t> ref((size_t) np * latent, 0), got(ref.size(), 0);
+        for (int e = 0; e < entries; ++e) {
+            const float we = 0.125f * (float) (e + 1);
+            w[(size_t) pairs[(size_t) e]] = we;
+            for (int i = 0; i < latent; ++i) {
+                const float v = 0.75f * (float) (e - 1) + 0.125f * (float) i;
+                y[(size_t) e * latent + i] = v;
+                ref[(size_t) pairs[(size_t) e] * latent + i] =
+                    __bfloat16_as_ushort(__float2bfloat16_rn(bf16r(v * we)));
+            }
+        }
+        float* dy = nullptr;
+        float* dw = nullptr;
+        int32_t* dp = nullptr;
+        uint16_t* dout = nullptr;
+        cudaMalloc(&dy, y.size() * sizeof(float));
+        cudaMalloc(&dw, w.size() * sizeof(float));
+        cudaMalloc(&dp, pairs.size() * sizeof(int32_t));
+        cudaMalloc(&dout, ref.size() * sizeof(uint16_t));
+        cudaMemcpy(dy, y.data(), y.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(dw, w.data(), w.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(dp, pairs.data(), pairs.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemset(dout, 0, ref.size() * sizeof(uint16_t));
+        basalt::models::mistral5::ExpertDims ed;
+        ed.latent = latent;
+        ed.ffn = 8;
+        ed.top_k = 1;
+        ed.n_expert = 1;
+        basalt::models::mistral5::experts_weight_bf16_scatter(ed, dy, dw, dp, dout, entries, s);
+        cudaStreamSynchronize(s);
+        cudaMemcpy(got.data(), dout, got.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        const bool eq = got == ref;
+        std::printf("experts_weight_bf16_scatter: %s\n", eq ? "bitwise ok" : "FAIL");
+        failures += !eq;
+        cudaFree(dy);
+        cudaFree(dw);
+        cudaFree(dp);
+        cudaFree(dout);
+    }
     return failures;
 }
 
@@ -789,6 +832,34 @@ int bench_experts(cudaStream_t s) {
         }
         cudaFree(dbig); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout);
         cudaFree(dptr); cudaFree(dstart); cudaFree(dng); cudaFree(ddst); cudaFree(dtok);
+    }
+    {
+        constexpr int entries = 128, np = 4096, latent = 768;
+        std::vector<float> y((size_t) entries * latent, 0.25f), w(np, 1.0f);
+        std::vector<int32_t> pairs(entries);
+        for (int e = 0; e < entries; ++e) pairs[(size_t) e] = (e * 31) % np;
+        float* dy = nullptr;
+        float* dw = nullptr;
+        int32_t* dp = nullptr;
+        uint16_t* dout = nullptr;
+        cudaMalloc(&dy, y.size() * 4);
+        cudaMalloc(&dw, w.size() * 4);
+        cudaMalloc(&dp, pairs.size() * 4);
+        cudaMalloc(&dout, (size_t) np * latent * 2);
+        cudaMemcpy(dy, y.data(), y.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dw, w.data(), w.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dp, pairs.data(), pairs.size() * 4, cudaMemcpyHostToDevice);
+        basalt::models::mistral5::ExpertDims ed;
+        ed.latent = latent;
+        ed.ffn = 4096;
+        const double us = time_us(
+            [&] { basalt::models::mistral5::experts_weight_bf16_scatter(ed, dy, dw, dp, dout, entries, s); }, s, 20);
+        std::printf("bench experts_weight_bf16_scatter %d rows x %d: %8.2f us %6.1f GB/s\n", entries, latent, us,
+                    (double) entries * latent * 6.0 / (us * 1e-6) / 1e9);
+        cudaFree(dy);
+        cudaFree(dw);
+        cudaFree(dp);
+        cudaFree(dout);
     }
     return failures;
 }

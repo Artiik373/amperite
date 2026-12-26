@@ -3,6 +3,8 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::mistral5 {
@@ -10,6 +12,37 @@ namespace basalt::models::mistral5 {
 inline constexpr size_t kExpertSlotAlign = 256;
 
 inline size_t expert_slot_bytes(size_t raw) { return (raw + kExpertSlotAlign - 1) & ~(kExpertSlotAlign - 1); }
+
+/// The placement order of every (layer, expert): profile pairs first within each layer in the order they name them
+/// (a profile may rank every layer or only its hottest prefix), each layer's fallback order next, then the remaining
+/// experts in index order; the rank passes are interleaved across layers so every layer's hottest experts are placed
+/// before any layer's deeper ranks.
+inline std::vector<int> plan_expert_order(int n_layers, int n_expert, const std::vector<std::pair<int32_t, int32_t>>& profile,
+                                          const std::vector<std::vector<int>>& fallback) {
+    std::vector<int> out;
+    if (n_layers <= 0 || n_expert <= 0) return out;
+    const size_t total = (size_t) n_layers * (size_t) n_expert;
+    std::vector<uint8_t> used(total, 0);
+    std::vector<std::vector<int>> per_layer((size_t) n_layers);
+    auto push = [&](int l, int e) {
+        if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) return;
+        uint8_t& u = used[(size_t) l * (size_t) n_expert + (size_t) e];
+        if (u) return;
+        u = 1;
+        per_layer[(size_t) l].push_back(e);
+    };
+    for (const auto& [l, e] : profile) push(l, e);
+    for (int l = 0; l < n_layers; ++l)
+        if ((size_t) l < fallback.size())
+            for (int e : fallback[(size_t) l]) push(l, e);
+    for (int l = 0; l < n_layers; ++l)
+        for (int e = 0; e < n_expert; ++e) push(l, e);
+    out.reserve(total);
+    for (int r = 0; r < n_expert; ++r)
+        for (int l = 0; l < n_layers; ++l)
+            out.push_back(l * n_expert + per_layer[(size_t) l][(size_t) r]);
+    return out;
+}
 
 /// One packed slot arena: the chosen expert ids in placement order, each slot's byte offset and capacity, and the
 /// total bytes used. A candidate whose size does not fit the remaining budget is skipped so a later smaller one may.

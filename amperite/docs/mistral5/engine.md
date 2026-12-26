@@ -29,23 +29,29 @@ the fused contiguous output. At `n > 1`, native mixed segments run per joined pa
 - **Native-IQ experts**: each block carries per-expert `[up | down]` raw GGUF rows with its own type and byte size
   (`meta.experts.format = "iq_native"`, `block_bytes`, `up_types`, `down_types`; `experts.layout` v7).
 - **Compact memory**: every VRAM expert slot and every RAM arena entry is a 256-byte-aligned span of its expert's exact
-  block size (`slot_plan.hpp`), so the MTP block's larger size (3,342,336 B) no longer pads trunk slots or the arena;
-  slot capacities are checked before adaptive swaps. On the native pack with the required flags: 11,203 of 14,848
-  experts in VRAM (18.20 GiB, 1,704 KiB average slot), 3,645 in RAM (5.92 GiB, 0 mapped) versus the old uniform-stride
-  `4,136` slots and `10,712` arena copies (`33.34 GiB`); without the MTP block (`--spec 0`) it is 11,682 of 14,336
-  (18.36 GiB, 1,648 KiB average). The prompt-part path is not allocated for native-IQ packs;
-  prompts run the eager 320-row chunk path (`moe_ffn`, including its DMA batches), so a 300-token prompt is one chunk,
-  and decode keeps the CUDA-graph route/pre/post flow with native expert dispatch outside the graphs. Dense
-  IQ/Q8_0/BF16 slices stay in raw native form and execute through `iq_mmvq`/MMQ (see Load).
+  block size (`slot_plan.hpp`), so the MTP block's larger size (3,342,336 B) pads neither trunk slots nor the arena;
+  slot capacities are checked before adaptive swaps. The prompt-part device workspace is not allocated as a separate
+  region at load: its bytes alias the tail of the slot arena, and those tail slots stay resident until a long prompt
+  needs the workspace. The first long prompt evicts the tail occupants (keeping their host RAM copies), writes the part
+  buffers there, and the next decode restores those experts before running the graph. This gives the slot plan the
+  full free VRAM minus the reserve while keeping prompt parts on dedicated card memory; `alloc_part` only allocates
+  the host-side part buffers on first use.
 - **Prefill (`n > 8`)**: the 320-row chunk path sends misses with `>= 4` pairs through the pinned DMA stage and `<= 3`
   pairs to CPU. Prompt parts (`n >= 512`, one part up to 16,384 rows) run resident experts on GPU, misses with `<= 8`
   pairs on a compact CPU token set, and the remaining misses stream once per layer through `copy_st` (up to 384 pinned
-  ring slots with prompt-lent cache slots); GPU pair outputs are bf16 `y_ws`, combined by `experts_combine_bf16` or
-  `experts_combine_hybrid_bf16_map`, and the part's wide-residual streams live in bf16 (`wide_*_b16`, bit-identical to
-  the float stream path).
-- **Initial VRAM placement**: with no `--expert-profile`, each block's experts are ranked by router bias (descending,
-  expert id on ties), interleaved across blocks so slot counts stay spread evenly (the MTP block included); a profile's
-  entries still rank first and bias order fills the rest. Router biases are read back to host memory at load.
+  ring slots with prompt-lent cache slots); planar GPU pair outputs are bf16 `y_ws`, combined by `experts_combine_bf16`
+  or `experts_combine_hybrid_bf16_map`. Native-IQ packs use the same part path: resident and streamed experts run in
+  `native_expert_grouped` batches of up to 3200 compact entries (32-pair wide groups re-read only by the kernel's own
+  group stride), `experts_weight_bf16_scatter` writes weighted/bf16-rounded outputs into the same compact bf16 workspace,
+  and `p_act_q8` holds the part's q8_1 latent activations. The streamer copies each expert's own block bytes (native
+  blocks differ per layer) and native streamed launches use only the fixed staging ring, so lent tail slots keep their
+  sizes. The part's wide-residual streams live in bf16 (`wide_*_b16`, bit-identical to the float stream path).
+- **Initial VRAM placement**: with no profile, each block's experts are ranked by router bias (descending, expert id
+  on ties), interleaved across blocks so slot counts stay spread evenly (the MTP block included). At load the engine
+  uses `--expert-profile` when given, else an earlier `--expert-profile-save`, else the shipped
+  `data/profiles/mistral5-72x512.prof` when present; each block's profile entries are taken in the order that block
+  lists them and bias order fills the rest, then ranks are interleaved across blocks (a full 29-block profile is sliced
+  to 28 layers without the drafter). Router biases and profile pairs are read on the host at load.
 - **Adaptive VRAM cache**: tracks host EMA pick counts and promotes hot offloaded experts into coldest VRAM slots after
   warm-up (warm-up: up to 24 swaps per decode window for the first 64 steps; steady: up to 16 swaps per window unless
   `--adapt-every N` sets the interval). The MTP block gets its own intra-block swap budget first (8 warm-up / 4 steady)
@@ -54,13 +60,15 @@ the fused contiguous output. At `n > 1`, native mixed segments run per joined pa
   non-resident expert stays RAM-backed and prompt-lent tail slots never fall back to the file. `--expert-profile` /
   `--expert-profile-save` seed and export rankings.
 - **`--resident-experts`**: the VRAM slots fill from the file first; the host RAM cache then takes individual
-  expert blobs (skipping experts already in VRAM slots) at their exact compact sizes up to the RAM budget, and keeps a
-  copy of the tail slots a prompt lends. Prompt heat promotes at most 256 experts at part end. The rest is read through
-  a file mapping the RAM guard gives back under pressure. Off: every block is copied, and the load stops when RAM runs out.
+  expert blobs at their exact compact sizes up to the RAM budget, including the prompt-workspace tail and lent-slot
+  tail copies so neither prompt eviction nor a cache miss falls back to the file mapping. Prompt heat promotes at most
+  256 experts at part end. The rest is read through a file mapping the RAM guard gives back under pressure. Off: every
+  block is copied, and the load stops when RAM runs out.
 - **CPU pool size**: `--pool-workers` / `--pool-affinity` as for the other models; with neither, all hardware threads
   less 2, at most 14.
 
-`--drafter` takes `mtp` only; `--prefill` takes `auto` or a row count (native-IQ packs run fixed 320-row chunks).
+`--drafter` takes `mtp` only; `--prefill` takes `auto` or a row count (prompt parts apply to both pack formats; a
+part allocation failure falls back to 320-row chunks).
 
 ## Forward & CUDA graphs
 
@@ -70,12 +78,13 @@ through initial GDP/dense blocks), per-block `pre` (previous `moe_tail` + any st
 (final `moe_tail` + trailing GDP/dense blocks + `head_rows`). Only `pos`-dependent attention kernels and dynamic MoE
 expert dispatch execute outside the graphs.
 
-Prompts (`n > 8`) execute eagerly: parts up to 16,384 rows (legacy packs) run sub-chunks of 320 rows with `PQ8::gemm`
+Prompts (`n > 8`) execute eagerly: parts up to 16,384 rows (all packs) run sub-chunks of 320 rows with `PQ8::gemm`
 (Q8_0) / `bf16_linear` (BF16) / `prefill::mmq` (raw native IQ/Q8_0 segments) and one wide grouped expert pass per layer;
-shorter chunks and native-IQ packs use the per-chunk path (a 300-token prompt is one 320-row chunk). Decode graphs for
+shorter prompts and a failed part allocation use the per-chunk path (a 300-token prompt is one 320-row chunk). Decode graphs for
 `n = 1` and the active speculative window (and the drafter's catch-up graphs) are captured during load, and the dense
 formats' `prefill::mmq` tiles are loaded there too, so the first prompt and verify window do not pay that cost. Decode
-graphs commit finished cache swaps before each MoE layer's dispatch.
+graphs commit finished cache swaps before each MoE layer's dispatch; the first decode after a part restores the tail
+experts whose slots hold the part workspace.
 
 ## Images (`--vision`)
 
@@ -102,6 +111,13 @@ throughput; `--spec 4` uses full depth 3). The final `wide_write_read` writes bo
 head) and un-normed wide readout `extra` (for MTP `mtp_norm_h`). Every draft is verified by the main model. Non-draft MTP
 feeds (prompt prefill and accepted-row catch-up) update only the drafter's K/V and indexer-key caches, skipping its
 query projections, top-k, MQA and output projection.
+
+The MTP head scores only the draft vocabulary: `--draft-vocab` selects the list (`none` or an unavailable list keeps the
+full head), else the shipped `data/draft-vocab/mistral5-mtp.txt` (32,768 tokens). `load_draft_head` gathers those rows
+of the pack's raw Q8_0/BF16/native-IQ head into a compact `draft_head` view (102 MiB for the planar Q8_0 head, 41 MiB
+for the native-IQ head) and keeps the row-to-token map; `pick_prob_map_d2h_signal` picks the argmax over the subset,
+maps it to the real token id, and reports its softmax probability over the subset for the draft policy. The full
+`head` still produces all logits for verification.
 
 ## Tokenizer, dialect & registration
 
