@@ -532,7 +532,7 @@ void test_indexer(Timer& tm) {
     expect("indexer window invariance",
            std::memcmp(didx3.down().data(), idx.data() + (size_t) 2 * d.topk, d.topk * sizeof(int32_t)) == 0);
 
-    // a decode token over a 32768-entry cache
+    // decode-sized contexts: tied logits take the full radix path, varied keys the candidate path.
     const int big = 32768;
     Dev<uint8_t> bc((size_t) big * dim);
     Dev<float> bs(big), bl(big);
@@ -540,7 +540,44 @@ void test_indexer(Timer& tm) {
     cudaMemset(bc.p, 0x30, bc.n);
     std::vector<float> ones(big, 1.0f);
     bs.up(ones);
-    bench_line("index_topk ctx=32768 T=1",
+    index_topk(d, dq8.p, dwq.p, bc.p, bs.p, big - 1, 1, bl.p, big, bi.p, nullptr);
+    {
+        const auto tied = bi.down();
+        bool ident_tie = true;
+        for (int j = 0; j < d.topk; ++j) ident_tie &= tied[(size_t) j] == j;
+        expect("indexer tied top-2048 identity", ident_tie);
+    }
+    bench_line("index_topk tied ctx=32768 T=1",
+               tm.us([&](cudaStream_t s) {
+                   index_topk(d, dq8.p, dwq.p, bc.p, bs.p, big - 1, 1, bl.p, big, bi.p, s);
+               }, 20),
+               (double) big * (dim + 4 + 4));
+    std::vector<uint8_t> vc((size_t) big * dim);
+    std::mt19937 vgen(777);
+    for (auto& b : vc) {
+        uint8_t c = (uint8_t) (vgen() & 0xFF);
+        if ((c & 0x7F) == 0x7F) c ^= 1;  // avoid E4M3 NaN codes
+        b = c;
+    }
+    bc.up(vc);
+    index_topk(d, dq8.p, dwq.p, bc.p, bs.p, big - 1, 1, bl.p, big, bi.p, nullptr);
+    {
+        const auto lgv = bl.down();
+        const auto irv = bi.down();
+        std::vector<char> in(big, 0);
+        bool exact_v = true;
+        for (int j = 0; j < d.topk; ++j) {
+            const int v = irv[(size_t) j];
+            exact_v &= v >= 0 && v < big && !in[(size_t) v] && (j == 0 || v > irv[(size_t) (j - 1)]);
+            if (v >= 0 && v < big) in[(size_t) v] = 1;
+        }
+        float lo = INFINITY, hi = -INFINITY;
+        for (int s = 0; s < big; ++s)
+            if (in[(size_t) s]) lo = std::min(lo, lgv[(size_t) s]);
+            else hi = std::max(hi, lgv[(size_t) s]);
+        expect("indexer varied top-2048 exact", exact_v && lo >= hi);
+    }
+    bench_line("index_topk varied ctx=32768 T=1",
                tm.us([&](cudaStream_t s) {
                    index_topk(d, dq8.p, dwq.p, bc.p, bs.p, big - 1, 1, bl.p, big, bi.p, s);
                }, 20),

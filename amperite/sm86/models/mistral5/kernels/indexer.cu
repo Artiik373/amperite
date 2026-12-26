@@ -165,30 +165,71 @@ __device__ __forceinline__ uint32_t order_key(float f) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
-// Exclusive prefix count of `flag` over the block, and the block's total. wsum: 32 ints.
-__device__ __forceinline__ int block_scan(bool flag, int* wsum, int& total) {
+// Exclusive prefix count of `flag` across the block and its total. Warp 0 scans the 32 warp counts, so every thread does
+// constant work; callers reuse the scan buffers only after a barrier.
+__device__ __forceinline__ int block_scan(bool flag, int* w_incl, int* w_pre, int& total) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
     const uint32_t m = __ballot_sync(0xffffffffu, flag);
     const int pre = __popc(m & ((1u << lane) - 1u));
+    if (lane == 0) w_incl[w] = __popc(m);
     __syncthreads();
-    if (lane == 0) wsum[w] = __popc(m);
-    __syncthreads();
-    int base = 0, tot = 0;
-    for (int i = 0; i < nw; ++i) {
-        if (i < w) base += wsum[i];
-        tot += wsum[i];
+    if (w == 0) {
+        const int v = lane < nw ? w_incl[lane] : 0;
+        int s = v;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int t = __shfl_up_sync(0xffffffffu, s, off);
+            if (lane >= off) s += t;
+        }
+        if (lane < nw) {
+            w_pre[lane] = s - v;
+            w_incl[lane] = s;
+        }
     }
-    total = tot;
-    return base + pre;
+    __syncthreads();
+    total = w_incl[nw - 1];
+    return w_pre[w] + pre;
+}
+
+// Exclusive prefix sum of a per-thread count across the block, same warp-scan layout.
+__device__ __forceinline__ int block_scan_sum(int v, int* w_tot, int* w_pre, int& total) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    int s = v;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int t = __shfl_up_sync(0xffffffffu, s, off);
+        if (lane >= off) s += t;
+    }
+    const int pre = s - v;
+    const int wt = __shfl_sync(0xffffffffu, s, 31);
+    if (lane == 0) w_tot[w] = wt;
+    __syncthreads();
+    if (w == 0) {
+        const int vw = lane < nw ? w_tot[lane] : 0;
+        int sw = vw;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int t = __shfl_up_sync(0xffffffffu, sw, off);
+            if (lane >= off) sw += t;
+        }
+        if (lane < nw) {
+            w_pre[lane] = sw - vw;
+            w_tot[lane] = sw;
+        }
+    }
+    __syncthreads();
+    total = w_tot[nw - 1];
+    return w_pre[w] + pre;
 }
 
 __global__ void __launch_bounds__(1024)
 select_kernel(const float* __restrict__ logits, int ctx_max, int pos0, int topk, int32_t* __restrict__ idx) {
+    constexpr int kCandMax = 8192;
     __shared__ unsigned hist[256];
     __shared__ unsigned s_prefix, s_mask;
-    __shared__ int s_remaining;
-    __shared__ int wsum[32];
-    __shared__ int s_taken_eq, s_out;
+    __shared__ int s_remaining, s_bin_count, s_cand_n;
+    __shared__ int w_inc[32], w_pre[32], w_inc2[32], w_pre2[32];
+    __shared__ uint32_t cand_key[kCandMax];
     const int t = blockIdx.x;
     const int n = pos0 + t + 1;
     const float* row = logits + (size_t) t * ctx_max;
@@ -201,8 +242,6 @@ select_kernel(const float* __restrict__ logits, int ctx_max, int pos0, int topk,
         s_prefix = 0;
         s_mask = 0;
         s_remaining = topk;
-        s_taken_eq = 0;
-        s_out = 0;
     }
     __syncthreads();
     const int n4 = n >> 2;
@@ -213,6 +252,23 @@ select_kernel(const float* __restrict__ logits, int ctx_max, int pos0, int topk,
         const uint32_t same = __match_any_sync(active, bin);
         if ((threadIdx.x & 31) == (__ffs(same) - 1)) atomicAdd(&hist[bin], (unsigned) __popc(same));
     };
+    auto update_prefix = [&](int shift) {
+        int rem = s_remaining, bin = 0;
+        for (int b = 255; b >= 0; --b) {
+            if ((int) hist[b] >= rem) {
+                bin = b;
+                break;
+            }
+            rem -= (int) hist[b];
+        }
+        s_remaining = rem;
+        s_bin_count = (int) hist[bin];
+        s_prefix |= (unsigned) bin << shift;
+        s_mask |= 0xFFu << shift;
+    };
+    // Full-array radix byte passes until the selected bucket fits the shared candidate list.
+    int full_passes = 0;
+    bool use_cand = false;
     for (int pass = 0; pass < 4; ++pass) {
         const int shift = 24 - 8 * pass;
         if (threadIdx.x < 256) hist[threadIdx.x] = 0;
@@ -246,42 +302,134 @@ select_kernel(const float* __restrict__ logits, int ctx_max, int pos0, int topk,
             }
         }
         __syncthreads();
-        if (threadIdx.x == 0) {
-            int rem = s_remaining, bin = 0;
-            for (int b = 255; b >= 0; --b) {
-                if ((int) hist[b] >= rem) {
-                    bin = b;
-                    break;
-                }
-                rem -= (int) hist[b];
-            }
-            s_remaining = rem;
-            s_prefix = prefix | ((unsigned) bin << shift);
-            s_mask = mask | (0xFFu << shift);
-        }
+        if (threadIdx.x == 0) update_prefix(shift);
         __syncthreads();
+        ++full_passes;
+        if (pass < 3 && s_bin_count <= kCandMax) {
+            use_cand = true;
+            break;
+        }
     }
-    const unsigned thr = s_prefix;
-    const int eq_want = s_remaining;  // how many of the keys equal to thr are taken (the first by position)
-    for (int base = 0; base < n; base += blockDim.x) {
-        if (s_out >= topk) break;
-        const int i = base + threadIdx.x;
-        uint32_t k = 0;
-        if (i < n) k = order_key(row[i]);
-        const bool gt = i < n && k > thr;
-        const bool eq = i < n && k == thr;
-        int eq_total;
-        const int eq_pre = block_scan(eq, wsum, eq_total);
-        const bool take_eq = eq && (s_taken_eq + eq_pre) < eq_want;
-        int sel_total;
-        const int sel_pre = block_scan(gt || take_eq, wsum, sel_total);
-        if (gt || take_eq) out[s_out + sel_pre] = i;
+    if (use_cand) {
+        // Compact the matching keys into shared memory; only their remaining bytes need radix passes.
+        if (threadIdx.x == 0) s_cand_n = 0;
         __syncthreads();
-        if (threadIdx.x == 0) {
-            s_taken_eq += eq_total;
-            s_out += sel_total;
+        const uint32_t cmask = s_mask, cprefix = s_prefix;
+        if ((reinterpret_cast<uintptr_t>(row) & 15u) == 0) {
+            for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+                const float4 v = row4[i];
+                const uint32_t k0 = order_key(v.x), k1 = order_key(v.y), k2 = order_key(v.z), k3 = order_key(v.w);
+                if ((k0 & cmask) == cprefix) cand_key[atomicAdd(&s_cand_n, 1)] = k0;
+                if ((k1 & cmask) == cprefix) cand_key[atomicAdd(&s_cand_n, 1)] = k1;
+                if ((k2 & cmask) == cprefix) cand_key[atomicAdd(&s_cand_n, 1)] = k2;
+                if ((k3 & cmask) == cprefix) cand_key[atomicAdd(&s_cand_n, 1)] = k3;
+            }
+            for (int i = (n4 << 2) + threadIdx.x; i < n; i += blockDim.x) {
+                const uint32_t k = order_key(row[i]);
+                if ((k & cmask) == cprefix) cand_key[atomicAdd(&s_cand_n, 1)] = k;
+            }
+        } else {
+            for (int i = threadIdx.x; i < n; i += blockDim.x) {
+                const uint32_t k = order_key(row[i]);
+                if ((k & cmask) == cprefix) cand_key[atomicAdd(&s_cand_n, 1)] = k;
+            }
         }
         __syncthreads();
+        const int cand_n = s_cand_n;
+        for (int pass = full_passes; pass < 4; ++pass) {
+            const int shift = 24 - 8 * pass;
+            if (threadIdx.x < 256) hist[threadIdx.x] = 0;
+            __syncthreads();
+            const unsigned prefix = s_prefix, mask = s_mask;
+            for (int i = threadIdx.x; i < cand_n; i += blockDim.x) {
+                const uint32_t k = cand_key[i];
+                if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) update_prefix(shift);
+            __syncthreads();
+        }
+    }
+    const uint32_t thr = s_prefix;
+    const int eq_want = s_remaining;  // how many of the keys equal to thr are taken (the first by position)
+    int taken_eq = 0, out_n = 0;
+    if ((reinterpret_cast<uintptr_t>(row) & 15u) == 0) {
+        // Four contiguous positions per thread keep the loads 16-byte coalesced and quarter the scan count.
+        const int n_main = n4 << 2;
+        for (int base = 0; base < n_main && out_n < topk; base += blockDim.x * 4) {
+            const int i0 = base + (int) threadIdx.x * 4;
+            uint32_t k0 = 0, k1 = 0, k2 = 0, k3 = 0;
+            bool gt0 = false, gt1 = false, gt2 = false, gt3 = false;
+            bool eq0 = false, eq1 = false, eq2 = false, eq3 = false;
+            if (i0 < n_main) {
+                const float4 v = row4[i0 >> 2];
+                k0 = order_key(v.x);
+                k1 = order_key(v.y);
+                k2 = order_key(v.z);
+                k3 = order_key(v.w);
+                gt0 = k0 > thr;
+                gt1 = k1 > thr;
+                gt2 = k2 > thr;
+                gt3 = k3 > thr;
+                eq0 = k0 == thr;
+                eq1 = k1 == thr;
+                eq2 = k2 == thr;
+                eq3 = k3 == thr;
+            }
+            const int eq_local = (int) eq0 + (int) eq1 + (int) eq2 + (int) eq3;
+            int eq_tot = 0;
+            const int eq_pre = block_scan_sum(eq_local, w_inc, w_pre, eq_tot);
+            const bool t0 = eq0 && (taken_eq + eq_pre) < eq_want;
+            const bool t1 = eq1 && (taken_eq + eq_pre + (int) eq0) < eq_want;
+            const bool t2 = eq2 && (taken_eq + eq_pre + (int) eq0 + (int) eq1) < eq_want;
+            const bool t3 = eq3 && (taken_eq + eq_pre + (int) eq0 + (int) eq1 + (int) eq2) < eq_want;
+            const bool s0 = gt0 || t0, s1 = gt1 || t1, s2 = gt2 || t2, s3 = gt3 || t3;
+            const int sel_local = (int) s0 + (int) s1 + (int) s2 + (int) s3;
+            int sel_tot = 0;
+            const int sel_pre = block_scan_sum(sel_local, w_inc2, w_pre2, sel_tot);
+            if (sel_local) {
+                int wpos = out_n + sel_pre;
+                if (s0) out[wpos++] = i0;
+                if (s1) out[wpos++] = i0 + 1;
+                if (s2) out[wpos++] = i0 + 2;
+                if (s3) out[wpos++] = i0 + 3;
+            }
+            taken_eq += eq_tot;
+            out_n += sel_tot;
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            for (int i = n_main; i < n && out_n < topk; ++i) {
+                const uint32_t k = order_key(row[i]);
+                if (k > thr) out[out_n++] = i;
+                else if (k == thr && taken_eq < eq_want) {
+                    out[out_n++] = i;
+                    ++taken_eq;
+                }
+            }
+        }
+    } else {
+        for (int base = 0; base < n; base += blockDim.x) {
+            if (out_n >= topk) break;
+            const int i = base + (int) threadIdx.x;
+            const bool has = i < n;
+            uint32_t k = 0;
+            if (has) k = order_key(row[i]);
+            const bool gt = has && k > thr;
+            const bool eq = has && k == thr;
+            int eq_total = 0;
+            bool take_eq = false;
+            if (__syncthreads_or(eq)) {
+                const int eq_pre = block_scan(eq, w_inc, w_pre, eq_total);
+                take_eq = eq && (taken_eq + eq_pre) < eq_want;
+            }
+            int sel_total = 0;
+            const int sel_pre = block_scan(gt || take_eq, w_inc2, w_pre2, sel_total);
+            if (gt || take_eq) out[out_n + sel_pre] = (int32_t) i;
+            taken_eq += eq_total;
+            out_n += sel_total;
+            __syncthreads();
+        }
     }
 }
 

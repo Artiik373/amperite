@@ -22,7 +22,7 @@ dense prompts, and `native_q8_planes_mmvq` / `prefill::q8::gemm` for Q8_0 decode
 | `gdp_recur` | gdp.cu | 24 heads, k 128, v 64, 3 updates | Coalesced `float4` state. Single-launch fused kernel for `T <= 8`; `BV=8` V-tiled (`192` blocks) + per-head RMSNorm for `T > 8`, bitwise identical reduction order. |
 | `index_q_prep` | indexer.cu | q `[T,4,128]`, w `[T,4]` | E4M3 quantisation of q with power-of-two scale folded into head weights. |
 | `index_k_write` | indexer.cu | k `[T,128]` | LayerNorm (eps 1e-6), E4M3 quantisation to key cache. |
-| `index_topk` | indexer.cu | cache of N keys, topk 2048 | Coalesced `uint4` loads + FP16 TC `mma.m16n8k16` (`__nv_cvt_fp8x2_to_halfraw2`); radix select with `float4` loads, `__match_any_sync` histogram, and early exit. |
+| `index_topk` | indexer.cu | cache of N keys, topk 2048 | Coalesced `uint4` loads + FP16 TC `mma.m16n8k16`, exact finite E4M3x2->FP16x2 bit-field conversion; radix select with `float4` loads, `__match_any_sync` histogram, an 8192-key shared candidate list once the prefix bucket fits, warp-scan compaction with four positions/thread, and early exit. |
 | `sparse_mqa` | attention.cu | 16 q heads, 1 KV head, dim 256 | 32 fixed splits, 8 warps/block, BF16 TC `mma.m16n8k16` (`ldmatrix`) for `Q*K^T`, full fp32 `P*V`, online softmax + merge. |
 | `sparse_mqa_int8` | attention.cu | as `sparse_mqa`, int8 K/V + fp16 scale per 64 | Same kernel: K codes widened to BF16 while the tile is staged, V codes kept int8 in smem and widened to fp32 in `P*V`. |
 | `kv_store_int8` | glue.cu | k, v `[T,256]` | One warp per 64 channels: bf16 round, amax, fp16 scale, `rint` codes. |
@@ -36,7 +36,7 @@ dense prompts, and `native_q8_planes_mmvq` / `prefill::q8::gemm` for Q8_0 decode
 | `gather_rows_bytes` | glue.cu | byte rows `[M][stride]` -> `[N][row_bytes]` | Device row gather for the compact draft head (Q8_0 codes/scales, native-IQ raw rows, BF16 rows), with aligned 32-bit copies when possible. |
 | `pick_prob_d2h_signal` | glue.cu | vocab logits + greedy pick | One-block softmax probability of the MTP draft pick, copied to mapped host memory with the pick flag (draft-policy confidence). |
 | `pick_prob_map_d2h_signal` | glue.cu | draft-subset logits + row-to-token map | One-block argmax and subset softmax probability, maps the picked row to its real token id and publishes both to mapped host memory with the flag. |
-| `CpuExpertPool` | cpu_experts.cpp | planar MXFP4 blobs in host RAM | AVX2+FMA `_mm_shuffle_epi8` LUT, 2-row unrolled `NT=1` path, ReLU<=0 `tanh` skip, lock-free 16-slot epoch-ring thread pool; prompt parts pass compact token sets (`n_tokens = M`, `tok` remapped). |
+| `CpuExpertPool` | cpu_experts.cpp | planar MXFP4 blobs in host RAM | AVX2+FMA `_mm_shuffle_epi8` LUT, 2-row unrolled `NT=1` and 2-row x 2-token activation-sharing `NT=2` paths, ReLU<=0 `tanh` skip, lock-free 16-slot epoch-ring thread pool; prompt parts pass compact token sets (`n_tokens = M`, `tok` remapped). |
 
 ## Parity tests & microbenches
 
