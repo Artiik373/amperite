@@ -661,10 +661,10 @@ struct CpuExpertPool::Impl {
                     if (cur != seen) break;
                     if ((++spins & 255) == 0 &&
                         std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(5000)) {
-                        sleeping_workers.fetch_add(1, std::memory_order_acq_rel);
+                        sleeping_workers.fetch_add(1, std::memory_order_seq_cst);
                         std::unique_lock<std::mutex> lk(mu);
                         cv_work.wait(lk, [&] {
-                            return epoch.load(std::memory_order_acquire) != seen || stop.load(std::memory_order_acquire);
+                            return epoch.load(std::memory_order_seq_cst) != seen || stop.load(std::memory_order_acquire);
                         });
                         sleeping_workers.fetch_sub(1, std::memory_order_release);
                         cur = epoch.load(std::memory_order_acquire);
@@ -691,8 +691,8 @@ struct CpuExpertPool::Impl {
         s.ready_alloc.store(0, std::memory_order_relaxed);
         s.done_tasks.store(0, std::memory_order_relaxed);
         s.tag.store(next_ep, std::memory_order_release);
-        epoch.store(next_ep, std::memory_order_release);
-        if (sleeping_workers.load(std::memory_order_acquire) > 0) {
+        epoch.store(next_ep, std::memory_order_seq_cst);
+        if (sleeping_workers.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> lk(mu);
             cv_work.notify_all();
         }
